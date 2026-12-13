@@ -14,7 +14,7 @@ use cars_core::time::{deadline_after_millis, remaining_millis};
 use cars_core::{Closeable, Diag, NO_TIMEOUT_MILLIS};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Select, SendTimeoutError, Sender};
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{Socket, tcp, udp};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
@@ -548,7 +548,7 @@ impl Core {
 
     /// Keeps every listener at its backlog of listening sockets, retires dead handshakes and closed
     /// orphans.
-    fn service(&mut self, now: SmolInstant) {
+    fn service(&mut self, now: SmolInstant) -> bool {
         let Core {
             sockets,
             listeners,
@@ -556,6 +556,7 @@ impl Core {
             ..
         } = self;
         let mut dead = Vec::new();
+        let mut handed_over = false;
         for listener in listeners.values_mut() {
             let mut still_listening = Vec::with_capacity(LISTEN_BACKLOG);
             for handle in listener.listening.drain(..) {
@@ -563,6 +564,7 @@ impl Core {
                     still_listening.push(handle);
                 } else {
                     listener.pending.push_back((handle, now));
+                    handed_over = true;
                 }
             }
             listener.listening = still_listening;
@@ -602,9 +604,11 @@ impl Core {
                 true
             }
         });
+        let changed = handed_over || !dead.is_empty();
         for handle in dead {
             sockets.remove(handle);
         }
+        changed
     }
 }
 
@@ -697,10 +701,12 @@ fn run_poll(inner: &Inner, frames_in: &Receiver<Vec<u8>>, wake: &Receiver<()>, t
             let mut core = inner.core.lock();
             let now = inner.now();
             let core = &mut *core;
-            core.iface.poll(now, &mut core.device, &mut core.sockets);
-            core.service(now);
+            let polled = core.iface.poll(now, &mut core.device, &mut core.sockets);
+            let serviced = core.service(now);
             let delay = core.iface.poll_delay(now, &core.sockets);
-            inner.events.notify_all();
+            if polled == PollResult::SocketStateChanged || serviced {
+                inner.events.notify_all();
+            }
             delay
         };
         let mut wait = poll_wait(delay);
