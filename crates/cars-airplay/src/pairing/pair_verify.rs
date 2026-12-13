@@ -25,18 +25,14 @@ pub struct ControlKeys {
     pub write_key: Vec<u8>,
 }
 
-struct Exchange {
-    ephemeral_public_key: [u8; 32],
-    client_ephemeral_public_key: Vec<u8>,
-    shared_secret: [u8; 32],
-    encryption_key: Vec<u8>,
-}
-
 pub struct PairVerify {
     identity: AirPlayIdentity,
     pairings: Arc<PairingStore>,
     rng: Arc<dyn RandomSource>,
-    exchange: Option<Exchange>,
+    ephemeral_public_key: Option<[u8; 32]>,
+    client_ephemeral_public_key: Option<Vec<u8>>,
+    shared_secret: Option<[u8; 32]>,
+    encryption_key: Option<Vec<u8>>,
     keys: Option<ControlKeys>,
     controller_id: Option<String>,
 }
@@ -47,7 +43,10 @@ impl PairVerify {
             identity,
             pairings,
             rng,
-            exchange: None,
+            ephemeral_public_key: None,
+            client_ephemeral_public_key: None,
+            shared_secret: None,
+            encryption_key: None,
             keys: None,
             controller_id: None,
         }
@@ -66,7 +65,7 @@ impl PairVerify {
     }
 
     pub fn shared(&self) -> Option<&[u8; 32]> {
-        self.exchange.as_ref().map(|exchange| &exchange.shared_secret)
+        self.shared_secret.as_ref()
     }
 
     pub fn handle(&mut self, body: &[u8]) -> Vec<u8> {
@@ -83,6 +82,10 @@ impl PairVerify {
             return err(2);
         };
         let pair = x25519_generate(self.rng.as_ref());
+        // The Kotlin replaces both ephemeral keys before the X25519 attempt, so a failed replacement
+        // invalidates the pending exchange even though shared_secret and encryption_key stay stale.
+        self.ephemeral_public_key = Some(pair.public_key);
+        self.client_ephemeral_public_key = Some(client.clone());
         let Some(peer) = client.first_chunk::<32>() else {
             return err(1);
         };
@@ -91,17 +94,13 @@ impl PairVerify {
             return err(1);
         }
         let encryption_key = hkdf_sha512(&shared, VERIFY_ENCRYPT_SALT, VERIFY_ENCRYPT_INFO, 32);
+        self.shared_secret = Some(shared);
+        self.encryption_key = Some(encryption_key.clone());
         let accessory_id = self.identity.pairing_id.as_bytes();
         let signed = concat_bytes(&[&pair.public_key, accessory_id, client]);
         let signature = ed25519_sign(&self.identity.private_key, &signed);
         let sub = Tlv8Codec::encode(&[(TYPE_IDENTIFIER, accessory_id), (TYPE_SIGNATURE, &signature)]);
         let sealed = chacha_seal(&encryption_key, &nonce_label(MSG02), &sub, &[]);
-        self.exchange = Some(Exchange {
-            ephemeral_public_key: pair.public_key,
-            client_ephemeral_public_key: client.clone(),
-            shared_secret: shared,
-            encryption_key,
-        });
         Tlv8Codec::encode(&[
             (TYPE_STATE, &[2]),
             (TYPE_PUBLIC_KEY, &pair.public_key),
@@ -111,8 +110,11 @@ impl PairVerify {
 
     fn m4(&mut self, tlv: &Tlv8Map) -> Option<Vec<u8>> {
         let encrypted = tlv.get(&TYPE_ENCRYPTED_DATA)?;
-        let exchange = self.exchange.as_ref()?;
-        let Ok(plaintext) = chacha_open(&exchange.encryption_key, &nonce_label(MSG03), encrypted, &[]) else {
+        let encryption_key = self.encryption_key.as_ref()?;
+        let shared = self.shared_secret.as_ref()?;
+        let own_ephemeral_public_key = self.ephemeral_public_key.as_ref()?;
+        let client_ephemeral_public_key = self.client_ephemeral_public_key.as_ref()?;
+        let Ok(plaintext) = chacha_open(encryption_key, &nonce_label(MSG03), encrypted, &[]) else {
             return Some(err(3));
         };
         let sub = Tlv8Codec::decode(&plaintext);
@@ -120,18 +122,14 @@ impl PairVerify {
         let controller_signature = sub.get(&TYPE_SIGNATURE)?;
         let identifier = String::from_utf8_lossy(controller_id);
         let controller_ltpk = self.pairings.get(&identifier)?;
-        let signature_data = concat_bytes(&[
-            &exchange.client_ephemeral_public_key,
-            controller_id,
-            &exchange.ephemeral_public_key,
-        ]);
+        let signature_data = concat_bytes(&[client_ephemeral_public_key, controller_id, own_ephemeral_public_key]);
         if !ed25519_verify(&controller_ltpk, &signature_data, controller_signature) {
             return None;
         }
 
         self.keys = Some(ControlKeys {
-            read_key: hkdf_sha512(&exchange.shared_secret, CONTROL_SALT, CONTROL_WRITE_KEY_INFO, 32),
-            write_key: hkdf_sha512(&exchange.shared_secret, CONTROL_SALT, CONTROL_READ_KEY_INFO, 32),
+            read_key: hkdf_sha512(shared, CONTROL_SALT, CONTROL_WRITE_KEY_INFO, 32),
+            write_key: hkdf_sha512(shared, CONTROL_SALT, CONTROL_READ_KEY_INFO, 32),
         });
         self.controller_id = Some(identifier.into_owned());
         Some(Tlv8Codec::encode(&[(TYPE_STATE, &[4])]))

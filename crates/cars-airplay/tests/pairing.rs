@@ -222,6 +222,31 @@ fn unknown_controller_and_bad_verify_signature_do_not_yield_keys() {
     }
 }
 
+#[test]
+fn failed_replacement_m1_invalidates_pending_exchange() {
+    let controller = Controller::new();
+    let (identity, store, rng) = accessory();
+    store.save(CONTROLLER_ID, &controller.keys.public_key);
+    let mut verify = PairVerify::new(identity.clone(), store, rng);
+    let ephemeral = x25519_generate(controller.rng.as_ref());
+    let m1 = Tlv8Codec::encode(&[(6, &[1]), (3, &ephemeral.public_key)]);
+    let reply = Tlv8Codec::decode(&verify.handle(&m1));
+    assert_eq!(reply[&6], [2]);
+    let peer: &[u8; 32] = reply[&3].as_slice().try_into().unwrap();
+    let shared = x25519_shared(&ephemeral.private_key, peer);
+    let key = derive(&shared, "Pair-Verify-Encrypt");
+    let identifier = CONTROLLER_ID.as_bytes();
+    let data = concat_bytes(&[&ephemeral.public_key, identifier, peer]);
+    let signature = ed25519_sign(&controller.keys.private_key, &data);
+    let inner = Tlv8Codec::encode(&[(1, identifier), (10, &signature)]);
+    let valid_m3 = sealed_message(3, &key, "PV-Msg03", &inner);
+    let poisoned_m1 = Tlv8Codec::encode(&[(6, &[1]), (3, &[0u8; 32])]);
+    assert_eq!(verify.handle(&poisoned_m1), [6, 1, 1, 7, 1, 2]);
+    assert_eq!(verify.handle(&valid_m3), [6, 1, 4, 7, 1, 2]);
+    assert!(!verify.is_verified());
+    assert!(verify.control_keys().is_none());
+}
+
 enum FakeAuthenticator {
     Mfi(u8),
     Baa(usize),
