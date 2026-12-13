@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/airplay/AirPlayIdentity.kt).
 
-use cars_crypto::RandomSource;
+use cars_crypto::{RandomSource, ed25519_generate};
+use uuid::Builder;
 
 /// Long-term Ed25519 identity of the CarPlay accessory, persisted by the caller.
 #[derive(Clone, PartialEq, Eq)]
@@ -17,8 +18,14 @@ impl AirPlayIdentity {
     }
 
     pub fn generate(rng: &dyn RandomSource) -> Self {
-        let _ = rng;
-        unimplemented!()
+        let pair = ed25519_generate(rng);
+        let mut uuid = [0; 16];
+        rng.fill(&mut uuid);
+        Self {
+            private_key: pair.private_key,
+            public_key: pair.public_key,
+            pairing_id: Builder::from_random_bytes(uuid).into_uuid().to_string(),
+        }
     }
 }
 

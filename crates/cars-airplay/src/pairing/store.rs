@@ -1,32 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/airplay/PairingStore.kt).
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 pub type PairingSaveHook = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
 /// Store of paired controllers keyed by their identifier, holding each one's long-term Ed25519 public key.
 pub struct PairingStore {
-    _private: (),
+    entries: Mutex<HashMap<String, Vec<u8>>>,
+    on_save: Option<PairingSaveHook>,
 }
 
 impl PairingStore {
     pub fn new(on_save: Option<PairingSaveHook>) -> Self {
-        let _ = on_save;
-        unimplemented!()
+        Self {
+            entries: Mutex::default(),
+            on_save,
+        }
     }
 
     pub fn save(&self, identifier: &str, long_term_public_key: &[u8]) {
-        let _ = (identifier, long_term_public_key);
-        unimplemented!()
+        self.entries
+            .lock()
+            .insert(identifier.to_owned(), long_term_public_key.to_vec());
+        if let Some(on_save) = &self.on_save {
+            on_save(identifier, long_term_public_key);
+        }
     }
 
     pub fn get(&self, identifier: &str) -> Option<Vec<u8>> {
-        let _ = identifier;
-        unimplemented!()
+        self.entries.lock().get(identifier).cloned()
     }
 
     pub fn clear(&self) {
-        unimplemented!()
+        self.entries.lock().clear();
     }
 }
