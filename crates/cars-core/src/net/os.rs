@@ -20,6 +20,8 @@ const LISTEN_BACKLOG: i32 = 50;
 const KEEPALIVE_IDLE_SECONDS: u64 = 10;
 const KEEPALIVE_INTERVAL_SECONDS: u64 = 3;
 const KEEPALIVE_COUNT: u32 = 3;
+#[cfg(target_os = "linux")]
+const KEEPALIVE_DEADLINE_SECONDS: u64 = 20;
 
 /// The operating system's sockets. Binding the unspecified IPv6 address (`[::]`) is dual-stack.
 #[derive(Clone, Copy, Debug, Default)]
@@ -198,7 +200,8 @@ impl TcpConn for OsTcpConn {
         self.stream.set_nodelay(on)
     }
 
-    /// With `on`, also applies TcpLiveness's timing: probes after 10 s idle, every 3 s, 3 misses. A system
+    /// With `on`, also applies TcpLiveness's timing: probes after 10 s idle, every 3 s, 3 misses, and a
+    /// 20 s deadline (`TCP_USER_TIMEOUT`, Linux only; no equivalent exists in socket2 elsewhere). A system
     /// that refuses the timing keeps plain keep-alive, as the Kotlin does.
     fn set_keepalive(&self, on: bool) -> std::io::Result<()> {
         let socket = SockRef::from(&self.stream);
@@ -209,6 +212,8 @@ impl TcpConn for OsTcpConn {
                 .with_interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS))
                 .with_retries(KEEPALIVE_COUNT);
             let _ = socket.set_tcp_keepalive(&timing);
+            #[cfg(target_os = "linux")]
+            let _ = socket.set_tcp_user_timeout(Some(Duration::from_secs(KEEPALIVE_DEADLINE_SECONDS)));
         }
         Ok(())
     }

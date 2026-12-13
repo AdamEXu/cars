@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/Main.kt).
 
+// T4-01 wires the modules into main() and removes this.
+#![allow(dead_code)]
+
 mod app;
 mod cli;
 mod config;
