@@ -1,0 +1,5 @@
+# cars: give the logged-in user access to iPhones (direct USB) and the CH341 MFi adapter.
+# Install to /etc/udev/rules.d/. The number must stay below 73 so uaccess is applied by 73-seat-late.rules.
+
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", TAG+="uaccess"
