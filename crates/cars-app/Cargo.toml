@@ -1,0 +1,36 @@
+[package]
+name = "cars-app"
+description = "The cars desktop CarPlay receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cars"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cars-airplay.workspace = true
+cars-core.workspace = true
+cars-crypto.workspace = true
+cars-iap2.workspace = true
+cars-media.workspace = true
+cars-mfi.workspace = true
+cars-platform.workspace = true
+cars-session.workspace = true
+cars-usb.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true
