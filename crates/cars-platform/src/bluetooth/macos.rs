@@ -1,10 +1,1111 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/platform/macos/MacPlatform.kt).
 
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::io;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use super::Bluetooth;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_foundation::NSString;
+use objc2_io_bluetooth::{
+    BluetoothDeviceAddress, BluetoothRFCOMMChannelID, IOBluetoothDevice, IOBluetoothHostController,
+    IOBluetoothRFCOMMChannel, IOBluetoothRFCOMMChannelDelegate, IOBluetoothSDPUUID,
+};
+use parking_lot::{Condvar, Mutex};
+use uuid::Uuid;
 
-pub(crate) fn open() -> std::io::Result<Arc<dyn Bluetooth>> {
-    unimplemented!()
+use super::{Bluetooth, PairedDevice, RfcommLink};
+
+type IOReturn = std::ffi::c_int;
+
+const WORKER_START_TIMEOUT: Duration = Duration::from_secs(5);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SDP_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_POLL: Duration = Duration::from_millis(100);
+const DEFAULT_MTU: usize = 127;
+
+const K_IO_RETURN_SUCCESS: IOReturn = 0;
+
+pub(crate) fn open() -> io::Result<Arc<dyn Bluetooth>> {
+    Ok(Arc::new(MacBluetooth {
+        worker: Worker::start()?,
+    }))
+}
+
+struct MacBluetooth {
+    worker: Arc<Worker>,
+}
+
+impl Bluetooth for MacBluetooth {
+    fn radio_address(&self) -> io::Result<String> {
+        self.worker.call(QUERY_TIMEOUT, Command::RadioAddress)
+    }
+
+    fn paired_devices(&self) -> io::Result<Vec<PairedDevice>> {
+        self.worker.call(QUERY_TIMEOUT, Command::PairedDevices)
+    }
+
+    fn connect_rfcomm(&self, address: &str, service: Uuid) -> io::Result<Box<dyn RfcommLink>> {
+        let parsed = parse_address(address)?;
+        let shared = Arc::new(LinkShared::new());
+        let link_shared = shared.clone();
+        let id = self.worker.call(CONNECT_TIMEOUT, move |reply| Command::Connect {
+            address: parsed,
+            service,
+            shared: link_shared,
+            reply,
+        })?;
+        Ok(Box::new(MacRfcommLink {
+            worker: self.worker.clone(),
+            id,
+            shared,
+            closed: AtomicBool::new(false),
+        }))
+    }
+}
+
+struct MacRfcommLink {
+    worker: Arc<Worker>,
+    id: u64,
+    shared: Arc<LinkShared>,
+    closed: AtomicBool,
+}
+
+impl RfcommLink for MacRfcommLink {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(self.shared.read(buf))
+    }
+
+    fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        if self.closed.load(Ordering::Acquire) || self.shared.is_closed() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "RFCOMM channel is closed"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let id = self.id;
+        let data = data.to_vec();
+        self.worker
+            .call(WRITE_TIMEOUT, move |reply| Command::Write { id, data, reply })
+    }
+
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.shared.mark_closed();
+        let _ = self.worker.send(Command::Close { id: self.id });
+    }
+}
+
+impl Drop for MacRfcommLink {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct LinkShared {
+    state: Mutex<LinkState>,
+    readable: Condvar,
+}
+
+struct LinkState {
+    buffer: VecDeque<u8>,
+    closed: bool,
+}
+
+impl LinkShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LinkState {
+                buffer: VecDeque::new(),
+                closed: false,
+            }),
+            readable: Condvar::new(),
+        }
+    }
+
+    fn push(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
+        state.buffer.extend(data);
+        self.readable.notify_all();
+    }
+
+    fn mark_closed(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        self.readable.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    fn read(&self, buf: &mut [u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        let mut state = self.state.lock();
+        loop {
+            if !state.buffer.is_empty() {
+                let count = buf.len().min(state.buffer.len());
+                for (slot, byte) in buf.iter_mut().zip(state.buffer.drain(..count)) {
+                    *slot = byte;
+                }
+                return count;
+            }
+            if state.closed {
+                return 0;
+            }
+            self.readable.wait_for(&mut state, READ_POLL);
+        }
+    }
+}
+
+enum Command {
+    RadioAddress(Sender<io::Result<String>>),
+    PairedDevices(Sender<io::Result<Vec<PairedDevice>>>),
+    Connect {
+        address: [u8; 6],
+        service: Uuid,
+        shared: Arc<LinkShared>,
+        reply: Sender<io::Result<u64>>,
+    },
+    Write {
+        id: u64,
+        data: Vec<u8>,
+        reply: Sender<io::Result<()>>,
+    },
+    Close {
+        id: u64,
+    },
+    Shutdown,
+}
+
+struct Worker {
+    commands: Sender<Command>,
+    waker: Arc<RunLoopWaker>,
+}
+
+impl Worker {
+    fn start() -> io::Result<Arc<Self>> {
+        let (commands, inbox) = crossbeam_channel::unbounded();
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("IOBluetooth".into())
+            .spawn(move || worker_main(inbox, ready_tx))?;
+        let waker = match ready_rx.recv_timeout(WORKER_START_TIMEOUT) {
+            Ok(waker) => waker,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IOBluetooth worker thread did not start",
+                ));
+            }
+        };
+        Ok(Arc::new(Self { commands, waker }))
+    }
+
+    fn send(&self, command: Command) -> io::Result<()> {
+        self.commands.send(command).map_err(|_| worker_gone())?;
+        self.waker.wake();
+        Ok(())
+    }
+
+    fn call<T>(&self, timeout: Duration, make: impl FnOnce(Sender<io::Result<T>>) -> Command) -> io::Result<T> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.send(make(reply))?;
+        match answer.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("IOBluetooth did not answer within {} s", timeout.as_secs()),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(worker_gone()),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        self.waker.wake();
+    }
+}
+
+fn worker_gone() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "IOBluetooth worker thread has exited")
+}
+
+mod cf {
+    use std::ffi::c_void;
+
+    pub(super) type CFRunLoopRef = *mut c_void;
+    pub(super) type CFRunLoopSourceRef = *mut c_void;
+    pub(super) type CFStringRef = *const c_void;
+
+    #[repr(C)]
+    pub(super) struct CFRunLoopSourceContext {
+        pub version: isize,
+        pub info: *mut c_void,
+        pub retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        pub release: Option<unsafe extern "C" fn(*const c_void)>,
+        pub copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        pub equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        pub hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        pub schedule: Option<unsafe extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+        pub cancel: Option<unsafe extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+        pub perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        pub(super) static kCFRunLoopDefaultMode: CFStringRef;
+        pub(super) fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        pub(super) fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
+        pub(super) fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut CFRunLoopSourceContext,
+        ) -> CFRunLoopSourceRef;
+        pub(super) fn CFRunLoopAddSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        pub(super) fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
+        pub(super) fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
+        pub(super) fn CFRunLoopWakeUp(run_loop: CFRunLoopRef);
+        pub(super) fn CFRetain(object: *const c_void) -> *const c_void;
+        pub(super) fn CFRelease(object: *const c_void);
+    }
+
+    pub(super) unsafe extern "C" fn perform_nothing(_info: *mut c_void) {}
+}
+
+/// Wakes the worker's run loop from other threads; the worker clears `alive` before it releases
+/// its own references, so a late wake never touches a run loop that no longer runs.
+struct RunLoopWaker {
+    alive: Mutex<bool>,
+    run_loop: cf::CFRunLoopRef,
+    source: cf::CFRunLoopSourceRef,
+}
+
+// SAFETY: CFRunLoopSourceSignal and CFRunLoopWakeUp are documented as thread safe, and both
+// objects are retained by this struct for its whole life.
+unsafe impl Send for RunLoopWaker {}
+// SAFETY: as above.
+unsafe impl Sync for RunLoopWaker {}
+
+impl RunLoopWaker {
+    fn wake(&self) {
+        let alive = self.alive.lock();
+        if *alive {
+            // SAFETY: both pointers are retained by `self` and the run loop is still running.
+            unsafe {
+                cf::CFRunLoopSourceSignal(self.source);
+                cf::CFRunLoopWakeUp(self.run_loop);
+            }
+        }
+    }
+
+    fn retire(&self) {
+        *self.alive.lock() = false;
+    }
+}
+
+impl Drop for RunLoopWaker {
+    fn drop(&mut self) {
+        // SAFETY: both were retained in `install_command_source`.
+        unsafe {
+            cf::CFRelease(self.source);
+            cf::CFRelease(self.run_loop);
+        }
+    }
+}
+
+fn install_command_source() -> Option<RunLoopWaker> {
+    let mut context = cf::CFRunLoopSourceContext {
+        version: 0,
+        info: ptr::null_mut(),
+        retain: None,
+        release: None,
+        copy_description: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(cf::perform_nothing),
+    };
+    // SAFETY: plain CoreFoundation calls on this thread's run loop; the source is created with a
+    // +1 count, which the waker takes over, and the run loop is retained for the waker.
+    unsafe {
+        let run_loop = cf::CFRunLoopGetCurrent();
+        let source = cf::CFRunLoopSourceCreate(ptr::null(), 0, &mut context);
+        if run_loop.is_null() || source.is_null() {
+            return None;
+        }
+        cf::CFRunLoopAddSource(run_loop, source, cf::kCFRunLoopDefaultMode);
+        cf::CFRetain(run_loop);
+        Some(RunLoopWaker {
+            alive: Mutex::new(true),
+            run_loop,
+            source,
+        })
+    }
+}
+
+fn run_loop_once(seconds: f64) {
+    // SAFETY: runs the current thread's run loop in the default mode.
+    unsafe {
+        cf::CFRunLoopRunInMode(cf::kCFRunLoopDefaultMode, seconds, 1);
+    }
+}
+
+struct OpenLink {
+    device: Retained<IOBluetoothDevice>,
+    channel: Retained<IOBluetoothRFCOMMChannel>,
+    delegate: Retained<RfcommDelegate>,
+    mtu: usize,
+    opened_connection: bool,
+}
+
+fn worker_main(inbox: Receiver<Command>, ready: Sender<Arc<RunLoopWaker>>) {
+    let Some(waker) = install_command_source() else {
+        tracing::error!("IOBluetooth worker could not create its run loop source");
+        return;
+    };
+    let waker = Arc::new(waker);
+    if ready.send(waker.clone()).is_err() {
+        waker.retire();
+        return;
+    }
+    drop(ready);
+    let mut links: HashMap<u64, OpenLink> = HashMap::new();
+    let mut next_id: u64 = 1;
+    'run: loop {
+        loop {
+            let command = match inbox.try_recv() {
+                Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break 'run,
+                Ok(command) => command,
+                Err(TryRecvError::Empty) => break,
+            };
+            autoreleasepool(|_| handle(command, &mut links, &mut next_id));
+        }
+        autoreleasepool(|_| run_loop_once(1.0));
+    }
+    waker.retire();
+    for (_, link) in links.drain() {
+        autoreleasepool(|_| close_link(link));
+    }
+    // SAFETY: the source belongs to this thread's run loop; the waker keeps its own reference.
+    unsafe { cf::CFRunLoopSourceInvalidate(waker.source) };
+}
+
+fn handle(command: Command, links: &mut HashMap<u64, OpenLink>, next_id: &mut u64) {
+    match command {
+        Command::RadioAddress(reply) => {
+            let _ = reply.send(radio_address());
+        }
+        Command::PairedDevices(reply) => {
+            let _ = reply.send(paired_devices());
+        }
+        Command::Connect {
+            address,
+            service,
+            shared,
+            reply,
+        } => {
+            let result = connect(address, service, shared).map(|link| {
+                let id = *next_id;
+                *next_id = next_id.wrapping_add(1);
+                links.insert(id, link);
+                id
+            });
+            if let Err(error) = &result {
+                tracing::warn!("RFCOMM connect to {} failed: {error}", format_address(&address));
+            }
+            if let Err(crossbeam_channel::SendError(Ok(id))) = reply.send(result)
+                && let Some(link) = links.remove(&id)
+            {
+                close_link(link);
+            }
+        }
+        Command::Write { id, data, reply } => {
+            let result = match links.get(&id) {
+                Some(link) => write_chunks(link, &data),
+                None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "RFCOMM channel is closed")),
+            };
+            let _ = reply.send(result);
+        }
+        Command::Close { id } => {
+            if let Some(link) = links.remove(&id) {
+                close_link(link);
+            }
+        }
+        Command::Shutdown => {}
+    }
+}
+
+fn radio_address() -> io::Result<String> {
+    // SAFETY: IOBluetooth class method, called on the worker thread.
+    let controller = unsafe { IOBluetoothHostController::defaultController() }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Bluetooth controller"))?;
+    // SAFETY: plain getter on a live controller.
+    let address = unsafe { controller.addressAsString() }.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the Bluetooth controller hid its address (Bluetooth access denied in System Settings > Privacy & Security > Bluetooth?)",
+        )
+    })?;
+    let parsed = parse_address(&address.to_string())?;
+    Ok(format_address(&parsed))
+}
+
+fn paired_devices() -> io::Result<Vec<PairedDevice>> {
+    // SAFETY: IOBluetooth class method, called on the worker thread.
+    let Some(devices) = (unsafe { IOBluetoothDevice::pairedDevices() }) else {
+        return Ok(Vec::new());
+    };
+    Ok(devices
+        .iter()
+        .filter_map(|object| object.downcast::<IOBluetoothDevice>().ok())
+        .filter_map(|device| describe(&device))
+        .collect())
+}
+
+fn describe(device: &IOBluetoothDevice) -> Option<PairedDevice> {
+    let address = device_address(device)?;
+    // SAFETY: `name` may return nil, which the Option return type covers.
+    let name: Option<Retained<NSString>> = unsafe { msg_send![device, name] };
+    Some(PairedDevice {
+        name: name.map(|name| name.to_string()).unwrap_or_default(),
+        address: format_address(&address),
+        // SAFETY: plain getters on a live device.
+        class_of_device: unsafe { device.classOfDevice() },
+        connected: unsafe { device.isConnected() },
+    })
+}
+
+fn device_address(device: &IOBluetoothDevice) -> Option<[u8; 6]> {
+    // SAFETY: the pointer refers to the device's own storage and is read before the device can go.
+    let raw = unsafe { device.getAddress() };
+    if let Some(raw) = NonNull::new(raw.cast_mut()) {
+        // SAFETY: non-null pointer to a BluetoothDeviceAddress owned by the device.
+        return Some(unsafe { raw.as_ref() }.data);
+    }
+    // SAFETY: `addressString` may return nil, which the Option return type covers.
+    let text: Option<Retained<NSString>> = unsafe { msg_send![device, addressString] };
+    parse_address(&text?.to_string()).ok()
+}
+
+fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Result<OpenLink> {
+    let label = format_address(&address);
+    let raw = BluetoothDeviceAddress { data: address };
+    // SAFETY: `raw` lives across the call.
+    let device = unsafe { IOBluetoothDevice::deviceWithAddress(&raw) }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no Bluetooth device {label}")))?;
+    let delegate = RfcommDelegate::new(shared.clone());
+
+    // SAFETY: plain getter on a live device.
+    let opened_connection = if unsafe { device.isConnected() } {
+        false
+    } else {
+        tracing::info!("opening the baseband connection to {label}");
+        // SAFETY: synchronous IOBluetooth call on the worker thread.
+        let status = unsafe { device.openConnection() };
+        if status != K_IO_RETURN_SUCCESS {
+            return Err(status_error(
+                status,
+                &format!("baseband connection to {label}"),
+                io::ErrorKind::ConnectionRefused,
+            ));
+        }
+        true
+    };
+
+    let result = open_channel(&device, &label, service, &delegate);
+    match result {
+        Ok((channel, mtu)) => Ok(OpenLink {
+            device,
+            channel,
+            delegate,
+            mtu,
+            opened_connection,
+        }),
+        Err(error) => {
+            shared.mark_closed();
+            if opened_connection {
+                // SAFETY: synchronous IOBluetooth call on the worker thread.
+                unsafe { device.closeConnection() };
+            }
+            Err(error)
+        }
+    }
+}
+
+fn open_channel(
+    device: &IOBluetoothDevice,
+    label: &str,
+    service: Uuid,
+    delegate: &RfcommDelegate,
+) -> io::Result<(Retained<IOBluetoothRFCOMMChannel>, usize)> {
+    tracing::info!("querying the SDP records of {label}");
+    delegate.ivars().sdp_status.set(None);
+    // SAFETY: the delegate implements sdpQueryComplete:status: and outlives the query.
+    let status = unsafe { device.performSDPQuery(Some(delegate.as_any())) };
+    if status != K_IO_RETURN_SUCCESS {
+        return Err(status_error(
+            status,
+            &format!("SDP query on {label}"),
+            io::ErrorKind::ConnectionRefused,
+        ));
+    }
+    let deadline = Instant::now() + SDP_TIMEOUT;
+    let status = loop {
+        if let Some(status) = delegate.ivars().sdp_status.get() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("SDP query on {label} did not finish in {} s", SDP_TIMEOUT.as_secs()),
+            ));
+        }
+        run_loop_once(0.1);
+    };
+    if status != K_IO_RETURN_SUCCESS {
+        return Err(status_error(
+            status,
+            &format!("SDP query on {label}"),
+            io::ErrorKind::ConnectionRefused,
+        ));
+    }
+
+    let bytes = service.as_bytes();
+    // SAFETY: `bytes` points at 16 readable bytes.
+    let uuid = unsafe { IOBluetoothSDPUUID::uuidWithBytes_length(bytes.as_ptr().cast(), 16) }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid service UUID {service}")))?;
+    // SAFETY: lookup in the records the finished query stored on the device.
+    let Some(record) = (unsafe { device.getServiceRecordForUUID(Some(&uuid)) }) else {
+        // SAFETY: plain getter on a live device.
+        let count = unsafe { device.services() }.map_or(0, |services| services.count());
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("service {service} not found on {label} ({count} SDP records)"),
+        ));
+    };
+    let mut channel_id: BluetoothRFCOMMChannelID = 0;
+    // SAFETY: `channel_id` is a valid out pointer for the call.
+    let status = unsafe { record.getRFCOMMChannelID(&mut channel_id) };
+    if status != K_IO_RETURN_SUCCESS {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "service {service} on {label} has no RFCOMM channel ({})",
+                describe_status(status)
+            ),
+        ));
+    }
+
+    tracing::info!("opening RFCOMM channel {channel_id} on {label}");
+    let mut channel: Option<Retained<IOBluetoothRFCOMMChannel>> = None;
+    // SAFETY: `channel` is a valid out slot and the delegate stays alive while the channel is
+    // open; it is detached before it is released in `close_link`.
+    let status = unsafe {
+        device.openRFCOMMChannelSync_withChannelID_delegate(Some(&mut channel), channel_id, Some(delegate.as_any()))
+    };
+    if status != K_IO_RETURN_SUCCESS {
+        if let Some(channel) = &channel {
+            detach_and_close(channel);
+        }
+        return Err(status_error(
+            status,
+            &format!("RFCOMM channel {channel_id} on {label}"),
+            io::ErrorKind::ConnectionRefused,
+        ));
+    }
+    let channel = channel.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("RFCOMM channel {channel_id} on {label}: IOBluetooth returned no channel"),
+        )
+    })?;
+    // SAFETY: plain getter on a live channel.
+    let mtu = usize::from(unsafe { channel.getMTU() });
+    let mtu = if mtu == 0 { DEFAULT_MTU } else { mtu };
+    tracing::info!("RFCOMM channel {channel_id} on {label} is open, MTU {mtu}");
+    Ok((channel, mtu))
+}
+
+fn write_chunks(link: &OpenLink, data: &[u8]) -> io::Result<()> {
+    let mut chunk = Vec::with_capacity(link.mtu.min(data.len()));
+    for range in chunk_ranges(data.len(), link.mtu) {
+        if link.delegate.ivars().shared.is_closed() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "RFCOMM channel is closed"));
+        }
+        chunk.clear();
+        chunk.extend_from_slice(data.get(range).unwrap_or_default());
+        let length = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
+        // SAFETY: `chunk` holds `length` bytes and writeSync does not keep the pointer.
+        let status = unsafe { link.channel.writeSync_length(chunk.as_mut_ptr().cast(), length) };
+        if status != K_IO_RETURN_SUCCESS {
+            return Err(status_error(status, "RFCOMM write", io::ErrorKind::BrokenPipe));
+        }
+    }
+    Ok(())
+}
+
+fn chunk_ranges(length: usize, mtu: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let step = mtu.clamp(1, usize::from(u16::MAX));
+    (0..length)
+        .step_by(step)
+        .map(move |start| start..length.min(start.saturating_add(step)))
+}
+
+fn detach_and_close(channel: &IOBluetoothRFCOMMChannel) {
+    // SAFETY: IOBluetooth calls on the worker thread; detaching first keeps a late callback from
+    // reaching a released delegate.
+    unsafe {
+        channel.setDelegate(None);
+        channel.closeChannel();
+    }
+}
+
+fn close_link(link: OpenLink) {
+    detach_and_close(&link.channel);
+    link.delegate.ivars().shared.mark_closed();
+    if link.opened_connection {
+        // SAFETY: synchronous IOBluetooth call on the worker thread.
+        unsafe { link.device.closeConnection() };
+    }
+}
+
+struct DelegateIvars {
+    shared: Arc<LinkShared>,
+    sdp_status: Cell<Option<IOReturn>>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and RfcommDelegate does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "CarsRfcommDelegate"]
+    #[ivars = DelegateIvars]
+    struct RfcommDelegate;
+
+    unsafe impl NSObjectProtocol for RfcommDelegate {}
+
+    unsafe impl IOBluetoothRFCOMMChannelDelegate for RfcommDelegate {
+        #[unsafe(method(rfcommChannelData:data:length:))]
+        fn rfcomm_channel_data(
+            &self,
+            _channel: Option<&IOBluetoothRFCOMMChannel>,
+            data: *mut c_void,
+            length: usize,
+        ) {
+            if data.is_null() || length == 0 {
+                return;
+            }
+            // SAFETY: IOBluetooth passes `length` readable bytes valid for this callback.
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
+            self.ivars().shared.push(bytes);
+        }
+
+        #[unsafe(method(rfcommChannelClosed:))]
+        fn rfcomm_channel_closed(&self, _channel: Option<&IOBluetoothRFCOMMChannel>) {
+            tracing::info!("RFCOMM channel closed by the peer or the system");
+            self.ivars().shared.mark_closed();
+        }
+    }
+
+    impl RfcommDelegate {
+        #[unsafe(method(sdpQueryComplete:status:))]
+        fn sdp_query_complete(&self, _device: Option<&IOBluetoothDevice>, status: IOReturn) {
+            self.ivars().sdp_status.set(Some(status));
+        }
+    }
+);
+
+impl RfcommDelegate {
+    fn new(shared: Arc<LinkShared>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DelegateIvars {
+            shared,
+            sdp_status: Cell::new(None),
+        });
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn as_any(&self) -> &AnyObject {
+        let object: &NSObject = self;
+        object
+    }
+}
+
+fn parse_address(text: &str) -> io::Result<[u8; 6]> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid Bluetooth address {text:?}, expected AA:BB:CC:DD:EE:FF"),
+        )
+    };
+    let mut address = [0u8; 6];
+    let mut parts = text.trim().split([':', '-']);
+    for slot in &mut address {
+        let part = parts.next().ok_or_else(invalid)?;
+        if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        *slot = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
+    }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(address)
+}
+
+fn format_address(address: &[u8; 6]) -> String {
+    address
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+const K_IO_RETURN_ERROR: IOReturn = 0xE000_02BC_u32 as IOReturn;
+const K_IO_RETURN_NO_MEMORY: IOReturn = 0xE000_02BD_u32 as IOReturn;
+const K_IO_RETURN_NO_RESOURCES: IOReturn = 0xE000_02BE_u32 as IOReturn;
+const K_IO_RETURN_BAD_ARGUMENT: IOReturn = 0xE000_02C2_u32 as IOReturn;
+const K_IO_RETURN_NO_DEVICE: IOReturn = 0xE000_02C0_u32 as IOReturn;
+const K_IO_RETURN_NOT_PRIVILEGED: IOReturn = 0xE000_02C1_u32 as IOReturn;
+const K_IO_RETURN_BUSY: IOReturn = 0xE000_02D5_u32 as IOReturn;
+const K_IO_RETURN_TIMEOUT: IOReturn = 0xE000_02D6_u32 as IOReturn;
+const K_IO_RETURN_NOT_OPEN: IOReturn = 0xE000_02CD_u32 as IOReturn;
+const K_IO_RETURN_UNSUPPORTED: IOReturn = 0xE000_02C7_u32 as IOReturn;
+const K_IO_RETURN_ABORTED: IOReturn = 0xE000_02EB_u32 as IOReturn;
+const K_IO_RETURN_NOT_PERMITTED: IOReturn = 0xE000_02E2_u32 as IOReturn;
+const K_IO_RETURN_NOT_FOUND: IOReturn = 0xE000_02F0_u32 as IOReturn;
+const K_IO_RETURN_NOT_READY: IOReturn = 0xE000_02D8_u32 as IOReturn;
+
+const HCI_PAGE_TIMEOUT: IOReturn = 0x04;
+const HCI_AUTHENTICATION_FAILURE: IOReturn = 0x05;
+const HCI_PIN_OR_KEY_MISSING: IOReturn = 0x06;
+const HCI_CONNECTION_TIMEOUT: IOReturn = 0x08;
+const HCI_REJECTED_LIMITED_RESOURCES: IOReturn = 0x0D;
+const HCI_REJECTED_SECURITY: IOReturn = 0x0E;
+const HCI_REJECTED_BAD_ADDRESS: IOReturn = 0x0F;
+const HCI_REMOTE_USER_TERMINATED: IOReturn = 0x13;
+const HCI_LMP_RESPONSE_TIMEOUT: IOReturn = 0x22;
+
+fn status_name(status: IOReturn) -> Option<&'static str> {
+    Some(match status {
+        K_IO_RETURN_ERROR => "general error",
+        K_IO_RETURN_NO_MEMORY => "out of memory",
+        K_IO_RETURN_NO_RESOURCES => "no resources",
+        K_IO_RETURN_BAD_ARGUMENT => "bad argument",
+        K_IO_RETURN_NO_DEVICE => "no such device",
+        K_IO_RETURN_NOT_PRIVILEGED => "not privileged",
+        K_IO_RETURN_BUSY => "device busy",
+        K_IO_RETURN_TIMEOUT => "timed out",
+        K_IO_RETURN_NOT_OPEN => "not open",
+        K_IO_RETURN_UNSUPPORTED => "unsupported",
+        K_IO_RETURN_ABORTED => "aborted",
+        K_IO_RETURN_NOT_PERMITTED => "not permitted",
+        K_IO_RETURN_NOT_FOUND => "not found",
+        K_IO_RETURN_NOT_READY => "not ready",
+        HCI_PAGE_TIMEOUT => "page timeout (device out of range or Bluetooth off on it)",
+        HCI_AUTHENTICATION_FAILURE => "authentication failure (pair the device again)",
+        HCI_PIN_OR_KEY_MISSING => "link key missing (pair the device again)",
+        HCI_CONNECTION_TIMEOUT => "connection timeout",
+        HCI_REJECTED_LIMITED_RESOURCES => "rejected by the device: limited resources",
+        HCI_REJECTED_SECURITY => "rejected by the device: security",
+        HCI_REJECTED_BAD_ADDRESS => "rejected by the device: unacceptable address",
+        HCI_REMOTE_USER_TERMINATED => "the device ended the connection",
+        HCI_LMP_RESPONSE_TIMEOUT => "LMP response timeout",
+        _ => return None,
+    })
+}
+
+fn describe_status(status: IOReturn) -> String {
+    let code = status as u32;
+    match status_name(status) {
+        Some(name) => format!("{name}, 0x{code:08x}"),
+        None => format!("IOReturn 0x{code:08x}"),
+    }
+}
+
+fn status_kind(status: IOReturn, fallback: io::ErrorKind) -> io::ErrorKind {
+    match status {
+        K_IO_RETURN_NOT_PERMITTED | K_IO_RETURN_NOT_PRIVILEGED => io::ErrorKind::PermissionDenied,
+        K_IO_RETURN_TIMEOUT | HCI_PAGE_TIMEOUT | HCI_CONNECTION_TIMEOUT | HCI_LMP_RESPONSE_TIMEOUT => {
+            io::ErrorKind::TimedOut
+        }
+        K_IO_RETURN_NO_DEVICE | K_IO_RETURN_NOT_FOUND => io::ErrorKind::NotFound,
+        K_IO_RETURN_NOT_OPEN | HCI_REMOTE_USER_TERMINATED => io::ErrorKind::BrokenPipe,
+        HCI_REJECTED_LIMITED_RESOURCES | HCI_REJECTED_SECURITY | HCI_REJECTED_BAD_ADDRESS => {
+            io::ErrorKind::ConnectionRefused
+        }
+        _ => fallback,
+    }
+}
+
+fn status_error(status: IOReturn, what: &str, fallback: io::ErrorKind) -> io::Error {
+    let kind = status_kind(status, fallback);
+    let hint = if kind == io::ErrorKind::PermissionDenied {
+        "; macOS denied Bluetooth access to this process (TCC): allow the app that runs it in System Settings > Privacy & Security > Bluetooth"
+    } else {
+        ""
+    };
+    io::Error::new(kind, format!("{what} failed: {}{hint}", describe_status(status)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IAP2_UUID: Uuid = Uuid::from_u128(0x00000000_deca_fade_deca_deafdecacafe);
+
+    #[test]
+    fn parses_colon_and_dash_addresses() {
+        let expected = [0xAA, 0xBB, 0xCC, 0x01, 0x23, 0xEF];
+        assert_eq!(parse_address("AA:BB:CC:01:23:EF").unwrap(), expected);
+        assert_eq!(parse_address("aa-bb-cc-01-23-ef").unwrap(), expected);
+        assert_eq!(parse_address(" aa:bb:cc:01:23:ef ").unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_malformed_addresses() {
+        for text in [
+            "",
+            "AA:BB:CC:DD:EE",
+            "AA:BB:CC:DD:EE:FF:00",
+            "AA:BB:CC:DD:EE:GG",
+            "AAA:BB:CC:DD:EE:F",
+            "A:BB:CC:DD:EE:FF",
+            "+A:BB:CC:DD:EE:FF",
+        ] {
+            let error = parse_address(text).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn formats_addresses_upper_case_with_colons() {
+        assert_eq!(
+            format_address(&[0x0a, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            "0A:BB:CC:DD:EE:FF"
+        );
+        let text = "01:23:45:67:89:AB";
+        assert_eq!(format_address(&parse_address(text).unwrap()), text);
+    }
+
+    #[test]
+    fn chunks_follow_the_mtu() {
+        let ranges: Vec<_> = chunk_ranges(10, 4).collect();
+        assert_eq!(ranges, vec![0..4, 4..8, 8..10]);
+        assert_eq!(chunk_ranges(8, 4).collect::<Vec<_>>(), vec![0..4, 4..8]);
+        assert_eq!(chunk_ranges(0, 4).count(), 0);
+        assert_eq!(chunk_ranges(3, 0).collect::<Vec<_>>(), vec![0..1, 1..2, 2..3]);
+        let big: Vec<_> = chunk_ranges(70_000, usize::MAX).collect();
+        assert_eq!(big, vec![0..65_535, 65_535..70_000]);
+    }
+
+    #[test]
+    fn link_reads_queued_bytes_in_order() {
+        let shared = LinkShared::new();
+        shared.push(b"hello ");
+        shared.push(b"world");
+        let mut buf = [0u8; 4];
+        assert_eq!(shared.read(&mut buf), 4);
+        assert_eq!(&buf, b"hell");
+        let mut rest = [0u8; 32];
+        let count = shared.read(&mut rest);
+        assert_eq!(&rest[..count], b"o world");
+        assert_eq!(shared.read(&mut []), 0);
+    }
+
+    #[test]
+    fn link_drains_then_reports_end_after_close() {
+        let shared = LinkShared::new();
+        shared.push(b"tail");
+        shared.mark_closed();
+        shared.push(b"ignored");
+        let mut buf = [0u8; 16];
+        assert_eq!(shared.read(&mut buf), 4);
+        assert_eq!(&buf[..4], b"tail");
+        assert_eq!(shared.read(&mut buf), 0);
+        assert!(shared.is_closed());
+    }
+
+    #[test]
+    fn close_unblocks_a_waiting_reader() {
+        let shared = Arc::new(LinkShared::new());
+        let reader = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8];
+                shared.read(&mut buf)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        shared.mark_closed();
+        assert_eq!(reader.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn data_wakes_a_waiting_reader() {
+        let shared = Arc::new(LinkShared::new());
+        let reader = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8];
+                let count = shared.read(&mut buf);
+                buf[..count].to_vec()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        shared.push(&[1, 2, 3]);
+        assert_eq!(reader.join().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn permission_statuses_map_to_permission_denied_with_a_tcc_hint() {
+        for status in [K_IO_RETURN_NOT_PERMITTED, K_IO_RETURN_NOT_PRIVILEGED] {
+            let error = status_error(status, "RFCOMM channel 1", io::ErrorKind::ConnectionRefused);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("TCC"), "{error}");
+        }
+    }
+
+    #[test]
+    fn statuses_map_to_precise_kinds() {
+        let refused = io::ErrorKind::ConnectionRefused;
+        assert_eq!(status_kind(HCI_PAGE_TIMEOUT, refused), io::ErrorKind::TimedOut);
+        assert_eq!(status_kind(K_IO_RETURN_TIMEOUT, refused), io::ErrorKind::TimedOut);
+        assert_eq!(status_kind(K_IO_RETURN_NOT_FOUND, refused), io::ErrorKind::NotFound);
+        assert_eq!(status_kind(HCI_REJECTED_SECURITY, refused), refused);
+        assert_eq!(status_kind(K_IO_RETURN_ERROR, refused), refused);
+        assert_eq!(
+            status_kind(K_IO_RETURN_ERROR, io::ErrorKind::BrokenPipe),
+            io::ErrorKind::BrokenPipe
+        );
+        let error = status_error(K_IO_RETURN_ERROR, "RFCOMM channel 3 on AA:BB:CC:DD:EE:FF", refused);
+        assert_eq!(
+            error.to_string(),
+            "RFCOMM channel 3 on AA:BB:CC:DD:EE:FF failed: general error, 0xe00002bc"
+        );
+        assert_eq!(describe_status(0x1234), "IOReturn 0x00001234");
+    }
+
+    #[test]
+    fn iap2_uuid_bytes_are_big_endian() {
+        assert_eq!(
+            IAP2_UUID.as_bytes(),
+            &[
+                0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa, 0xde, 0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xfe
+            ]
+        );
+    }
+
+    #[test]
+    fn connect_rejects_a_malformed_address_before_touching_bluetooth() {
+        let bluetooth = MacBluetooth {
+            worker: Worker::start().unwrap(),
+        };
+        let Err(error) = bluetooth.connect_rfcomm("not-an-address", IAP2_UUID) else {
+            panic!("a malformed address was accepted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn worker_answers_and_shuts_down() {
+        let worker = Worker::start().unwrap();
+        let error = worker
+            .call(QUERY_TIMEOUT, |reply| Command::Write {
+                id: 42,
+                data: vec![1],
+                reply,
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let commands = worker.commands.clone();
+        drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            if commands.send(Command::RadioAddress(reply)).is_err() {
+                return;
+            }
+            if answer.recv_timeout(Duration::from_millis(100)).is_err() {
+                return;
+            }
+        }
+        panic!("worker thread kept running after the last handle was dropped");
+    }
+
+    #[test]
+    #[ignore = "needs the Mac's Bluetooth radio; run with --ignored --nocapture"]
+    fn prints_radio_address_and_paired_devices() {
+        let bluetooth = open().unwrap();
+        println!("radio address: {}", bluetooth.radio_address().unwrap());
+        let devices = bluetooth.paired_devices().unwrap();
+        println!("{} paired devices", devices.len());
+        for device in devices {
+            println!(
+                "  {} {:?} class 0x{:06x} connected={}",
+                device.address, device.name, device.class_of_device, device.connected
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a paired iPhone; set CARS_BT_IPHONE=AA:BB:CC:DD:EE:FF or name it iPhone"]
+    fn connects_to_the_iphone_iap2_service() {
+        let bluetooth = open().unwrap();
+        let address = match std::env::var("CARS_BT_IPHONE") {
+            Ok(address) => address,
+            Err(_) => bluetooth
+                .paired_devices()
+                .unwrap()
+                .into_iter()
+                .find(|device| device.name.contains("iPhone"))
+                .map(|device| device.address)
+                .expect("no paired device named iPhone"),
+        };
+        println!("connecting to {address} service {IAP2_UUID}");
+        let link = match bluetooth.connect_rfcomm(&address, IAP2_UUID) {
+            Ok(link) => link,
+            Err(error) => panic!("connect_rfcomm failed ({:?}): {error}", error.kind()),
+        };
+        let link: Arc<dyn RfcommLink> = Arc::from(link);
+        let detect = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
+        link.write_all(&detect).unwrap();
+        println!("sent the iAP2 detect sequence {detect:02x?}; waiting up to 10 s for a reply");
+        let watchdog = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                link.close();
+            })
+        };
+        let mut buf = [0u8; 256];
+        let count = link.read(&mut buf).unwrap();
+        println!("read {count} bytes: {:02x?}", &buf[..count]);
+        link.close();
+        link.close();
+        watchdog.join().unwrap();
+    }
 }
