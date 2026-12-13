@@ -1,0 +1,5 @@
+.specs/
+target/
+offline-mfi/
+*.pk8
+*.p7b
