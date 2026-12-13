@@ -482,16 +482,18 @@ fn wait_completion<T: BulkOrInterrupt, D: nusb::transfer::EndpointDirection>(
     timeout: Duration,
     released: &AtomicBool,
 ) -> Result<Option<Completion>, ()> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     loop {
         if released.load(Ordering::SeqCst) {
             return Err(());
         }
-        let slice = deadline.saturating_duration_since(Instant::now()).min(WAIT_SLICE);
+        let slice = deadline.map_or(WAIT_SLICE, |d| {
+            d.saturating_duration_since(Instant::now()).min(WAIT_SLICE)
+        });
         if let Some(completion) = endpoint.wait_next_complete(slice) {
             return Ok(Some(completion));
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(None);
         }
     }
