@@ -1,4 +1,342 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/media/VideoWindow.kt, io/github/numberonebot/chairplay/media/WindowLoop.kt, io/github/numberonebot/chairplay/media/WindowInput.kt).
 
+#![allow(dead_code)]
+
+pub mod demo;
+pub mod input;
 pub mod renderer;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cars_media::{ScreenKind, VideoFrame, VideoOutput};
+use crossbeam_channel::Sender;
+use parking_lot::Mutex;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+use input::{InputEvent, PointerSource, PointerTracker, WheelAccumulator};
+use renderer::Renderer;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowConfig {
+    pub title: String,
+    /// The window's opening size in logical pixels, and the placeholder's shape before any picture.
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "cars".to_owned(),
+            width: 800,
+            height: 480,
+            fullscreen: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum UserEvent {
+    Wake,
+    Title(String),
+    Close,
+}
+
+struct Shared {
+    latest: Mutex<Option<VideoFrame>>,
+    clear: AtomicBool,
+    wake_pending: AtomicBool,
+    proxy: Mutex<EventLoopProxy<UserEvent>>,
+}
+
+impl Shared {
+    fn send(&self, event: UserEvent) {
+        let _ = self.proxy.lock().send_event(event);
+    }
+
+    fn wake(&self) {
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            self.send(UserEvent::Wake);
+        }
+    }
+}
+
+/// The window as any thread sees it. Frames replace each other until the event loop draws: the newest
+/// wins and nothing queues, so latency stays one frame.
+#[derive(Clone)]
+pub struct WindowOutput {
+    shared: Arc<Shared>,
+}
+
+impl WindowOutput {
+    pub fn set_title(&self, title: impl Into<String>) {
+        self.shared.send(UserEvent::Title(title.into()));
+    }
+
+    /// Closes the window; the event loop then returns.
+    pub fn close(&self) {
+        self.shared.send(UserEvent::Close);
+    }
+
+    /// Drops the picture shown, back to the placeholder until the next frame.
+    pub fn clear_picture(&self) {
+        self.shared.latest.lock().take();
+        self.shared.clear.store(true, Ordering::Release);
+        self.shared.wake();
+    }
+}
+
+impl VideoOutput for WindowOutput {
+    fn present(&self, screen: ScreenKind, frame: VideoFrame) {
+        if screen != ScreenKind::Main {
+            return;
+        }
+        *self.shared.latest.lock() = Some(frame);
+        self.shared.wake();
+    }
+
+    fn active(&self, screen: ScreenKind, active: bool) {
+        if screen == ScreenKind::Main && !active {
+            self.clear_picture();
+        }
+    }
+}
+
+/// Builds the event loop on this thread, which must be the main one. Returns the window's output for the
+/// session's threads and the loop itself, to run on this thread; it returns once the window has closed.
+pub fn run_window(
+    config: WindowConfig,
+    events_tx: Sender<InputEvent>,
+) -> anyhow::Result<(WindowOutput, impl FnOnce() -> anyhow::Result<()>)> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let shared = Arc::new(Shared {
+        latest: Mutex::new(None),
+        clear: AtomicBool::new(false),
+        wake_pending: AtomicBool::new(false),
+        proxy: Mutex::new(event_loop.create_proxy()),
+    });
+    let output = WindowOutput { shared: shared.clone() };
+    let run = move || {
+        let mut app = App::new(config, events_tx, shared);
+        event_loop.run_app(&mut app)?;
+        match app.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    };
+    Ok((output, run))
+}
+
+struct App {
+    config: WindowConfig,
+    events: Sender<InputEvent>,
+    shared: Arc<Shared>,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    pointers: PointerTracker,
+    wheel: WheelAccumulator,
+    cursor: Option<PhysicalPosition<f64>>,
+    upload_failed: bool,
+    error: Option<anyhow::Error>,
+}
+
+impl App {
+    fn new(config: WindowConfig, events: Sender<InputEvent>, shared: Arc<Shared>) -> Self {
+        Self {
+            config,
+            events,
+            shared,
+            window: None,
+            renderer: None,
+            pointers: PointerTracker::default(),
+            wheel: WheelAccumulator::default(),
+            cursor: None,
+            upload_failed: false,
+            error: None,
+        }
+    }
+
+    fn emit(&self, event: InputEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        let attributes = Window::default_attributes()
+            .with_title(self.config.title.clone())
+            .with_inner_size(LogicalSize::new(self.config.width.max(1), self.config.height.max(1)))
+            .with_min_inner_size(LogicalSize::new(160, 96))
+            .with_resizable(true)
+            .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        self.renderer = Some(Renderer::new(window.clone())?);
+        window.request_redraw();
+        self.window = Some(window);
+        Ok(())
+    }
+
+    fn surface_and_picture(&self) -> Option<((u32, u32), (u32, u32))> {
+        let renderer = self.renderer.as_ref()?;
+        let picture = renderer
+            .picture_size()
+            .unwrap_or((self.config.width, self.config.height));
+        Some((renderer.surface_size(), picture))
+    }
+
+    fn redraw(&mut self) {
+        self.shared.wake_pending.store(false, Ordering::Release);
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if self.shared.clear.swap(false, Ordering::AcqRel) {
+            renderer.clear_picture();
+        }
+        let fresh = self.shared.latest.lock().take();
+        if let Some(frame) = fresh {
+            match renderer.upload(&frame) {
+                Ok(()) => self.upload_failed = false,
+                Err(error) => {
+                    if !self.upload_failed {
+                        tracing::warn!("window dropped a frame: {error:#}");
+                    }
+                    self.upload_failed = true;
+                }
+            }
+        }
+        renderer.render((self.config.width, self.config.height));
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(window) = &self.window {
+            let next = match window.fullscreen() {
+                Some(_) => None,
+                None => Some(Fullscreen::Borderless(None)),
+            };
+            window.set_fullscreen(next);
+        }
+    }
+
+    fn pointer(&mut self, source: PointerSource, phase: TouchPhase, position: PhysicalPosition<f64>) {
+        let Some((surface, picture)) = self.surface_and_picture() else {
+            return;
+        };
+        let at = (position.x, position.y);
+        let contact = match phase {
+            TouchPhase::Started => self.pointers.press(source, at, surface, picture),
+            TouchPhase::Moved => self.pointers.moved(source, at, surface, picture),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.pointers.release(source),
+        };
+        if let Some(contact) = contact {
+            self.emit(InputEvent::Pointer(contact));
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        if let Err(error) = self.open(event_loop) {
+            self.error = Some(error);
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => match &self.window {
+                Some(window) => window.request_redraw(),
+                None => self.shared.wake_pending.store(false, Ordering::Release),
+            },
+            UserEvent::Title(title) => {
+                if let Some(window) = &self.window {
+                    window.set_title(&title);
+                }
+            }
+            UserEvent::Close => event_loop.exit(),
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.emit(InputEvent::CloseRequested);
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Resized(size) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.resize(size.width, size.height);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => self.emit(InputEvent::Focus(focused)),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some(position);
+                if self.pointers.is_held(PointerSource::Mouse) {
+                    self.pointer(PointerSource::Mouse, TouchPhase::Moved, position);
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match (state, self.cursor) {
+                (ElementState::Pressed, Some(position)) => {
+                    self.pointer(PointerSource::Mouse, TouchPhase::Started, position);
+                }
+                (ElementState::Pressed, None) => {}
+                (ElementState::Released, position) => {
+                    self.pointer(PointerSource::Mouse, TouchPhase::Ended, position.unwrap_or_default());
+                }
+            },
+            WindowEvent::Touch(touch) => {
+                self.pointer(PointerSource::Touch(touch.id), touch.phase, touch.location);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => self.wheel.lines(f64::from(y)),
+                    MouseScrollDelta::PixelDelta(position) => self.wheel.pixels(position.y),
+                };
+                if let Some(steps) = steps {
+                    self.emit(InputEvent::Wheel { steps });
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let pressed = event.state == ElementState::Pressed;
+                if event.logical_key == Key::Named(NamedKey::F11) {
+                    if pressed && !event.repeat {
+                        self.toggle_fullscreen();
+                    }
+                    return;
+                }
+                self.emit(InputEvent::Key {
+                    key: event.logical_key,
+                    pressed,
+                    repeat: event.repeat,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.renderer = None;
+        self.window = None;
+    }
+}
