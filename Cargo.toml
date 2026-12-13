@@ -65,7 +65,7 @@ p256 = { version = "0.14.0", features = ["ecdsa"] }
 parking_lot = "0.13.0"
 pem = "4.0.0"
 rand = "0.10.5"
-rsa = "0.10.0"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 rubato = "5.1.1"
 rusb = "0.9.4"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
