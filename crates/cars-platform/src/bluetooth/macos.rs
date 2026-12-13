@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::NSString;
 use objc2_io_bluetooth::{
@@ -48,15 +48,18 @@ struct MacBluetooth {
 
 impl Bluetooth for MacBluetooth {
     fn radio_address(&self) -> io::Result<String> {
+        check_access(authorization())?;
         self.worker.call(QUERY_TIMEOUT, Command::RadioAddress)
     }
 
     fn paired_devices(&self) -> io::Result<Vec<PairedDevice>> {
+        check_access(authorization())?;
         self.worker.call(QUERY_TIMEOUT, Command::PairedDevices)
     }
 
     fn connect_rfcomm(&self, address: &str, service: Uuid) -> io::Result<Box<dyn RfcommLink>> {
         let parsed = parse_address(address)?;
+        check_access(authorization())?;
         let shared = Arc::new(LinkShared::new());
         let link_shared = shared.clone();
         let id = self.worker.call(CONNECT_TIMEOUT, move |reply| Command::Connect {
@@ -233,10 +236,7 @@ impl Worker {
         self.send(make(reply))?;
         match answer.recv_timeout(timeout) {
             Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("IOBluetooth did not answer within {} s", timeout.as_secs()),
-            )),
+            Err(RecvTimeoutError::Timeout) => Err(timeout_error(authorization(), timeout)),
             Err(RecvTimeoutError::Disconnected) => Err(worker_gone()),
         }
     }
@@ -247,6 +247,71 @@ impl Drop for Worker {
         let _ = self.commands.send(Command::Shutdown);
         self.waker.wake();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Authorization {
+    NotDetermined,
+    Restricted,
+    Denied,
+    Allowed,
+    Unknown,
+}
+
+impl Authorization {
+    fn from_raw(raw: isize) -> Self {
+        match raw {
+            0 => Self::NotDetermined,
+            1 => Self::Restricted,
+            2 => Self::Denied,
+            3 => Self::Allowed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+const TCC_HINT: &str = "allow the app that runs this process in System Settings > Privacy & Security > Bluetooth";
+
+#[link(name = "CoreBluetooth", kind = "framework")]
+unsafe extern "C" {}
+
+/// IOBluetooth enforces the same TCC grant as CoreBluetooth and, while the grant is undecided,
+/// blocks its first call until the user answers the prompt, so the grant is read up front.
+fn authorization() -> Authorization {
+    let Some(class) = AnyClass::get(c"CBManager") else {
+        return Authorization::Unknown;
+    };
+    // SAFETY: `+[CBManager authorization]` is a class property returning NSInteger (macOS 10.15+).
+    let raw: isize = unsafe { msg_send![class, authorization] };
+    Authorization::from_raw(raw)
+}
+
+fn check_access(authorization: Authorization) -> io::Result<()> {
+    let state = match authorization {
+        Authorization::Denied => "denied",
+        Authorization::Restricted => "restricted",
+        _ => return Ok(()),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("macOS denies Bluetooth to this process (TCC: {state}); {TCC_HINT}"),
+    ))
+}
+
+fn timeout_error(authorization: Authorization, timeout: Duration) -> io::Error {
+    if authorization == Authorization::NotDetermined {
+        return io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "IOBluetooth is waiting for Bluetooth permission (TCC: not determined) and did not answer within {} s; answer the macOS prompt or {TCC_HINT}",
+                timeout.as_secs()
+            ),
+        );
+    }
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("IOBluetooth did not answer within {} s", timeout.as_secs()),
+    )
 }
 
 fn worker_gone() -> io::Error {
@@ -1010,6 +1075,46 @@ mod tests {
     }
 
     #[test]
+    fn denied_or_restricted_bluetooth_fails_before_iobluetooth_is_called() {
+        for (authorization, state) in [
+            (Authorization::Denied, "TCC: denied"),
+            (Authorization::Restricted, "TCC: restricted"),
+        ] {
+            let error = check_access(authorization).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(state), "{error}");
+        }
+        for authorization in [
+            Authorization::Allowed,
+            Authorization::NotDetermined,
+            Authorization::Unknown,
+        ] {
+            check_access(authorization).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_timeout_while_permission_is_undecided_names_tcc() {
+        let error = timeout_error(Authorization::NotDetermined, Duration::from_secs(30));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("TCC: not determined"), "{error}");
+        let error = timeout_error(Authorization::Allowed, Duration::from_secs(30));
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn authorization_values_follow_cbmanagerauthorization() {
+        assert_eq!(Authorization::from_raw(0), Authorization::NotDetermined);
+        assert_eq!(Authorization::from_raw(1), Authorization::Restricted);
+        assert_eq!(Authorization::from_raw(2), Authorization::Denied);
+        assert_eq!(Authorization::from_raw(3), Authorization::Allowed);
+        assert_eq!(Authorization::from_raw(9), Authorization::Unknown);
+        let current = authorization();
+        assert_ne!(current, Authorization::Unknown, "CBManager is missing");
+        println!("CBManager.authorization: {current:?}");
+    }
+
+    #[test]
     fn iap2_uuid_bytes_are_big_endian() {
         assert_eq!(
             IAP2_UUID.as_bytes(),
@@ -1059,6 +1164,7 @@ mod tests {
     #[test]
     #[ignore = "needs the Mac's Bluetooth radio; run with --ignored --nocapture"]
     fn prints_radio_address_and_paired_devices() {
+        println!("Bluetooth permission: {:?}", authorization());
         let bluetooth = open().unwrap();
         println!("radio address: {}", bluetooth.radio_address().unwrap());
         let devices = bluetooth.paired_devices().unwrap();
