@@ -1,0 +1,53 @@
+{
+  "source": "DiPlay 28d6002ba00320f0ba745212160b08759e4f60b9 / ChairPlay f70368f9f1ea7046c436b772ba361d93dc86f9b7",
+  "cases": [
+    {
+      "name": "pcm_0",
+      "inputs": {
+        "key": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+        "payload_type": 96,
+        "counters": {
+          "sequence": 0,
+          "timestamp": 0,
+          "nonce": 0
+        },
+        "pcm_le": "f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f10",
+        "samples": 16
+      },
+      "outputs": {
+        "wire_pcm": "f2f1f4f3f6f5f8f7faf9fcfbfefd00ff02010403060508070a090c0b0e0d100f",
+        "packet": "806000000000000000000000046634b0e5171cb43b720bd14caa24b4d249f945c13cdc1604320880ec2c73907fa33aa3d3315244b3d25f206f9465000000000000000000",
+        "counters": {
+          "sequence": 1,
+          "timestamp": 16,
+          "nonce": 1
+        }
+      },
+      "random": ""
+    },
+    {
+      "name": "pcm_255",
+      "inputs": {
+        "key": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+        "payload_type": 96,
+        "counters": {
+          "sequence": 65535,
+          "timestamp": -8,
+          "nonce": 255
+        },
+        "pcm_le": "f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f10",
+        "samples": 16
+      },
+      "outputs": {
+        "wire_pcm": "f2f1f4f3f6f5f8f7faf9fcfbfefd00ff02010403060508070a090c0b0e0d100f",
+        "packet": "8060fffffffffff800000000b70c8552704df7fbe24443d514b3f29022c7f6483ad213eb44e677ee45d88bd389c42addc5396983a3eee821cbd46487ff00000000000000",
+        "counters": {
+          "sequence": 0,
+          "timestamp": 8,
+          "nonce": 256
+        }
+      },
+      "random": ""
+    }
+  ]
+}

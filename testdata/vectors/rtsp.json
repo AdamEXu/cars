@@ -1,0 +1,80 @@
+{
+  "source": "DiPlay 28d6002ba00320f0ba745212160b08759e4f60b9 / ChairPlay f70368f9f1ea7046c436b772ba361d93dc86f9b7",
+  "cases": [
+    {
+      "name": "split_header",
+      "inputs": {
+        "buffer": "504f5354202f706169722d73657475",
+        "responses": []
+      },
+      "outputs": {
+        "messages": [],
+        "rest": "504f5354202f706169722d73657475",
+        "encoded": []
+      },
+      "random": ""
+    },
+    {
+      "name": "split_body",
+      "inputs": {
+        "buffer": "504f5354202f706169722d736574757020485454502f312e310d0a435365713a20310d0a436f4e74456e542d4c654e6754683a20330d0a0d0a0601",
+        "responses": []
+      },
+      "outputs": {
+        "messages": [],
+        "rest": "504f5354202f706169722d736574757020485454502f312e310d0a435365713a20310d0a436f4e74456e542d4c654e6754683a20330d0a0d0a0601",
+        "encoded": []
+      },
+      "random": ""
+    },
+    {
+      "name": "pipelined",
+      "inputs": {
+        "buffer": "504f5354202f706169722d736574757020485454502f312e310d0a435365713a20310d0a436f4e74456e542d4c654e6754683a20330d0a0d0a0601014f5054494f4e53202a20525453502f312e300d0a435365713a2034320d0a582d4e616d653a20613a62200d0a0d0a504f5354202f706169722d736574757020",
+        "responses": [
+          {
+            "headers": {
+              "Content-Type": "application/octet-stream"
+            },
+            "body": "fcfdfeff00010203"
+          },
+          {
+            "status": 404,
+            "headers": {},
+            "body": ""
+          }
+        ]
+      },
+      "outputs": {
+        "messages": [
+          {
+            "method": "POST",
+            "path": "/pair-setup",
+            "protocol": "HTTP/1.1",
+            "headers": {
+              "content-length": "3",
+              "cseq": "1"
+            },
+            "body": "060101"
+          },
+          {
+            "method": "OPTIONS",
+            "path": "*",
+            "protocol": "RTSP/1.0",
+            "headers": {
+              "cseq": "42",
+              "x-name": "a:b"
+            },
+            "body": ""
+          }
+        ],
+        "rest": "504f5354202f706169722d736574757020",
+        "encoded": [
+          "485454502f312e3120323030204f4b0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6f637465742d73747265616d0d0a435365713a20310d0a436f6e74656e742d4c656e6774683a20380d0a0d0afcfdfeff00010203",
+          "525453502f312e3020343034204e6f7420466f756e640d0a435365713a2034320d0a436f6e74656e742d4c656e6774683a20300d0a0d0a"
+        ]
+      },
+      "random": ""
+    }
+  ]
+}

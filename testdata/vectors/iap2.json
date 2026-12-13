@@ -1,0 +1,268 @@
+{
+  "source": "DiPlay 28d6002ba00320f0ba745212160b08759e4f60b9 / ChairPlay f70368f9f1ea7046c436b772ba361d93dc86f9b7",
+  "cases": [
+    {
+      "name": "identification_wired",
+      "inputs": {
+        "config": {
+          "name": "Cars",
+          "modelIdentifier": "Cars-1",
+          "manufacturer": "Test",
+          "serialNumber": "DEMO123",
+          "firmwareVersion": "1.2",
+          "hardwareVersion": "3",
+          "carPlayUsbInterfaceNumber": 4,
+          "language": "en",
+          "externalAccessoryProtocol": "com.shilapi.xcertplay",
+          "locationInformationEnabled": true,
+          "vehicleStatusEnabled": true,
+          "chargingConnectors": "CCS2_TYPE2",
+          "vehicleSpeedEnabled": true,
+          "bootstrapRouteGuidance": true,
+          "routeGuidanceEnabled": true,
+          "carPlayAvailabilityEnabled": true
+        }
+      },
+      "outputs": {
+        "message_id": 7425,
+        "frame": "404001ca1d01000900004361727300000b0001436172732d3100000900025465737400000c000344454d4f3132330000080004312e320000060005330000240006aa01aa035000500252005203ae00ae024157415941544156ae034301fffba10100280007aa00aa02aa04aa05ea00ea015001520152025204ae01415841554300fffafffca100a10200050008020006000900140028000a0005000001001a0001636f6d2e7368696c6170692e7863657274706c61790000050002000007000c656e000007000d656e00002c001000060000000000150001555342486f73745472616e73706f727400000400020005000304000400040034001400060000000300090001546573740000050002020009000654657374000009000854657374000005000b010005000b04002b001500060000000400090001546573740000040003000400060004000b0004000f000400150004001e001f00160006000000000009000143617273000004001100040012000400140056001e00060000002a00220001526f75746547756964616e6365446973706c6179436f6d706f6e656e7400000600020100000600030100000600040100000600050100000600060006000600070100000600080006"
+      },
+      "random": ""
+    },
+    {
+      "name": "identification_bluetooth_bootstrap",
+      "inputs": {
+        "config": {
+          "name": "Cars",
+          "modelIdentifier": "Cars-1",
+          "manufacturer": "Test",
+          "serialNumber": "DEMO123",
+          "firmwareVersion": "1.2",
+          "hardwareVersion": "3",
+          "carPlayUsbInterfaceNumber": 4,
+          "language": "en",
+          "externalAccessoryProtocol": "com.shilapi.xcertplay",
+          "wireless": {
+            "bluetoothMac": "02:00:00:00:00:02",
+            "ssid": "Test-SSID",
+            "macBytes": "020000000002"
+          },
+          "locationInformationEnabled": false,
+          "vehicleStatusEnabled": false,
+          "chargingConnectors": "CCS2_TYPE2",
+          "vehicleSpeedEnabled": false,
+          "bootstrapRouteGuidance": true,
+          "routeGuidanceEnabled": true,
+          "carPlayAvailabilityEnabled": true
+        }
+      },
+      "outputs": {
+        "message_id": 7425,
+        "frame": "404001721d01000900004361727300000b0001436172732d3100000900025465737400000c000344454d4f3132330000080004312e320000060005330000200006aa01aa035000500252005203ae00ae0241574159415441564301570300260007aa00aa02aa04aa05ea00ea015001520152025204ae014158415543004e0d4e0e570200050008000006000900140028000a0005000001001a0001636f6d2e7368696c6170692e7863657274706c61790000050002000007000c656e000007000d656e00002e001100060000000000090001626c75650000040002000a000302000000000200090004626c75650000040005002a0018000600000001000e0001546573742d53534944000004000200060003000100040004000400050056001e00060000002a00220001526f75746547756964616e6365446973706c6179436f6d706f6e656e7400000600020100000600030100000600040100000600050100000600060006000600070100000600080006"
+      },
+      "random": ""
+    },
+    {
+      "name": "identification_runtime_tunnel",
+      "inputs": {
+        "config": {
+          "name": "Cars",
+          "modelIdentifier": "Cars-1",
+          "manufacturer": "Test",
+          "serialNumber": "DEMO123",
+          "firmwareVersion": "1.2",
+          "hardwareVersion": "3",
+          "carPlayUsbInterfaceNumber": 4,
+          "language": "en",
+          "externalAccessoryProtocol": "com.shilapi.xcertplay",
+          "wireless": {
+            "bluetoothMac": "02:00:00:00:00:02",
+            "ssid": "Test-SSID",
+            "macBytes": "020000000002"
+          },
+          "locationInformationEnabled": true,
+          "vehicleStatusEnabled": true,
+          "chargingConnectors": "CCS2_TYPE2",
+          "vehicleSpeedEnabled": true,
+          "bootstrapRouteGuidance": true,
+          "routeGuidanceEnabled": true,
+          "carPlayAvailabilityEnabled": true
+        }
+      },
+      "outputs": {
+        "message_id": 7425,
+        "frame": "404001fc1d01000900004361727300000b0001436172732d3100000900025465737400000c000344454d4f3132330000080004312e320000060005330000240006aa01aa035000500252005203ae00ae0241574159415441564301fffba1015703002e0007aa00aa02aa04aa05ea00ea015001520152025204ae01415841554300fffafffca100a1024e0d4e0e570200050008000006000900140028000a0005000001001a0001636f6d2e7368696c6170692e7863657274706c61790000050002000007000c656e000007000d656e00002e001100060000000000090001626c75650000040002000a000302000000000200090004626c75650000040005002a0018000600000001000e0001546573742d53534944000004000200060003000100040004000400050034001400060000000300090001546573740000050002020009000654657374000009000854657374000005000b010005000b04002b001500060000000400090001546573740000040003000400060004000b0004000f000400150004001e001f00160006000000000009000143617273000004001100040012000400140056001e00060000002a00220001526f75746547756964616e6365446973706c6179436f6d706f6e656e7400000600020100000600030100000600040100000600050100000600060006000600070100000600080006"
+      },
+      "random": ""
+    },
+    {
+      "name": "wifi_5703",
+      "inputs": {
+        "endpoint": {
+          "ssid": "Test-SSID",
+          "passphrase": "test-only",
+          "channel": 36,
+          "security": "WPA_WPA2",
+          "airPlayPort": 7000,
+          "deviceIdentifier": "02:00:00:00:00:01",
+          "publicKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sourceVersion": "550.10",
+          "ipAddresses": [
+            "192.0.2.1",
+            "fe80::1"
+          ],
+          "accessPointBssid": "020304050607"
+        }
+      },
+      "outputs": {
+        "message_id": 22275,
+        "frame": "404000365703000a0000020304050607000e0001546573742d5353494400000e0002746573742d6f6e6c790000050003020005000424"
+      },
+      "random": ""
+    },
+    {
+      "name": "wired_4301",
+      "inputs": {
+        "endpoint": {
+          "airPlayPort": 7000,
+          "publicKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sourceVersion": "550.10",
+          "deviceIdentifier": "02:00:00:00:00:01",
+          "ipv6Addresses": [
+            "fe80::1",
+            "2001:db8::1"
+          ]
+        }
+      },
+      "outputs": {
+        "message_id": 17153,
+        "frame": "40400094430100200000000c0000666538303a3a310000100000323030313a6462383a3a31000008000200001b580016000330323a30303a30303a30303a30303a303100004500043030303130323033303430353036303730383039306130623063306430653066313031313132313331343135313631373138313931613162316331643165316600000b00053535302e313000"
+      },
+      "random": ""
+    },
+    {
+      "name": "wireless_4301",
+      "inputs": {
+        "endpoint": {
+          "ssid": "Test-SSID",
+          "passphrase": "test-only",
+          "channel": 36,
+          "security": "WPA_WPA2",
+          "airPlayPort": 7000,
+          "deviceIdentifier": "02:00:00:00:00:01",
+          "publicKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sourceVersion": "550.10",
+          "ipAddresses": [
+            "192.0.2.1",
+            "fe80::1"
+          ],
+          "accessPointBssid": "020304050607"
+        }
+      },
+      "outputs": {
+        "message_id": 17153,
+        "frame": "404000b8430100440001000e0000546573742d5353494400000e0001746573742d6f6e6c79000005000224000e00033139322e302e322e3100000c0003666538303a3a310000050004020008000200001b580016000330323a30303a30303a30303a30303a303100004500043030303130323033303430353036303730383039306130623063306430653066313031313132313331343135313631373138313931613162316331643165316600000b00053535302e313000"
+      },
+      "random": ""
+    },
+    {
+      "name": "power_source_update",
+      "inputs": {
+        "available_current_ma": 2100
+      },
+      "outputs": {
+        "message_id": 44547,
+        "frame": "40400011ae030006000008340005000101"
+      },
+      "random": ""
+    },
+    {
+      "name": "subscription_0",
+      "inputs": {
+        "index": 0
+      },
+      "outputs": {
+        "message_id": 20480,
+        "frame": "4040002e5000001800000004000100040004000400060004000c0004001a00100001000400000004000100040007"
+      },
+      "random": ""
+    },
+    {
+      "name": "subscription_1",
+      "inputs": {
+        "index": 1
+      },
+      "outputs": {
+        "message_id": 20992,
+        "frame": "40400014520000060000002a0004000100040002"
+      },
+      "random": ""
+    },
+    {
+      "name": "subscription_2",
+      "inputs": {
+        "index": 2
+      },
+      "outputs": {
+        "message_id": 44544,
+        "frame": "40400012ae00000400040004000500040006"
+      },
+      "random": ""
+    },
+    {
+      "name": "subscription_3",
+      "inputs": {
+        "index": 3
+      },
+      "outputs": {
+        "message_id": 16727,
+        "frame": "404000124157000400000004000400040005"
+      },
+      "random": ""
+    },
+    {
+      "name": "subscription_4",
+      "inputs": {
+        "index": 4
+      },
+      "outputs": {
+        "message_id": 16724,
+        "frame": "4040001e415400040000000400010004000200040003000400040004000b"
+      },
+      "random": ""
+    },
+    {
+      "name": "link_loopback",
+      "inputs": {
+        "config": {
+          "maxOutgoing": 30,
+          "maxOutgoingDelta": 0,
+          "acknowledgementTimeoutMillis": 500,
+          "zeroAcknowledgements": false,
+          "controlSessionVersion": 1,
+          "maximumQueuedPackets": 64,
+          "maximumOutOfOrderPackets": 64,
+          "maximumPendingOutputBytes": 1048576,
+          "maximumPendingEvents": 256
+        },
+        "wired_initiator": false,
+        "control": "40400011ae030006000008340005000101",
+        "times_millis": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "outputs": {
+        "marker": "ff550200ee10",
+        "syn": "ff5a001d80630000a7011effff0fa001f404030a00010b02010c010210",
+        "ack": "ff5a00094063630098",
+        "control_packet": "ff5a001b4064630a7b40400011ae03000600000834000500010175"
+      },
+      "random": ""
+    }
+  ]
+}

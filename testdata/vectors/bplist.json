@@ -1,0 +1,752 @@
+{
+  "source": "DiPlay 28d6002ba00320f0ba745212160b08759e4f60b9 / ChairPlay f70368f9f1ea7046c436b772ba361d93dc86f9b7",
+  "cases": [
+    {
+      "name": "integer_0",
+      "inputs": {
+        "value": 0
+      },
+      "outputs": {
+        "encoded": "62706c6973743030100008000000000000010100000000000000010000000000000000000000000000000a",
+        "decoded": 0
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_255",
+      "inputs": {
+        "value": 255
+      },
+      "outputs": {
+        "encoded": "62706c697374303010ff08000000000000010100000000000000010000000000000000000000000000000a",
+        "decoded": 255
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_256",
+      "inputs": {
+        "value": 256
+      },
+      "outputs": {
+        "encoded": "62706c697374303011010008000000000000010100000000000000010000000000000000000000000000000b",
+        "decoded": 256
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_65535",
+      "inputs": {
+        "value": 65535
+      },
+      "outputs": {
+        "encoded": "62706c697374303011ffff08000000000000010100000000000000010000000000000000000000000000000b",
+        "decoded": 65535
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_65536",
+      "inputs": {
+        "value": 65536
+      },
+      "outputs": {
+        "encoded": "62706c6973743030120001000008000000000000010100000000000000010000000000000000000000000000000d",
+        "decoded": 65536
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_4294967295",
+      "inputs": {
+        "value": 4294967295
+      },
+      "outputs": {
+        "encoded": "62706c697374303012ffffffff08000000000000010100000000000000010000000000000000000000000000000d",
+        "decoded": 4294967295
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_4294967296",
+      "inputs": {
+        "value": 4294967296
+      },
+      "outputs": {
+        "encoded": "62706c6973743030130000000100000000080000000000000101000000000000000100000000000000000000000000000011",
+        "decoded": 4294967296
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_9223372036854775807",
+      "inputs": {
+        "value": 9223372036854775807
+      },
+      "outputs": {
+        "encoded": "62706c6973743030137fffffffffffffff080000000000000101000000000000000100000000000000000000000000000011",
+        "decoded": 9223372036854775807
+      },
+      "random": ""
+    },
+    {
+      "name": "integer_-1",
+      "inputs": {
+        "value": -1
+      },
+      "outputs": {
+        "encoded": "62706c697374303023bff0000000000000080000000000000101000000000000000100000000000000000000000000000011",
+        "decoded": -1.0
+      },
+      "random": ""
+    },
+    {
+      "name": "unsigned_max",
+      "inputs": {
+        "value": {
+          "uint": "18446744073709551615"
+        }
+      },
+      "outputs": {
+        "encoded": "62706c697374303013ffffffffffffffff080000000000000101000000000000000100000000000000000000000000000011",
+        "decoded": -1
+      },
+      "random": ""
+    },
+    {
+      "name": "real",
+      "inputs": {
+        "value": -0.25
+      },
+      "outputs": {
+        "encoded": "62706c697374303023bfd0000000000000080000000000000101000000000000000100000000000000000000000000000011",
+        "decoded": -0.25
+      },
+      "random": ""
+    },
+    {
+      "name": "unicode",
+      "inputs": {
+        "value": "音楽 🎵"
+      },
+      "outputs": {
+        "encoded": "62706c69737430306597f3697d0020d83cdfb5080000000000000101000000000000000100000000000000000000000000000013",
+        "decoded": "音楽 🎵"
+      },
+      "random": ""
+    },
+    {
+      "name": "data_15",
+      "inputs": {
+        "value": {
+          "data_hex": "000102030405060708090a0b0c0d0e"
+        }
+      },
+      "outputs": {
+        "encoded": "62706c69737430304f100f000102030405060708090a0b0c0d0e08000000000000010100000000000000010000000000000000000000000000001a",
+        "decoded": {
+          "data_hex": "000102030405060708090a0b0c0d0e"
+        }
+      },
+      "random": ""
+    },
+    {
+      "name": "nested",
+      "inputs": {
+        "value": {
+          "empty": [],
+          "items": [
+            true,
+            false,
+            {
+              "blob": {
+                "data_hex": "000102030405060708090a0b0c0d0e0f"
+              }
+            }
+          ]
+        }
+      },
+      "outputs": {
+        "encoded": "62706c6973743030d20102030455656d707479556974656d73a0a30506070908d1080954626c6f624f1010000102030405060708090a0b0c0d0e0f080d13191a1e1f2023280000000000000101000000000000000a0000000000000000000000000000003b",
+        "decoded": {
+          "empty": [],
+          "items": [
+            true,
+            false,
+            {
+              "blob": {
+                "data_hex": "000102030405060708090a0b0c0d0e0f"
+              }
+            }
+          ]
+        }
+      },
+      "random": ""
+    },
+    {
+      "name": "default_info",
+      "inputs": {
+        "config": {
+          "deviceName": "Cars",
+          "deviceId": "02:00:00:00:00:01",
+          "btMac": "02:00:00:00:00:02",
+          "sourceVersion": "550.10",
+          "main": {
+            "widthPixels": 800,
+            "heightPixels": 480,
+            "fps": 60,
+            "primaryInputDevice": 1,
+            "initialViewArea": 0,
+            "useIphoneCornerMask": false,
+            "mainDisplayDisableSafeArea": false
+          },
+          "rightHandDrive": false,
+          "port": 7000,
+          "entertainmentSampleRate": 48000,
+          "hevc": false,
+          "disableAudioOutput": false,
+          "microphone": false,
+          "microphoneOpus": true,
+          "manufacturer": "xcertplay",
+          "model": "xcertplay",
+          "oemLabel": "xcertplay",
+          "icons": [],
+          "videoInCar": false,
+          "mainBufferedAudio": false,
+          "speechWithout8And16Khz": false,
+          "callAtCallRate": false
+        },
+        "value": {
+          "sourceVersion": "550.10",
+          "features": 418060152546,
+          "statusFlags": 4,
+          "model": "xcertplay",
+          "manufacturer": "xcertplay",
+          "deviceID": "02:00:00:00:00:01",
+          "bluetoothIDs": [
+            "02:00:00:00:00:02"
+          ],
+          "name": "Cars",
+          "rightHandDrive": false,
+          "keepAliveLowPower": false,
+          "keepAliveSendStatsAsBody": false,
+          "modes": {
+            "resources": [
+              {
+                "resourceID": 1,
+                "transferType": 1,
+                "transferPriority": 100,
+                "takeConstraint": 100,
+                "borrowConstraint": 100,
+                "unborrowConstraint": 100
+              },
+              {
+                "resourceID": 2,
+                "transferType": 1,
+                "transferPriority": 100,
+                "takeConstraint": 100,
+                "borrowConstraint": 100,
+                "unborrowConstraint": 100
+              }
+            ],
+            "appStates": [
+              {
+                "appStateID": 2,
+                "state": false
+              },
+              {
+                "appStateID": 1,
+                "speechMode": -1
+              },
+              {
+                "appStateID": 3,
+                "state": false
+              }
+            ]
+          },
+          "audioLatencies": [
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "default"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "media"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "telephony"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "speechRecognition"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "alert"
+            },
+            {
+              "type": 101,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0
+            },
+            {
+              "type": 101,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "default"
+            },
+            {
+              "type": 102,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "default"
+            }
+          ],
+          "audioFormats": [
+            {
+              "type": 100,
+              "audioType": "compatibility",
+              "audioOutputFormats": 50172
+            },
+            {
+              "type": 101,
+              "audioType": "compatibility",
+              "audioOutputFormats": 50172
+            },
+            {
+              "type": 100,
+              "audioType": "default",
+              "audioOutputFormats": 1879098364
+            },
+            {
+              "type": 100,
+              "audioType": "alert",
+              "audioOutputFormats": 1879098364
+            },
+            {
+              "type": 100,
+              "audioType": "media",
+              "audioOutputFormats": 50172
+            },
+            {
+              "type": 100,
+              "audioType": "telephony",
+              "audioOutputFormats": 1879064916
+            },
+            {
+              "type": 100,
+              "audioType": "speechRecognition",
+              "audioOutputFormats": 1879064916
+            },
+            {
+              "type": 101,
+              "audioType": "default",
+              "audioOutputFormats": 1879098364
+            },
+            {
+              "type": 102,
+              "audioType": "media",
+              "audioOutputFormats": 8388608
+            }
+          ],
+          "extendedFeatures": [
+            "vocoderInfo",
+            "enhancedRequestCarUI"
+          ],
+          "displays": [
+            {
+              "uuid": "b7e6c5a0-1111-4000-8000-000000000001",
+              "type": 110,
+              "maxFPS": 60,
+              "widthPixels": 800,
+              "heightPixels": 480,
+              "widthPhysical": 200,
+              "heightPhysical": 120,
+              "features": 10,
+              "primaryInputDevice": 1,
+              "uiAppearanceMode": 0,
+              "uiAppearanceSetting": 0,
+              "mapAppearanceMode": 0,
+              "mapAppearanceSetting": 0,
+              "viewAreas": [
+                {
+                  "widthPixels": 800,
+                  "heightPixels": 480,
+                  "originXPixels": 0,
+                  "originYPixels": 0,
+                  "safeArea": {
+                    "widthPixels": 800,
+                    "heightPixels": 480,
+                    "originXPixels": 0,
+                    "originYPixels": 0,
+                    "drawUIOutsideSafeArea": true
+                  }
+                }
+              ],
+              "initialViewArea": 0
+            }
+          ],
+          "hidDevices": [
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2a",
+              "name": "xcertplay Touchscreen",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "050d0904a101050d0922a1020938750895018102150025010933750195018102950781030501262003093075109501810226e00109318102c0050d0922a1020938750895018102150025010933750195018102950781030501262003093075109501810226e00109318102c0c0"
+              }
+            },
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2b",
+              "name": "xcertplay Knob",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "05010908a1010509090115002501750195018102050c0a23020a2402950281029505810105010901a100093009311581257f750895028102c009381581257f750895018106c0"
+              }
+            },
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2c",
+              "name": "xcertplay Media",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "050c0901a10115002506050c0a00000ab0000ab1000acd000ab5000ab6000a9e02750895018100c0"
+              }
+            },
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2d",
+              "name": "xcertplay Telephony",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "050b0907a10115002511050b0900092009210926092f09b009b109b209b309b409b509b609b709b809b909ba09bb0507092a750895018100c0"
+              }
+            }
+          ]
+        }
+      },
+      "outputs": {
+        "encoded": "62706c6973743030df1011000100020003000400050006000700080009000a000b000c000d000e000f001000110012001300140015001600170018001a001b001c001d001e004c009a00da00dd01125d736f7572636556657273696f6e5866656174757265735b737461747573466c616773556d6f64656c5c6d616e7566616374757265725864657669636549445c626c7565746f6f7468494473546e616d655e726967687448616e6444726976655f10116b656570416c6976654c6f77506f7765725f10186b656570416c69766553656e6453746174734173426f6479556d6f6465735e617564696f4c6174656e636965735c617564696f466f726d6174735f1010657874656e646564466561747572657358646973706c6179735a68696444657669636573563535302e313013000000615653aee21004597863657274706c6179597863657274706c61795f101130323a30303a30303a30303a30303a3031a100195f101130323a30303a30303a30303a30303a30325443617273080808d2001f00200021003c597265736f757263657359617070537461746573a20022002fd60023002400250026002700280029002a002b002c002d002e5a7265736f7572636549445c7472616e73666572547970655f10107472616e736665725072696f726974795e74616b65436f6e73747261696e745f1010626f72726f77436f6e73747261696e745f1012756e626f72726f77436f6e73747261696e74100110011064106410641064d60030003100320033003400350036003700380039003a003b5a7265736f7572636549445c7472616e73666572547970655f10107472616e736665725072696f726974795e74616b65436f6e73747261696e745f1010626f72726f77436f6e73747261696e745f1012756e626f72726f77436f6e73747261696e74100210011064106410641064a3003d00420047d2003e003f004000415a61707053746174654944557374617465100208d200430044004500465a617070537461746549445a7370656563684d6f6465100123bff0000000000000d200480049004a004b5a61707053746174654944557374617465100308a9004d0054005d0066006f0078008100880091d3004e004f005000510052005354747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f73106410001000d400550056005700580059005a005b005c54747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f547970651064100010005764656661756c74d4005e005f00600061006200630064006554747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f54797065106410001000556d65646961d4006700680069006a006b006c006d006e54747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f547970651064100010005974656c6570686f6e79d40070007100720073007400750076007754747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f547970651064100010005f10117370656563685265636f676e6974696f6ed40079007a007b007c007d007e007f008054747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f5479706510641000100055616c657274d300820083008400850086008754747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f73106510001000d40089008a008b008c008d008e008f009054747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f547970651065100010005764656661756c74d40092009300940095009600970098009954747970655f1012696e7075744c6174656e63794d6963726f735f10136f75747075744c6174656e63794d6963726f7359617564696f547970651066100010005764656661756c74a9009b00a200a900b000b700be00c500cc00d3d3009c009d009e009f00a000a1547479706559617564696f547970655f1012617564696f4f7574707574466f726d61747310645d636f6d7061746962696c69747911c3fcd300a300a400a500a600a700a8547479706559617564696f547970655f1012617564696f4f7574707574466f726d61747310655d636f6d7061746962696c69747911c3fcd300aa00ab00ac00ad00ae00af547479706559617564696f547970655f1012617564696f4f7574707574466f726d61747310645764656661756c74127000c3fcd300b100b200b300b400b500b6547479706559617564696f547970655f1012617564696f4f7574707574466f726d617473106455616c657274127000c3fcd300b800b900ba00bb00bc00bd547479706559617564696f547970655f1012617564696f4f7574707574466f726d6174731064556d6564696111c3fcd300bf00c000c100c200c300c4547479706559617564696f547970655f1012617564696f4f7574707574466f726d61747310645974656c6570686f6e791270004154d300c600c700c800c900ca00cb547479706559617564696f547970655f1012617564696f4f7574707574466f726d61747310645f10117370656563685265636f676e6974696f6e1270004154d300cd00ce00cf00d000d100d2547479706559617564696f547970655f1012617564696f4f7574707574466f726d61747310655764656661756c74127000c3fcd300d400d500d600d700d800d9547479706559617564696f547970655f1012617564696f4f7574707574466f726d6174731066556d656469611200800000a200db00dc5b766f636f646572496e666f5f1014656e68616e636564526571756573744361725549a100dedf100f00df00e000e100e200e300e400e500e600e700e800e900ea00eb00ec00ed00ee00ef00f000f100f200f300f400f500f600f700f800f900fa00fb011154757569645474797065566d61784650535b7769647468506978656c735c686569676874506978656c735d7769647468506879736963616c5e686569676874506879736963616c5866656174757265735f10127072696d617279496e7075744465766963655f10107569417070656172616e63654d6f64655f10137569417070656172616e636553657474696e675f10116d6170417070656172616e63654d6f64655f10146d6170417070656172616e636553657474696e67597669657741726561735f100f696e697469616c56696577417265615f102462376536633561302d313131312d343030302d383030302d303030303030303030303031106e103c1103201101e010c81078100a10011000100010001000a100fcd500fd00fe00ff01000101010201030104010501065b7769647468506978656c735c686569676874506978656c735d6f726967696e58506978656c735d6f726967696e59506978656c735873616665417265611103201101e010001000d5010701080109010a010b010c010d010e010f01105b7769647468506978656c735c686569676874506978656c735d6f726967696e58506978656c735d6f726967696e59506978656c735f10156472617755494f75747369646553616665417265611103201101e010001000091000a40113012201310140d7011401150116011701180119011a011b011c011d011e011f012001215c68696450726f6475637449445b68696456656e646f7249445e686964436f756e747279436f64655475756964546e616d655b646973706c6179555549445d68696444657363726970746f721001100210005832613261326132615f10157863657274706c617920546f75636873637265656e5f102462376536633561302d313131312d343030302d383030302d3030303030303030303030314f106d050d0904a101050d0922a1020938750895018102150025010933750195018102950781030501262003093075109501810226e00109318102c0050d0922a1020938750895018102150025010933750195018102950781030501262003093075109501810226e00109318102c0c0d70123012401250126012701280129012a012b012c012d012e012f01305c68696450726f6475637449445b68696456656e646f7249445e686964436f756e747279436f64655475756964546e616d655b646973706c6179555549445d68696444657363726970746f721001100210005832613261326132625e7863657274706c6179204b6e6f625f102462376536633561302d313131312d343030302d383030302d3030303030303030303030314f104605010908a1010509090115002501750195018102050c0a23020a2402950281029505810105010901a100093009311581257f750895028102c009381581257f750895018106c0d701320133013401350136013701380139013a013b013c013d013e013f5c68696450726f6475637449445b68696456656e646f7249445e686964436f756e747279436f64655475756964546e616d655b646973706c6179555549445d68696444657363726970746f721001100210005832613261326132635f100f7863657274706c6179204d656469615f102462376536633561302d313131312d343030302d383030302d3030303030303030303030314f1028050c0901a10115002506050c0a00000ab0000ab1000acd000ab5000ab6000a9e02750895018100c0d7014101420143014401450146014701480149014a014b014c014d014e5c68696450726f6475637449445b68696456656e646f7249445e686964436f756e747279436f64655475756964546e616d655b646973706c6179555549445d68696444657363726970746f721001100210005832613261326132645f10137863657274706c61792054656c6570686f6e795f102462376536633561302d313131312d343030302d383030302d3030303030303030303030314f1039050b0907a10115002511050b0900092009210926092f09b009b109b209b309b409b509b609b709b809b909ba09bb0507092a750895018100c00008004f005d0066007200780085008e009b00a000af00c300de00e400f301000113011c0127012e013701390143014d016101640178017d017e017f018001890193019d01a201bb01c601d301e601f50208021d021f022102230225022702290242024d025a026d027c028f02a402a602a802aa02ac02ae02b002b702c002cb02d102d302d402dd02e802f302f502fe030703120318031a031b032e033b03400355036b036d036f037103820387039c03b203bc03be03c003c203ca03db03e003f5040b041504170419041b042104320437044c0462046c046e04700472047c048d049204a704bd04c704c904cb04cd04e104f204f7050c0522052c052e0530053205380545054a055f057505770579057b058c059105a605bc05c605c805ca05cc05d405e505ea05ff0615061f062106230625062d0640064d0652065c06710673068106840691069606a006b506b706c506c806d506da06e406f906fb070307080715071a07240739073b0741074607530758076207770779077f0782078f0794079e07b307b507bf07c407d107d607e007f507f7080b0810081d0822082c08410843084b0850085d0862086c088108830889088e0893089f08b608b908f808fd09020909091509220930093f0948095d09700986099a09b109bb09cd09f409f609f809fb09fe0a000a020a040a060a080a0a0a0c0a0e0a110a260a320a3f0a4d0a5b0a640a670a6a0a6c0a6e0a830a8f0a9c0aaa0ab80ad00ad30ad60ad80ada0adb0add0ae60b030b100b1c0b2b0b300b350b410b4f0b510b530b550b5e0b760b9d0c0d0c2a0c370c430c520c570c5c0c680c760c780c7a0c7c0c850c940cbb0d040d210d2e0d3a0d490d4e0d530d5f0d6d0d6f0d710d730d7c0d8e0db50de00dfd0e0a0e160e250e2a0e2f0e3b0e490e4b0e4d0e4f0e580e6e0e950000000000000202000000000000014f00000000000000000000000000000ed1",
+        "decoded": {
+          "sourceVersion": "550.10",
+          "features": 418060152546,
+          "statusFlags": 4,
+          "model": "xcertplay",
+          "manufacturer": "xcertplay",
+          "deviceID": "02:00:00:00:00:01",
+          "bluetoothIDs": [
+            "02:00:00:00:00:02"
+          ],
+          "name": "Cars",
+          "rightHandDrive": false,
+          "keepAliveLowPower": false,
+          "keepAliveSendStatsAsBody": false,
+          "modes": {
+            "resources": [
+              {
+                "resourceID": 1,
+                "transferType": 1,
+                "transferPriority": 100,
+                "takeConstraint": 100,
+                "borrowConstraint": 100,
+                "unborrowConstraint": 100
+              },
+              {
+                "resourceID": 2,
+                "transferType": 1,
+                "transferPriority": 100,
+                "takeConstraint": 100,
+                "borrowConstraint": 100,
+                "unborrowConstraint": 100
+              }
+            ],
+            "appStates": [
+              {
+                "appStateID": 2,
+                "state": false
+              },
+              {
+                "appStateID": 1,
+                "speechMode": -1.0
+              },
+              {
+                "appStateID": 3,
+                "state": false
+              }
+            ]
+          },
+          "audioLatencies": [
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "default"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "media"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "telephony"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "speechRecognition"
+            },
+            {
+              "type": 100,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "alert"
+            },
+            {
+              "type": 101,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0
+            },
+            {
+              "type": 101,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "default"
+            },
+            {
+              "type": 102,
+              "inputLatencyMicros": 0,
+              "outputLatencyMicros": 0,
+              "audioType": "default"
+            }
+          ],
+          "audioFormats": [
+            {
+              "type": 100,
+              "audioType": "compatibility",
+              "audioOutputFormats": 50172
+            },
+            {
+              "type": 101,
+              "audioType": "compatibility",
+              "audioOutputFormats": 50172
+            },
+            {
+              "type": 100,
+              "audioType": "default",
+              "audioOutputFormats": 1879098364
+            },
+            {
+              "type": 100,
+              "audioType": "alert",
+              "audioOutputFormats": 1879098364
+            },
+            {
+              "type": 100,
+              "audioType": "media",
+              "audioOutputFormats": 50172
+            },
+            {
+              "type": 100,
+              "audioType": "telephony",
+              "audioOutputFormats": 1879064916
+            },
+            {
+              "type": 100,
+              "audioType": "speechRecognition",
+              "audioOutputFormats": 1879064916
+            },
+            {
+              "type": 101,
+              "audioType": "default",
+              "audioOutputFormats": 1879098364
+            },
+            {
+              "type": 102,
+              "audioType": "media",
+              "audioOutputFormats": 8388608
+            }
+          ],
+          "extendedFeatures": [
+            "vocoderInfo",
+            "enhancedRequestCarUI"
+          ],
+          "displays": [
+            {
+              "uuid": "b7e6c5a0-1111-4000-8000-000000000001",
+              "type": 110,
+              "maxFPS": 60,
+              "widthPixels": 800,
+              "heightPixels": 480,
+              "widthPhysical": 200,
+              "heightPhysical": 120,
+              "features": 10,
+              "primaryInputDevice": 1,
+              "uiAppearanceMode": 0,
+              "uiAppearanceSetting": 0,
+              "mapAppearanceMode": 0,
+              "mapAppearanceSetting": 0,
+              "viewAreas": [
+                {
+                  "widthPixels": 800,
+                  "heightPixels": 480,
+                  "originXPixels": 0,
+                  "originYPixels": 0,
+                  "safeArea": {
+                    "widthPixels": 800,
+                    "heightPixels": 480,
+                    "originXPixels": 0,
+                    "originYPixels": 0,
+                    "drawUIOutsideSafeArea": true
+                  }
+                }
+              ],
+              "initialViewArea": 0
+            }
+          ],
+          "hidDevices": [
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2a",
+              "name": "xcertplay Touchscreen",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "050d0904a101050d0922a1020938750895018102150025010933750195018102950781030501262003093075109501810226e00109318102c0050d0922a1020938750895018102150025010933750195018102950781030501262003093075109501810226e00109318102c0c0"
+              }
+            },
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2b",
+              "name": "xcertplay Knob",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "05010908a1010509090115002501750195018102050c0a23020a2402950281029505810105010901a100093009311581257f750895028102c009381581257f750895018106c0"
+              }
+            },
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2c",
+              "name": "xcertplay Media",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "050c0901a10115002506050c0a00000ab0000ab1000acd000ab5000ab6000a9e02750895018100c0"
+              }
+            },
+            {
+              "hidProductID": 1,
+              "hidVendorID": 2,
+              "hidCountryCode": 0,
+              "uuid": "2a2a2a2d",
+              "name": "xcertplay Telephony",
+              "displayUUID": "b7e6c5a0-1111-4000-8000-000000000001",
+              "hidDescriptor": {
+                "data_hex": "050b0907a10115002511050b0900092009210926092f09b009b109b209b309b409b509b609b709b809b909ba09bb0507092a750895018100c0"
+              }
+            }
+          ]
+        }
+      },
+      "random": ""
+    },
+    {
+      "name": "setup_session",
+      "inputs": {
+        "value": {
+          "timingPort": 50001,
+          "eventPort": 50002,
+          "enabledFeatures": [
+            "iAPChannel",
+            "viewAreas"
+          ]
+        }
+      },
+      "outputs": {
+        "encoded": "62706c6973743030d30102030405065a74696d696e67506f7274596576656e74506f72745f100f656e61626c6564466561747572657311c35111c352a207085a6941504368616e6e656c59766965774172656173080f1a2436393c3f4a0000000000000101000000000000000900000000000000000000000000000054",
+        "decoded": {
+          "timingPort": 50001,
+          "eventPort": 50002,
+          "enabledFeatures": [
+            "iAPChannel",
+            "viewAreas"
+          ]
+        }
+      },
+      "random": ""
+    },
+    {
+      "name": "setup_streams",
+      "inputs": {
+        "value": {
+          "streams": [
+            {
+              "type": 110,
+              "dataPort": 50003
+            },
+            {
+              "type": 100,
+              "dataPort": 50004,
+              "controlPort": 50005
+            }
+          ]
+        }
+      },
+      "outputs": {
+        "encoded": "62706c6973743030d101025773747265616d73a20308d20405060754747970655864617461506f7274106e11c353d3090a0b0c0d0e54747970655864617461506f72745b636f6e74726f6c506f7274106411c35411c355080b13161b20292b2e353a434f51540000000000000101000000000000000f00000000000000000000000000000057",
+        "decoded": {
+          "streams": [
+            {
+              "type": 110,
+              "dataPort": 50003
+            },
+            {
+              "type": 100,
+              "dataPort": 50004,
+              "controlPort": 50005
+            }
+          ]
+        }
+      },
+      "random": ""
+    }
+  ]
+}

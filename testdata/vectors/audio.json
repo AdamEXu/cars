@@ -1,0 +1,35 @@
+{
+  "source": "DiPlay 28d6002ba00320f0ba745212160b08759e4f60b9 / ChairPlay f70368f9f1ea7046c436b772ba361d93dc86f9b7",
+  "cases": [
+    {
+      "name": "rtp_0",
+      "inputs": {
+        "key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        "counter": 0,
+        "header": "8060fffff102030455667788",
+        "payload": "e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0001020304050607"
+      },
+      "outputs": {
+        "packet": "8060fffff10203045566778861f6df680fbd4aa03aede5a706ab0f9c1dbfe91deede4a188918ca8a54e1b83bc2f635cf752bf1ed827d63837c8f8af6990000000000000000",
+        "rtp": "8060fffff102030455667788e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0001020304050607",
+        "sample": -251526396
+      },
+      "random": ""
+    },
+    {
+      "name": "rtp_4328719365",
+      "inputs": {
+        "key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        "counter": 4328719365,
+        "header": "8060fffff102030455667788",
+        "payload": "e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0001020304050607"
+      },
+      "outputs": {
+        "packet": "8060fffff102030455667788ae28f988d82f661488a4745244c4a77b0689ed721a521b30ff2ea524d8c5a6eca5c173ee2cc4677f21e2093e1cb83d773d0504030201000000",
+        "rtp": "8060fffff102030455667788e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0001020304050607",
+        "sample": -251526396
+      },
+      "random": ""
+    }
+  ]
+}
