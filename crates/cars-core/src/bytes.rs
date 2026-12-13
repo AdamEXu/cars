@@ -29,11 +29,12 @@ pub fn to_hex_string(bytes: &[u8]) -> String {
 /// Parses hexadecimal text (either case, optional whitespace between bytes); None when malformed.
 pub fn from_hex(text: &str) -> Option<Vec<u8>> {
     let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if digits.len() % 2 != 0 {
+    let (pairs, rest) = digits.as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    digits
-        .chunks_exact(2)
+    pairs
+        .iter()
         .map(|pair| {
             let high = char::from(pair[0]).to_digit(16)?;
             let low = char::from(pair[1]).to_digit(16)?;

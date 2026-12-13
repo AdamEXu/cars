@@ -8,9 +8,15 @@ edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.90"
 
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+type_complexity = "allow"
+too_many_arguments = "allow"
 
 [profile.dev.package."*"]
 opt-level = 3

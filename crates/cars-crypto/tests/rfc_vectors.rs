@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use cars_core::bytes::from_hex;
 use cars_crypto::*;
 
