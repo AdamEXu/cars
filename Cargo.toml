@@ -42,6 +42,7 @@ chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.10", features = ["derive"] }
 cms = "0.2.3"
 cpal = "0.18.2"
+futures-core = "0.3"
 crossbeam-channel = "0.5.17"
 ctr = "0.10.1"
 dirs = "7.0.0"
