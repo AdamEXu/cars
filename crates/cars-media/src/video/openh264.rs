@@ -1,2 +1,139 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/media/VideoDecoder.kt).
+
+use cars_airplay::VideoCodec;
+use openh264::decoder::Decoder;
+use openh264::formats::YUVSource;
+
+use super::{PixelFormat, VideoDecoder, VideoFrame};
+use crate::MediaError;
+
+/// Software H.264 through the bundled OpenH264: Annex B in, tightly packed I420 out.
+#[derive(Default)]
+pub struct Openh264Decoder {
+    decoder: Option<Decoder>,
+}
+
+impl Openh264Decoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn fresh() -> Result<Decoder, MediaError> {
+        Decoder::new().map_err(|error| MediaError::Decode(format!("cannot open the H264 decoder ({error})")))
+    }
+}
+
+impl VideoDecoder for Openh264Decoder {
+    /// A configuration starts the stream again with a fresh decoder, fed `annex_b_parameter_sets` (SPS and PPS) at
+    /// once; none (empty) leaves the stream to bring its own.
+    fn configure(&mut self, codec: VideoCodec, annex_b_parameter_sets: &[u8]) -> Result<(), MediaError> {
+        if codec != VideoCodec::H264 {
+            self.decoder = None;
+            return Err(MediaError::Unsupported(format!("OpenH264 has no {codec:?} decoder")));
+        }
+        let mut decoder = Self::fresh()?;
+        if !annex_b_parameter_sets.is_empty() {
+            decoder
+                .decode(annex_b_parameter_sets)
+                .map_err(|error| MediaError::Decode(format!("parameter sets rejected: {error}")))?;
+        }
+        self.decoder = Some(decoder);
+        Ok(())
+    }
+
+    fn decode(&mut self, annex_b: &[u8]) -> Result<Vec<VideoFrame>, MediaError> {
+        let decoder = match &mut self.decoder {
+            Some(decoder) => decoder,
+            empty => empty.insert(Self::fresh()?),
+        };
+        match decoder.decode(annex_b) {
+            Ok(Some(picture)) => Ok(vec![copy_i420(&picture)?]),
+            Ok(None) => Ok(Vec::new()),
+            Err(error) => Err(MediaError::Decode(format!("decode failed: {error}"))),
+        }
+    }
+}
+
+fn copy_i420(picture: &impl YUVSource) -> Result<VideoFrame, MediaError> {
+    let (width, height) = picture.dimensions();
+    let (y_stride, u_stride, v_stride) = picture.strides();
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    let planes = vec![
+        pack_plane(picture.y(), y_stride, width, height)?,
+        pack_plane(picture.u(), u_stride, chroma_width, chroma_height)?,
+        pack_plane(picture.v(), v_stride, chroma_width, chroma_height)?,
+    ];
+    Ok(VideoFrame {
+        width: u32::try_from(width).map_err(|_| MediaError::Decode(format!("picture width {width}")))?,
+        height: u32::try_from(height).map_err(|_| MediaError::Decode(format!("picture height {height}")))?,
+        format: PixelFormat::I420,
+        planes,
+        strides: vec![width, chroma_width, chroma_width],
+        sender_nanos: 0,
+    })
+}
+
+pub(crate) fn pack_plane(source: &[u8], stride: usize, width: usize, height: usize) -> Result<Vec<u8>, MediaError> {
+    let mut packed = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let start = row * stride;
+        let line = source
+            .get(start..start + width)
+            .ok_or_else(|| MediaError::Decode(format!("plane of {} bytes is short of row {row}", source.len())))?;
+        packed.extend_from_slice(line);
+    }
+    Ok(packed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nal::fixtures::*;
+    use super::*;
+
+    #[test]
+    fn decodes_annex_b_stream_with_the_sps_pps_of_avcc() {
+        let mut decoder = Openh264Decoder::new();
+        decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        let mut frames = Vec::new();
+        for index in 0..3 {
+            frames.extend(decoder.decode(&avc_frame(index)).unwrap());
+        }
+        assert_eq!(frames.len(), 3);
+        for frame in frames {
+            assert_eq!(frame.width, 320);
+            assert_eq!(frame.height, 240);
+            assert_eq!(frame.format, PixelFormat::I420);
+            assert_eq!(frame.strides, vec![320, 160, 160]);
+            assert_eq!(frame.planes[0].len(), 320 * 240);
+            assert_eq!(frame.planes[1].len(), 160 * 120);
+            assert_eq!(frame.planes[2].len(), 160 * 120);
+        }
+    }
+
+    #[test]
+    fn a_new_configuration_starts_again() {
+        let mut decoder = Openh264Decoder::new();
+        decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        assert_eq!(decoder.decode(&avc_frame(0)).unwrap().len(), 1);
+        decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        assert_eq!(decoder.decode(&avc_frame(0)).unwrap().len(), 1);
+        assert_eq!(decoder.decode(&avc_frame(1)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hevc_is_unsupported() {
+        let mut decoder = Openh264Decoder::new();
+        assert!(matches!(
+            decoder.configure(VideoCodec::H265, &[]),
+            Err(MediaError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn pack_plane_drops_row_padding_and_rejects_short_planes() {
+        assert_eq!(pack_plane(&[1, 2, 0, 3, 4, 0], 3, 2, 2).unwrap(), vec![1, 2, 3, 4]);
+        assert!(pack_plane(&[1, 2, 0, 3], 3, 2, 2).is_err());
+    }
+}
