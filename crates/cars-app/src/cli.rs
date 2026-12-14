@@ -115,6 +115,10 @@ impl DeviceSources for SystemDevices {
     }
 }
 
+pub(crate) fn is_iphone(device: &UsbDeviceInfo) -> bool {
+    device.vendor_id == APPLE_VENDOR_ID && device.product_id & 0xff00 == 0x1200
+}
+
 fn is_phone(device: &PairedDevice) -> bool {
     (device.class_of_device >> 8) & 0x1f == MAJOR_CLASS_PHONE
 }
@@ -123,10 +127,7 @@ pub(crate) fn list_devices(out: &mut dyn Write, sources: &dyn DeviceSources) -> 
     writeln!(out, "iPhones on USB:")?;
     match sources.usb_devices() {
         Ok(devices) => {
-            let iphones: Vec<&UsbDeviceInfo> = devices
-                .iter()
-                .filter(|device| device.vendor_id == APPLE_VENDOR_ID)
-                .collect();
+            let iphones: Vec<&UsbDeviceInfo> = devices.iter().filter(|device| is_iphone(device)).collect();
             if iphones.is_empty() {
                 writeln!(out, "  none")?;
             }
@@ -300,6 +301,13 @@ mod tests {
                     vendor_id: APPLE_VENDOR_ID,
                     product_id: 0x12a8,
                     serial: Some("00008030-001A2C3E0E12802E".into()),
+                    device_class: 0,
+                },
+                UsbDeviceInfo {
+                    key: "1-4".into(),
+                    vendor_id: APPLE_VENDOR_ID,
+                    product_id: 0x029c,
+                    serial: None,
                     device_class: 0,
                 },
                 UsbDeviceInfo {

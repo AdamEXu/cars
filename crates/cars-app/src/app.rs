@@ -54,7 +54,6 @@ const CABLE_POLL: Duration = Duration::from_secs(2);
 const MFI_STARTUP_PROBE_TIMEOUT_MILLIS: u64 = 15_000;
 const MFI_FALLBACK_DIR: &str = LocalMfiAuthenticationClient::DIRECTORY;
 const MFI_FILES: [&str; 2] = ["identity.pk8", "certificate.p7b"];
-const APPLE_VENDOR_ID: u16 = cli::APPLE_VENDOR_ID;
 
 pub(crate) fn main(cli: &Cli, log_file: Arc<LogFile>) -> anyhow::Result<()> {
     match cli.command_or_run() {
@@ -146,13 +145,17 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
         tracing::warn!("Ctrl-C is not handled: {error}");
     }
     let input = core.clone();
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("window-input".to_owned())
         .spawn(move || {
             for event in events_rx {
                 input.input(event);
             }
-        })?;
+        })
+    {
+        core.close_within(CLOSE_BUDGET);
+        return Err(error.into());
+    }
 
     let result = run_window();
     tracing::info!("closing: the main window closed");
@@ -386,13 +389,9 @@ impl UsbProbe {
             return cars_usb::usbmuxd::list_devices(&cars_usb::UsbmuxdAddr::default())
                 .is_ok_and(|devices| !devices.is_empty());
         }
-        self.host.as_ref().is_some_and(|host| {
-            host.devices().is_ok_and(|devices| {
-                devices
-                    .iter()
-                    .any(|device| device.vendor_id == APPLE_VENDOR_ID && device.product_id & 0xff00 == 0x1200)
-            })
-        })
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.devices().is_ok_and(|devices| devices.iter().any(cli::is_iphone)))
     }
 
     fn checker(self: &Arc<Self>) -> Arc<dyn Fn() -> bool + Send + Sync> {
