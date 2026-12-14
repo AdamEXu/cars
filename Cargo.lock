@@ -601,6 +601,7 @@ dependencies = [
  "cars-mfi",
  "cars-usb",
  "crossbeam-channel",
+ "futures-core",
  "if-addrs 0.16.0",
  "libc",
  "mdns-sd",
