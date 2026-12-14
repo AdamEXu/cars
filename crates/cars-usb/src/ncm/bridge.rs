@@ -283,7 +283,7 @@ impl NcmUsbBridge {
         UsbError::DeviceUnavailable(message)
     }
 
-    fn read_chunk(&self, timeout_millis: u64) -> Result<Option<Vec<u8>>, UsbError> {
+    fn read_chunk(&self, read: &mut ReadState, timeout_millis: u64) -> Result<Option<Vec<u8>>, UsbError> {
         self.check_open()?;
         match self
             .data
@@ -291,11 +291,50 @@ impl NcmUsbBridge {
         {
             Ok(Some(chunk)) if !chunk.is_empty() => Ok(Some(chunk)),
             Ok(_) => Ok(None),
+            Err(UsbError::Protocol(message)) => {
+                self.check_open()?;
+                self.recover_from_read_error(read, &message)?;
+                Ok(None)
+            }
             Err(error) => {
                 self.check_open()?;
                 Err(self.fail_session(format!("NCM read failed: {error}")))
             }
         }
+    }
+
+    /// A damaged bulk-in transfer (CRC, babble, a stall) can surface as an error that carries none
+    /// of its bytes, so whatever is buffered may be the head of a block whose tail is lost. Drop it
+    /// and let resynchronization realign on the next valid header. Every error is charged against
+    /// the same window as other stream damage, so a persistent fault still fails the session.
+    fn recover_from_read_error(&self, read: &mut ReadState, message: &str) -> Result<(), UsbError> {
+        let reason = format!("NCM read error: {message}");
+        self.charge_resync(read, &reason)?;
+        if read.resync_reason.is_none() {
+            read.resync_count += 1;
+            read.resync_reason = Some(reason);
+            read.resync_skipped = 0;
+        }
+        read.resync_skipped += read.buffered.len();
+        read.buffered.clear();
+        read.optional_short_packet_pad = false;
+        Ok(())
+    }
+
+    fn charge_resync(&self, read: &mut ReadState, reason: &str) -> Result<(), UsbError> {
+        let now = nano_time();
+        while read
+            .resync_times
+            .front()
+            .is_some_and(|first| now.saturating_sub(*first) > RESYNC_WINDOW_NANOS)
+        {
+            read.resync_times.pop_front();
+        }
+        if read.resync_times.len() >= MAX_RESYNCS_PER_WINDOW {
+            return Err(self.fail_session(format!("{reason} (repeated)")));
+        }
+        read.resync_times.push_back(now);
+        Ok(())
     }
 
     fn drain_frames(&self, read: &mut ReadState) -> Result<(), UsbError> {
@@ -345,24 +384,14 @@ impl NcmUsbBridge {
     }
 
     /// A bulk transfer that failed part way (babble, CRC, a dropped packet) can be reaped as a
-    /// normal completion with whatever bytes arrived, so a damaged NTB can leave the stream
-    /// misaligned. Like Linux cdc_ncm, drop the damaged bytes and continue at the next valid NTB16
-    /// header; TCP resends what was lost. Returns false while no header is buffered yet. Damage
-    /// that keeps recurring still fails the session, as before.
+    /// normal completion with whatever bytes arrived, or as an error that carries none (see
+    /// `recover_from_read_error`), so a damaged NTB can leave the stream misaligned. Like Linux
+    /// cdc_ncm, drop the damaged bytes and continue at the next valid NTB16 header; TCP resends
+    /// what was lost. Returns false while no header is buffered yet. Damage that keeps recurring
+    /// within `RESYNC_WINDOW_NANOS` still fails the session.
     fn resynchronize(&self, read: &mut ReadState, reason: &str) -> Result<bool, UsbError> {
         if read.resync_reason.is_none() {
-            let now = nano_time();
-            while read
-                .resync_times
-                .front()
-                .is_some_and(|first| now.saturating_sub(*first) > RESYNC_WINDOW_NANOS)
-            {
-                read.resync_times.pop_front();
-            }
-            if read.resync_times.len() >= MAX_RESYNCS_PER_WINDOW {
-                return Err(self.fail_session(format!("{reason} (repeated)")));
-            }
-            read.resync_times.push_back(now);
+            self.charge_resync(read, reason)?;
             read.resync_count += 1;
             read.resync_reason = Some(reason.to_string());
             read.resync_skipped = 0;
@@ -432,11 +461,11 @@ impl EthernetLink for NcmUsbBridge {
         } else {
             timeout_millis.min(NOT_READY_WRITE_TIMEOUT_MILLIS)
         };
-        match self.data.bulk_out(self.out_endpoint, &block, timeout) {
-            Ok(()) => {}
+        let short_write = match self.data.bulk_out(self.out_endpoint, &block, timeout) {
+            Ok(()) => None,
             // Before StartCarPlaySession the phone keeps the NCM data path NAKed. The resulting
-            // timeout is not a detach and later packets must be allowed to retry.
-            Err(UsbError::TimedOut(_) | UsbError::Protocol(_)) => {
+            // timeout or stall is not a detach and later packets must be allowed to retry.
+            Err(UsbError::TimedOut(_) | UsbError::Protocol(_) | UsbError::ShortWrite { transferred: 0, .. }) => {
                 if !write.bulk_out_accepted {
                     write.not_ready_frames += 1;
                 }
@@ -446,8 +475,9 @@ impl EthernetLink for NcmUsbBridge {
                 }
                 return Ok(());
             }
+            Err(UsbError::ShortWrite { transferred, total }) => Some((transferred, total)),
             Err(error) => return Err(error),
-        }
+        };
         if !write.bulk_out_accepted {
             write.bulk_out_accepted = true;
             self.link_opened_at_nanos.store(nano_time(), Ordering::SeqCst);
@@ -455,6 +485,11 @@ impl EthernetLink for NcmUsbBridge {
                 "NCM bulk-out ready after {} dropped frames",
                 write.not_ready_frames
             ));
+        }
+        if let Some((transferred, total)) = short_write {
+            return Err(UsbError::DeviceUnavailable(format!(
+                "NCM write transferred {transferred} of {total} bytes"
+            )));
         }
         self.traffic.sent();
         if write.logged_write_timeout {
@@ -486,7 +521,7 @@ impl EthernetLink for NcmUsbBridge {
             if remaining == 0 {
                 return Ok(None);
             }
-            let Some(chunk) = self.read_chunk(remaining.min(READ_POLL_MILLIS))? else {
+            let Some(chunk) = self.read_chunk(&mut read, remaining.min(READ_POLL_MILLIS))? else {
                 continue;
             };
             read.buffered.extend_from_slice(&chunk);
@@ -704,6 +739,9 @@ mod tests {
         chunks: Mutex<VecDeque<Vec<u8>>>,
         completions: AtomicUsize,
         write_results: Mutex<VecDeque<bool>>,
+        write_errors: Mutex<VecDeque<UsbError>>,
+        read_errors: Mutex<VecDeque<String>>,
+        failing_reads: AtomicBool,
         write_timeouts: Mutex<Vec<u64>>,
         writes: Mutex<Vec<Vec<u8>>>,
         status_polls: AtomicUsize,
@@ -720,6 +758,9 @@ mod tests {
         fn bulk_out(&self, _endpoint: u8, data: &[u8], timeout_millis: u64) -> Result<(), UsbError> {
             self.write_timeouts.lock().push(timeout_millis);
             self.writes.lock().push(data.to_vec());
+            if let Some(error) = self.write_errors.lock().pop_front() {
+                return Err(error);
+            }
             if self.write_results.lock().pop_front().unwrap_or(true) {
                 Ok(())
             } else {
@@ -728,6 +769,12 @@ mod tests {
         }
 
         fn bulk_in(&self, _endpoint: u8, _max_len: usize, timeout_millis: u64) -> Result<Option<Vec<u8>>, UsbError> {
+            if self.failing_reads.load(Ordering::SeqCst) {
+                return Err(UsbError::Protocol("persistent bulk-in fault".to_string()));
+            }
+            if let Some(message) = self.read_errors.lock().pop_front() {
+                return Err(UsbError::Protocol(message));
+            }
             let chunk = self.chunks.lock().pop_front();
             if chunk.is_some() {
                 self.completions.fetch_add(1, Ordering::SeqCst);
@@ -1065,6 +1112,83 @@ mod tests {
             vec!["NCM bulk-out ready after 2 dropped frames".to_string()],
             diagnostics
         );
+    }
+
+    #[test]
+    fn a_short_bulk_out_write_surfaces_the_transferred_byte_count() {
+        let interface = Arc::new(FakeInterface::default());
+        interface.write_errors.lock().push_back(UsbError::ShortWrite {
+            transferred: 12,
+            total: 64,
+        });
+        let (ncm, lines) = bridge(&interface, 512);
+        let error = ncm.send(&small_frame(), 2_000).unwrap_err();
+        match error {
+            UsbError::DeviceUnavailable(message) => assert_eq!("NCM write transferred 12 of 64 bytes", message),
+            other => panic!("{other:?}"),
+        }
+        assert!(ncm.link_opened_at_nanos().is_some());
+        assert_eq!(
+            vec!["NCM bulk-out ready after 0 dropped frames".to_string()],
+            lines.lock().clone()
+        );
+        ncm.close();
+    }
+
+    #[test]
+    fn a_stalled_bulk_out_write_stays_a_silent_retry() {
+        let interface = Arc::new(FakeInterface::default());
+        interface.write_errors.lock().push_back(UsbError::Protocol(
+            "USB write to endpoint 0x06 failed: stall".to_string(),
+        ));
+        interface.write_errors.lock().push_back(UsbError::ShortWrite {
+            transferred: 0,
+            total: 64,
+        });
+        let (ncm, _) = bridge(&interface, 512);
+        ncm.send(&small_frame(), 2_000).unwrap();
+        ncm.send(&small_frame(), 2_000).unwrap();
+        assert_eq!(None, ncm.link_opened_at_nanos());
+        ncm.send(&small_frame(), 2_000).unwrap();
+        assert!(ncm.link_opened_at_nanos().is_some());
+        ncm.close();
+    }
+
+    #[test]
+    fn a_transient_bulk_in_error_mid_stream_recovers_through_resync() {
+        let first = build(&small_frame(), 1);
+        let second = build(&small_frame(), 2);
+        let interface = Arc::new(FakeInterface::default());
+        interface.chunks.lock().push_back(first[..10].to_vec());
+        let (ncm, lines) = bridge(&interface, 512);
+        assert_eq!(None, ncm.recv(5).unwrap());
+        interface
+            .read_errors
+            .lock()
+            .push_back("USB read failed: fault".to_string());
+        interface.chunks.lock().push_back(second);
+        assert_eq!(Some(small_frame()), recv(&ncm));
+        assert_eq!(None, ncm.recv(5).unwrap());
+        assert_eq!(
+            vec!["NCM resynchronized after NCM read error: USB read failed: fault; skipped=10 resyncs=1".to_string()],
+            lines.lock().clone()
+        );
+        ncm.close();
+    }
+
+    #[test]
+    fn bulk_in_errors_that_keep_recurring_still_fail_the_transport() {
+        let interface = Arc::new(FakeInterface::default());
+        interface.failing_reads.store(true, Ordering::SeqCst);
+        let (ncm, _) = bridge(&interface, 512);
+        let message = match ncm.recv(500).unwrap_err() {
+            UsbError::DeviceUnavailable(message) => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(message.contains("persistent bulk-in fault"), "{message}");
+        assert!(message.contains("(repeated)"), "{message}");
+        assert!(matches!(ncm.recv(5), Err(UsbError::DeviceUnavailable(_))));
+        ncm.close();
     }
 
     #[test]

@@ -96,7 +96,7 @@ impl NcmTrafficCounter {
             match known {
                 Some(index) => {
                     if let Some(entry) = counts.syns_by_port.get_mut(index) {
-                        entry.1 += 1;
+                        entry.1 = entry.1.saturating_add(1);
                     }
                 }
                 None => counts.syns_by_port.push((port, 1)),
