@@ -12,7 +12,7 @@ use cars_core::time::{nano_time, system_nano_clock};
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_crypto::hkdf_sha512;
 use cars_plist::{Dict, Value};
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 
 use crate::audio_stream::{AudioStream, AudioStreamCodec, AudioStreamListener};
 use crate::buffered_audio::BufferedAudioStream;
@@ -152,6 +152,121 @@ impl BufferedTransition {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner {
+    session: SessionId,
+    token: u64,
+}
+
+struct OwnedMicrophone {
+    session: SessionId,
+    config: Arc<MicrophoneConfig>,
+}
+
+/// Which session's stream drives each sink resource. The sink keys screens by stream type and audio and
+/// microphones by AudioStreamId, so streams of two control sessions can name the same resource; only the
+/// owner's teardown, close or data reaches the sink. Type 103 is owned by BufferedOwnership instead.
+#[derive(Default)]
+struct SinkOwners {
+    screens: HashMap<i32, Owner>,
+    audio: HashMap<AudioStreamId, Owner>,
+    microphones: HashMap<AudioStreamId, OwnedMicrophone>,
+    ducking: Option<SessionId>,
+}
+
+impl SinkOwners {
+    /// True when `session` may report the screen inactive: it owned it, or nobody does.
+    fn release_screen(&mut self, stream_type: i32, session: SessionId) -> bool {
+        match self.screens.get(&stream_type) {
+            Some(owner) if owner.session != session => false,
+            Some(_) => {
+                self.screens.remove(&stream_type);
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// True when `session` may report the audio stopped: it owned it, or nobody does.
+    fn release_audio(&mut self, id: &AudioStreamId, session: SessionId) -> bool {
+        match self.audio.get(id) {
+            Some(owner) if owner.session != session => false,
+            Some(_) => {
+                self.audio.remove(id);
+                true
+            }
+            None => true,
+        }
+    }
+
+    fn release_microphone(&mut self, id: &AudioStreamId, session: SessionId) -> bool {
+        if self.microphones.get(id).is_some_and(|owned| owned.session == session) {
+            self.microphones.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn owns_microphone(&self, id: &AudioStreamId, session: SessionId, config: &Arc<MicrophoneConfig>) -> bool {
+        self.microphones
+            .get(id)
+            .is_some_and(|owned| owned.session == session && Arc::ptr_eq(&owned.config, config))
+    }
+}
+
+type SinkCall = Box<dyn FnOnce(&dyn MediaSink) + Send>;
+
+/// Sink control callbacks in the order the engine decided them under its locks, delivered after those
+/// locks are released. `turn` guards no state: it orders deliveries across threads and is reentrant, so a
+/// sink callback that reenters the engine delivers its own calls inline. A sink callback must not wait for
+/// another thread that calls into the engine.
+#[derive(Default)]
+struct SinkCalls {
+    queue: Mutex<VecDeque<SinkCall>>,
+    turn: ReentrantMutex<()>,
+}
+
+impl SinkCalls {
+    fn push(&self, call: impl FnOnce(&dyn MediaSink) + Send + 'static) {
+        self.queue.lock().push_back(Box::new(call));
+    }
+
+    /// Returns once every call queued before it has been delivered, unless this thread is already
+    /// delivering.
+    fn deliver(&self, sink: &dyn MediaSink) {
+        loop {
+            {
+                let _turn = self.turn.lock();
+                self.run(sink);
+            }
+            if self.queue.lock().is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// For stream threads, which never wait: a busy deliverer rechecks the queue after its turn ends.
+    fn try_deliver(&self, sink: &dyn MediaSink) {
+        while !self.queue.lock().is_empty() {
+            let Some(_turn) = self.turn.try_lock() else {
+                return;
+            };
+            self.run(sink);
+        }
+    }
+
+    fn run(&self, sink: &dyn MediaSink) {
+        loop {
+            let next = self.queue.lock().pop_front();
+            let Some(call) = next else {
+                return;
+            };
+            call(sink);
+        }
+    }
+}
+
 /// The sink has one type-103 renderer, even while old control sessions remain connected.
 /// Never hold this lock when closing or controlling a stream: sink callbacks can reenter the engine.
 #[derive(Default)]
@@ -176,10 +291,11 @@ pub struct CarPlayMediaEngine {
     microphone_enabled: bool,
     streams: Mutex<HashMap<StreamKey, Registered>>,
     audio_meta: Mutex<HashMap<StreamKey, Arc<AudioMeta>>>,
-    pending_microphone: Mutex<HashMap<StreamKey, Arc<MicrophoneConfig>>>,
+    /// Never invoke the sink while holding this lock; queue the call on `sink_calls` instead.
+    owners: Mutex<SinkOwners>,
+    sink_calls: SinkCalls,
     pending_iap_tunnels: Mutex<HashMap<SessionId, PendingIapTunnel>>,
     video_settings_channels: Mutex<HashMap<SessionId, Arc<VideoSettingsChannel>>>,
-    ducking_session: Mutex<Option<SessionId>>,
     buffered: Mutex<BufferedOwnership>,
     next_remote_control_stream_id: AtomicI64,
     iap_tunnel_handler: RwLock<Option<IapTunnelHandler>>,
@@ -195,10 +311,10 @@ impl CarPlayMediaEngine {
             microphone_enabled,
             streams: Mutex::new(HashMap::new()),
             audio_meta: Mutex::new(HashMap::new()),
-            pending_microphone: Mutex::new(HashMap::new()),
+            owners: Mutex::new(SinkOwners::default()),
+            sink_calls: SinkCalls::default(),
             pending_iap_tunnels: Mutex::new(HashMap::new()),
             video_settings_channels: Mutex::new(HashMap::new()),
-            ducking_session: Mutex::new(None),
             buffered: Mutex::new(BufferedOwnership::default()),
             next_remote_control_stream_id: AtomicI64::new(FIRST_REMOTE_CONTROL_STREAM_ID),
             iap_tunnel_handler: RwLock::new(None),
@@ -224,11 +340,49 @@ impl CarPlayMediaEngine {
         }
     }
 
-    fn is_current(&self, key: &StreamKey, token: u64) -> bool {
-        self.streams
-            .lock()
-            .get(key)
-            .is_some_and(|registered| registered.token == token)
+    fn deliver(&self) {
+        self.sink_calls.deliver(self.sink.as_ref());
+    }
+
+    fn try_deliver(&self) {
+        self.sink_calls.try_deliver(self.sink.as_ref());
+    }
+
+    /// Callers hold the owners lock, so the stop is ordered with the ownership change that caused it.
+    fn queue_audio_stop(&self, id: AudioStreamId, microphone: bool, audio: bool) {
+        if microphone || audio {
+            self.sink_calls.push(move |sink| {
+                if microphone {
+                    sink.on_microphone_stopped(&id);
+                }
+                if audio {
+                    sink.on_audio_stopped(&id);
+                }
+            });
+        }
+    }
+
+    fn owns_screen(&self, stream_type: i32, owner: Owner) -> bool {
+        self.owners.lock().screens.get(&stream_type) == Some(&owner)
+    }
+
+    fn owns_audio(&self, id: &AudioStreamId, owner: Owner) -> bool {
+        self.owners.lock().audio.get(id) == Some(&owner)
+    }
+
+    fn start_microphone(&self, id: &AudioStreamId, session: SessionId, config: &Arc<MicrophoneConfig>) {
+        {
+            // Queued under the lock TEARDOWN holds while it releases the microphone and queues its stop,
+            // so a start is never delivered after that stop.
+            let owners = self.owners.lock();
+            if !owners.owns_microphone(id, session, config) {
+                return;
+            }
+            let (id, config) = (id.clone(), Arc::clone(config));
+            self.sink_calls
+                .push(move |sink| sink.on_microphone_started(&id, &config));
+        }
+        self.try_deliver();
     }
 
     fn register(&self, key: StreamKey, token: u64, stream: Arc<dyn Closeable>) -> Option<Registered> {
@@ -257,16 +411,17 @@ impl CarPlayMediaEngine {
             .collect()
     }
 
-    fn screen_diagnostic_handler(&self, session: &Session, stream_type: i32, key: &StreamKey, token: u64) -> Diag {
+    fn screen_diagnostic_handler(&self, session: &Session, stream_type: i32, owner: Owner) -> Diag {
         let engine = self.me.clone();
         let session = Arc::downgrade(session);
-        let key = key.clone();
         Arc::new(move |message: &str| {
             let Some(session) = session.upgrade() else {
                 return;
             };
             if stream_type == STREAM_TYPE_MAIN_SCREEN
-                && engine.upgrade().is_some_and(|engine| engine.is_current(&key, token))
+                && engine
+                    .upgrade()
+                    .is_some_and(|engine| engine.owns_screen(stream_type, owner))
                 && message == "first frame rendered"
             {
                 session.video_frame_rendered();
@@ -279,17 +434,18 @@ impl CarPlayMediaEngine {
         &self,
         session: &Session,
         stream_type: i32,
-        key: &StreamKey,
-        token: u64,
+        owner: Owner,
     ) -> Arc<dyn Fn() + Send + Sync> {
         let engine = self.me.clone();
         let session = Arc::downgrade(session);
-        let key = key.clone();
         Arc::new(move || {
             let Some(session) = session.upgrade() else {
                 return;
             };
-            if !engine.upgrade().is_some_and(|engine| engine.is_current(&key, token)) {
+            if !engine
+                .upgrade()
+                .is_some_and(|engine| engine.owns_screen(stream_type, owner))
+            {
                 return;
             }
             let mut command = Dict::new();
@@ -361,28 +517,26 @@ impl CarPlayMediaEngine {
         &self,
         session: &Session,
         start: &Arc<MicrophoneStart>,
-        key: StreamKey,
+        id: AudioStreamId,
         microphone: Arc<MicrophoneConfig>,
     ) {
         let engine = self.me.clone();
+        let session_id = session.id();
         let session = Arc::downgrade(session);
         start.schedule_silent_start(MicrophoneStart::SILENT_START_MILLIS, move |start_now| {
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            let started = {
-                // Atomic with TEARDOWN, which removes the pending entry before it stops the microphone.
-                let pending = engine.pending_microphone.lock();
-                pending
-                    .get(&key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &microphone))
-                    && start_now()
-            };
-            if started && let Some(session) = session.upgrade() {
+            // The start itself rechecks ownership under the owners lock; this check only keeps the log honest.
+            let owned = engine.owners.lock().owns_microphone(&id, session_id, &microphone);
+            if owned
+                && start_now()
+                && let Some(session) = session.upgrade()
+            {
                 session.log_debug(&format!(
                     "Audio: microphone started without downlink audio type={} audioType={} afterMs={}",
-                    key.stream_type,
-                    key.audio_type,
+                    id.stream_type,
+                    id.audio_type,
                     MicrophoneStart::SILENT_START_MILLIS
                 ));
             }
@@ -627,17 +781,11 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             unsigned_plist_decimal(stream.get("streamConnectionID")).unwrap_or_else(|| "null".to_owned())
         );
         let screen = Arc::new(ScreenStream::new(key, peer, session.net(), session_log(session)));
-        let token = cars_core::token::next();
-        self.sink.set_video_diagnostic_handler(
-            stream_type,
-            Some(self.screen_diagnostic_handler(session, stream_type, &stream_key, token)),
-        );
-        self.sink.set_video_recovery_handler(
-            stream_type,
-            Some(self.screen_recovery_handler(session, stream_type, &stream_key, token)),
-        );
+        let owner = Owner {
+            session: session.id(),
+            token: cars_core::token::next(),
+        };
         let engine = self.me.clone();
-        let current_key = stream_key.clone();
         let listener: Arc<dyn ScreenStreamListener> = Arc::new(EngineScreenListener {
             current: current_screen_listener(
                 stream_type,
@@ -645,14 +793,14 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
                 Box::new(move || {
                     engine
                         .upgrade()
-                        .is_some_and(|engine| engine.is_current(&current_key, token))
+                        .is_some_and(|engine| engine.owns_screen(stream_type, owner))
                 }),
             ),
             engine: self.me.clone(),
             session: Arc::downgrade(session),
             stream_type,
             key: stream_key.clone(),
-            token,
+            owner,
         });
         let port = match screen.listen(Arc::clone(&listener)) {
             Ok(port) => port,
@@ -666,11 +814,24 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
         self.screen_listeners
             .lock()
             .insert(stream_key.clone(), Arc::clone(&listener));
-        let previous = self.register(stream_key, token, screen);
+        let previous = self.register(stream_key, owner.token, screen);
         if let Some(previous) = previous {
             previous.stream.close();
         }
-        self.sink.on_screen_stream_active(stream_type, true);
+        let diagnostic = self.screen_diagnostic_handler(session, stream_type, owner);
+        let recovery = self.screen_recovery_handler(session, stream_type, owner);
+        {
+            // The handlers are queued with the claim: a stale owner's queued inactive report clears the
+            // sink's handlers for this type, so they must not be installed ahead of it.
+            let mut owners = self.owners.lock();
+            owners.screens.insert(stream_type, owner);
+            self.sink_calls.push(move |sink| {
+                sink.set_video_diagnostic_handler(stream_type, Some(diagnostic));
+                sink.set_video_recovery_handler(stream_type, Some(recovery));
+                sink.on_screen_stream_active(stream_type, true);
+            });
+        }
+        self.deliver();
         Some(port)
     }
 
@@ -689,11 +850,14 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             previous.stream.close();
         }
         self.audio_meta.lock().remove(&stream_key);
-        let stopped_microphone = self.pending_microphone.lock().remove(&stream_key);
-        if stopped_microphone.is_some() {
-            self.sink.on_microphone_stopped(&stream_id);
+        {
+            // The newest SETUP takes the sink's renderer for this id, from whichever session held it.
+            let mut owners = self.owners.lock();
+            owners.audio.remove(&stream_id);
+            let stopped_microphone = owners.microphones.remove(&stream_id).is_some();
+            self.queue_audio_stop(stream_id.clone(), stopped_microphone, true);
         }
-        self.sink.on_audio_stopped(&stream_id);
+        self.deliver();
 
         let key = Self::output_key(session, stream)?;
         let bits = format_bits(stream);
@@ -719,11 +883,6 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
         let microphone = self
             .microphone_config(session, stream_type, stream, &format)
             .map(Arc::new);
-        if let Some(microphone) = &microphone {
-            self.pending_microphone
-                .lock()
-                .insert(stream_key.clone(), Arc::clone(microphone));
-        }
         if stream_type == STREAM_TYPE_MAIN_AUDIO && audio_type != "media" {
             let mut keys: Vec<&str> = stream.keys().map(String::as_str).collect();
             keys.sort_unstable();
@@ -747,17 +906,27 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             ));
         }
 
+        let owner = Owner {
+            session: session.id(),
+            token: cars_core::token::next(),
+        };
         let microphone_start = microphone.as_ref().map(|config| {
-            let sink = Arc::clone(&self.sink);
+            let engine = self.me.clone();
             let id = stream_id.clone();
             let config = Arc::clone(config);
-            MicrophoneStart::new(move || sink.on_microphone_started(&id, &config))
+            MicrophoneStart::new(move || {
+                if let Some(engine) = engine.upgrade() {
+                    engine.start_microphone(&id, owner.session, &config);
+                }
+            })
         });
         let audio = Arc::new(AudioStream::new(session.net(), key, stream_type, session_log(session)));
         let listener = Arc::new(EngineAudioListener {
             meta: Arc::clone(&meta),
+            engine: self.me.clone(),
+            owner,
             sink: Arc::clone(&self.sink),
-            id: stream_id,
+            id: stream_id.clone(),
             format,
             microphone_start: microphone_start.clone(),
             clock_probe: RtpClockProbe::new(),
@@ -773,13 +942,32 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
                 return None;
             }
         };
-        let replaced = self.register(stream_key.clone(), cars_core::token::next(), audio);
+        let replaced = self.register(stream_key.clone(), owner.token, audio);
         drop(replaced);
-        self.audio_meta.lock().insert(stream_key.clone(), meta);
+        self.audio_meta.lock().insert(stream_key, meta);
+        {
+            let mut owners = self.owners.lock();
+            let evicted_audio = owners.audio.insert(stream_id.clone(), owner).is_some();
+            let evicted_microphone = match &microphone {
+                Some(config) => owners
+                    .microphones
+                    .insert(
+                        stream_id.clone(),
+                        OwnedMicrophone {
+                            session: owner.session,
+                            config: Arc::clone(config),
+                        },
+                    )
+                    .is_some(),
+                None => owners.microphones.remove(&stream_id).is_some(),
+            };
+            self.queue_audio_stop(stream_id.clone(), evicted_microphone, evicted_audio);
+        }
+        self.deliver();
         if let (Some(start), Some(microphone)) = (&microphone_start, &microphone)
             && MicrophoneStart::starts_without_downlink(&audio_type)
         {
-            self.schedule_silent_microphone_start(session, start, stream_key, Arc::clone(microphone));
+            self.schedule_silent_microphone_start(session, start, stream_id, Arc::clone(microphone));
         }
         let mut response = Dict::new();
         response.insert("type".to_owned(), Value::Int(i64::from(stream_type)));
@@ -968,7 +1156,13 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
     }
 
     fn on_feedback(&self, session: &Session) -> Option<Dict> {
-        let active: Vec<Arc<AudioMeta>> = self.audio_meta.lock().values().cloned().collect();
+        let active: Vec<Arc<AudioMeta>> = self
+            .audio_meta
+            .lock()
+            .iter()
+            .filter(|(key, _)| key.session == session.id())
+            .map(|(_, meta)| Arc::clone(meta))
+            .collect();
         let buffered = self.buffered.lock().streams.get(&session.id()).cloned();
         if active.is_empty() && buffered.is_none() {
             return None;
@@ -1028,45 +1222,51 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             return;
         }
         // TEARDOWN carries only the stream type; release every audioType variant of it.
-        for key in self.session_stream_keys(id, |kind| kind == stream_type) {
-            let stream_id = AudioStreamId {
-                stream_type: key.stream_type,
-                audio_type: key.audio_type.clone(),
-            };
-            let stopped_microphone = self.pending_microphone.lock().remove(&key);
-            if stopped_microphone.is_some() {
-                self.sink.on_microphone_stopped(&stream_id);
+        let keys = self.session_stream_keys(id, |kind| kind == stream_type);
+        {
+            let mut owners = self.owners.lock();
+            let mut audio_ids: HashSet<AudioStreamId> = keys
+                .iter()
+                .filter(|key| !is_screen_stream_type(key.stream_type))
+                .map(audio_stream_id)
+                .collect();
+            audio_ids.extend(
+                owners
+                    .audio
+                    .iter()
+                    .filter(|(audio, owner)| owner.session == id && audio.stream_type == stream_type)
+                    .map(|(audio, _)| audio.clone()),
+            );
+            for audio in audio_ids {
+                let stopped_microphone = owners.release_microphone(&audio, id);
+                let stopped_audio = owners.release_audio(&audio, id);
+                self.queue_audio_stop(audio, stopped_microphone, stopped_audio);
             }
+            if is_screen_stream_type(stream_type) && owners.release_screen(stream_type, id) {
+                self.sink_calls
+                    .push(move |sink| sink.on_screen_stream_active(stream_type, false));
+            }
+        }
+        self.deliver();
+        for key in keys {
             self.audio_meta.lock().remove(&key);
-            // BufferedAudioStream owns serialized sink cleanup; stopping it first from here could
-            // interleave with its in-flight delivery and recreate a stale renderer.
-            if key.stream_type != BufferedAudioStream::STREAM_TYPE {
-                self.sink.on_audio_stopped(&stream_id);
-            }
             if let Some(removed) = self.remove_stream(&key) {
                 removed.stream.close();
             }
-        }
-        if is_screen_stream_type(stream_type) {
-            self.sink.on_screen_stream_active(stream_type, false);
         }
     }
 
     fn on_session_closed(&self, session: &Session) {
         let id = session.id();
-        // A phone that disconnects during a prompt never sends unduckAudio.
-        let was_ducking = {
-            let mut ducking = self.ducking_session.lock();
-            if *ducking == Some(id) {
-                *ducking = None;
-                true
-            } else {
-                false
+        {
+            // A phone that disconnects during a prompt never sends unduckAudio.
+            let mut owners = self.owners.lock();
+            if owners.ducking == Some(id) {
+                owners.ducking = None;
+                self.sink_calls.push(|sink| sink.on_audio_duck(false, &Dict::new()));
             }
-        };
-        if was_ducking {
-            self.sink.on_audio_duck(false, &Dict::new());
         }
+        self.deliver();
         self.clear_pending_iap_tunnel(id);
         self.retire_buffered(id);
         let channel = self.video_settings_channels.lock().remove(&id);
@@ -1074,19 +1274,58 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             channel.close();
         }
         let session_streams = self.session_stream_keys(id, |kind| kind != BufferedAudioStream::STREAM_TYPE);
-        for key in session_streams
-            .iter()
-            .filter(|key| is_screen_stream_type(key.stream_type))
         {
-            self.sink.on_screen_stream_active(key.stream_type, false);
+            let mut owners = self.owners.lock();
+            let mut screen_types: HashSet<i32> = session_streams
+                .iter()
+                .map(|key| key.stream_type)
+                .filter(|kind| is_screen_stream_type(*kind))
+                .collect();
+            screen_types.extend(
+                owners
+                    .screens
+                    .iter()
+                    .filter(|(_, owner)| owner.session == id)
+                    .map(|(kind, _)| *kind),
+            );
+            let mut audio_ids: HashSet<AudioStreamId> = session_streams
+                .iter()
+                .filter(|key| !is_screen_stream_type(key.stream_type))
+                .map(audio_stream_id)
+                .collect();
+            audio_ids.extend(
+                owners
+                    .audio
+                    .iter()
+                    .filter(|(_, owner)| owner.session == id)
+                    .map(|(audio, _)| audio.clone()),
+            );
+            audio_ids.extend(
+                owners
+                    .microphones
+                    .iter()
+                    .filter(|(_, owned)| owned.session == id)
+                    .map(|(audio, _)| audio.clone()),
+            );
+            for stream_type in screen_types {
+                if owners.release_screen(stream_type, id) {
+                    self.sink_calls
+                        .push(move |sink| sink.on_screen_stream_active(stream_type, false));
+                }
+            }
+            for audio in audio_ids {
+                let stopped_microphone = owners.release_microphone(&audio, id);
+                let stopped_audio = owners.release_audio(&audio, id);
+                self.queue_audio_stop(audio, stopped_microphone, stopped_audio);
+            }
         }
+        self.deliver();
         for key in &session_streams {
             if let Some(removed) = self.remove_stream(key) {
                 removed.stream.close();
             }
         }
-        self.audio_meta.lock().clear();
-        self.pending_microphone.lock().clear();
+        self.audio_meta.lock().retain(|key, _| key.session != id);
         self.buffered.lock().retired.remove(&id);
     }
 
@@ -1115,14 +1354,19 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
 
     fn on_audio_duck(&self, session: &Session, ducked: bool, params: &Dict) {
         {
-            let mut ducking = self.ducking_session.lock();
+            let mut owners = self.owners.lock();
             if ducked {
-                *ducking = Some(session.id());
-            } else if *ducking == Some(session.id()) {
-                *ducking = None;
+                owners.ducking = Some(session.id());
+            } else if owners.ducking == Some(session.id()) {
+                owners.ducking = None;
+            } else {
+                // Another session ducked since, or nothing is ducked: this unduck would undo its prompt.
+                return;
             }
+            let params = params.clone();
+            self.sink_calls.push(move |sink| sink.on_audio_duck(ducked, &params));
         }
-        self.sink.on_audio_duck(ducked, params);
+        self.deliver();
     }
 }
 
@@ -1132,7 +1376,7 @@ struct EngineScreenListener {
     session: Weak<dyn SessionHandle>,
     stream_type: i32,
     key: StreamKey,
-    token: u64,
+    owner: Owner,
 }
 
 impl ScreenStreamListener for EngineScreenListener {
@@ -1155,9 +1399,19 @@ impl ScreenStreamListener for EngineScreenListener {
             cause.map_or_else(|| "peer EOF".to_owned(), |cause| cause.to_string())
         );
         if let Some(engine) = self.engine.upgrade()
-            && engine.remove_stream_if(&self.key, self.token).is_some()
+            && engine.remove_stream_if(&self.key, self.owner.token).is_some()
         {
-            engine.sink.on_screen_stream_active(self.stream_type, false);
+            {
+                let mut owners = engine.owners.lock();
+                let stream_type = self.stream_type;
+                if owners.screens.get(&stream_type) == Some(&self.owner) {
+                    owners.screens.remove(&stream_type);
+                    engine
+                        .sink_calls
+                        .push(move |sink| sink.on_screen_stream_active(stream_type, false));
+                }
+            }
+            engine.try_deliver();
         }
         if let Some(session) = self.session.upgrade() {
             session.close();
@@ -1167,6 +1421,8 @@ impl ScreenStreamListener for EngineScreenListener {
 
 struct EngineAudioListener {
     meta: Arc<AudioMeta>,
+    engine: Weak<CarPlayMediaEngine>,
+    owner: Owner,
     sink: Arc<dyn MediaSink>,
     id: AudioStreamId,
     format: AudioFormat,
@@ -1177,10 +1433,21 @@ struct EngineAudioListener {
     microphone_clock_hz: Option<u32>,
 }
 
+impl EngineAudioListener {
+    /// Like the screen listener, a callback already past this check can still hand over one item.
+    fn owns_renderer(&self) -> bool {
+        self.engine
+            .upgrade()
+            .is_some_and(|engine| engine.owns_audio(&self.id, self.owner))
+    }
+}
+
 impl AudioStreamListener for EngineAudioListener {
     fn on_started(&self, first_sample: u32) {
         *self.meta.started.lock() = Some((first_sample, nano_time()));
-        self.sink.on_audio_started(&self.id, &self.format, first_sample);
+        if self.owns_renderer() {
+            self.sink.on_audio_started(&self.id, &self.format, first_sample);
+        }
         if let Some(start) = &self.microphone_start {
             start.on_downlink();
         }
@@ -1200,7 +1467,9 @@ impl AudioStreamListener for EngineAudioListener {
                     .map_or_else(|| "none".to_owned(), |rate| rate.to_string())
             ));
         }
-        self.sink.on_audio_rtp(&self.id, &self.format, rtp, sample);
+        if self.owns_renderer() {
+            self.sink.on_audio_rtp(&self.id, &self.format, rtp, sample);
+        }
     }
 }
 
@@ -1442,6 +1711,13 @@ impl IapTunnelListener for BridgeTunnelListener {
     }
 }
 
+fn audio_stream_id(key: &StreamKey) -> AudioStreamId {
+    AudioStreamId {
+        stream_type: key.stream_type,
+        audio_type: key.audio_type.clone(),
+    }
+}
+
 fn is_screen_stream_type(stream_type: i32) -> bool {
     stream_type == STREAM_TYPE_MAIN_SCREEN || stream_type == STREAM_TYPE_ALT_SCREEN
 }
@@ -1629,6 +1905,7 @@ mod tests {
         ducks: Mutex<Vec<bool>>,
         on_rtp: OnceLock<Hook>,
         on_stop: OnceLock<Hook>,
+        on_microphone: OnceLock<Hook>,
     }
 
     impl RecordingSink {
@@ -1698,6 +1975,9 @@ mod tests {
 
         fn on_microphone_started(&self, _id: &AudioStreamId, config: &MicrophoneConfig) {
             self.microphones.lock().push(config.clone());
+            if let Some(hook) = self.on_microphone.get() {
+                hook();
+            }
         }
 
         fn on_microphone_stopped(&self, id: &AudioStreamId) {
@@ -2195,6 +2475,280 @@ mod tests {
         engine.on_session_closed(&ducking);
         engine.on_session_closed(&ducking);
         assert_eq!(vec![true, false], *sink.ducks.lock());
+    }
+
+    fn speech_setup(port: i64) -> Dict {
+        dict(&[
+            ("audioType", Value::from("speechrecognition")),
+            ("audioFormat", Value::Int(0x4000_0000)),
+            ("streamConnectionID", Value::Int(42)),
+            ("dataPort", Value::Int(port)),
+        ])
+    }
+
+    fn audio_id(stream_type: i32, audio_type: &str) -> AudioStreamId {
+        AudioStreamId {
+            stream_type,
+            audio_type: audio_type.to_owned(),
+        }
+    }
+
+    fn microphone_engine(sink: &Arc<RecordingSink>) -> Arc<CarPlayMediaEngine> {
+        CarPlayMediaEngine::new(Arc::clone(sink) as Arc<dyn MediaSink>, true)
+    }
+
+    fn feedback_types(engine: &CarPlayMediaEngine, session: &Session) -> Vec<i64> {
+        let Some(feedback) = engine.on_feedback(session) else {
+            return Vec::new();
+        };
+        let Some(Value::Array(streams)) = feedback.get("streams") else {
+            return Vec::new();
+        };
+        let mut types: Vec<i64> = streams
+            .iter()
+            .filter_map(|stream| match stream {
+                Value::Dict(entry) => entry.get("type").and_then(Value::as_i64),
+                _ => None,
+            })
+            .collect();
+        types.sort_unstable();
+        types
+    }
+
+    fn audio_listener_of(
+        engine: &Arc<CarPlayMediaEngine>,
+        session: &Session,
+        stream_type: i32,
+        audio_type: &str,
+    ) -> EngineAudioListener {
+        let key = StreamKey::new(session.id(), stream_type, audio_type);
+        let format = AudioStreamCodec::from_format_bits(0x8000, stream_type, audio_type);
+        EngineAudioListener {
+            meta: Arc::clone(engine.audio_meta.lock().get(&key).unwrap()),
+            engine: Arc::downgrade(engine),
+            owner: Owner {
+                session: session.id(),
+                token: token_of(engine, &key).unwrap(),
+            },
+            sink: Arc::clone(&engine.sink),
+            id: audio_id(stream_type, audio_type),
+            format,
+            microphone_start: None,
+            clock_probe: RtpClockProbe::new(),
+            session: Arc::downgrade(session),
+            format_bits: 0x8000,
+            microphone_clock_hz: None,
+        }
+    }
+
+    #[test]
+    fn a_late_close_leaves_another_sessions_microphone_and_feedback_alone() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = microphone_engine(&sink);
+        let closing = session_of(&FakeSession::new());
+        let live = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&closing, 102, &audio_setup("media")).is_some());
+        assert!(engine.on_audio(&live, 100, &speech_setup(50_000)).is_some());
+        assert_eq!(vec![100], feedback_types(&engine, &live));
+        assert_eq!(vec![102], feedback_types(&engine, &closing));
+        sink.stopped.lock().clear();
+
+        engine.on_session_closed(&closing);
+        closing.close();
+
+        assert_eq!(vec![audio_id(102, "media")], *sink.stopped.lock());
+        assert!(sink.microphones_stopped.lock().is_empty());
+        assert_eq!(None, engine.on_feedback(&closing));
+        assert_eq!(vec![100], feedback_types(&engine, &live));
+        wait_for(5, || !sink.microphones.lock().is_empty());
+        assert_eq!(50_000, sink.microphones.lock()[0].port);
+
+        engine.on_teardown(&live, 100);
+        assert_eq!(
+            vec![audio_id(100, "speechrecognition")],
+            *sink.microphones_stopped.lock()
+        );
+        assert_eq!(None, engine.on_feedback(&live));
+        engine.on_session_closed(&live);
+    }
+
+    #[test]
+    fn a_stale_session_cannot_stop_audio_another_session_now_renders() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let stale = session_of(&FakeSession::new());
+        let current = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&stale, 100, &audio_setup("media")).is_some());
+        let stale_listener = audio_listener_of(&engine, &stale, 100, "media");
+        assert!(engine.on_audio(&current, 100, &audio_setup("media")).is_some());
+        let current_listener = audio_listener_of(&engine, &current, 100, "media");
+        sink.stopped.lock().clear();
+        sink.events.lock().clear();
+
+        stale_listener.on_started(1);
+        stale_listener.on_rtp(&[0x80, 0, 0, 1], 2);
+        current_listener.on_started(10);
+        current_listener.on_rtp(&[0x80, 0, 0, 1], 11);
+        assert_eq!(vec!["start:10".to_owned(), "rtp:11".to_owned()], sink.events());
+
+        engine.on_teardown(&stale, 100);
+        engine.on_session_closed(&stale);
+        assert!(sink.stopped.lock().is_empty());
+        current_listener.on_rtp(&[0x80, 0, 0, 2], 12);
+        assert_eq!(Some("rtp:12".to_owned()), sink.events().last().cloned());
+
+        engine.on_teardown(&current, 100);
+        assert_eq!(vec![audio_id(100, "media")], *sink.stopped.lock());
+        engine.on_session_closed(&current);
+    }
+
+    #[test]
+    fn a_replaced_sessions_microphone_neither_starts_nor_stops_the_new_owners() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = microphone_engine(&sink);
+        let stale = session_of(&FakeSession::new());
+        let current = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&stale, 100, &speech_setup(50_000)).is_some());
+        assert!(engine.on_audio(&current, 100, &speech_setup(50_001)).is_some());
+        assert_eq!(
+            vec![audio_id(100, "speechrecognition")],
+            *sink.microphones_stopped.lock()
+        );
+        sink.microphones_stopped.lock().clear();
+
+        wait_for(5, || !sink.microphones.lock().is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        let ports: Vec<u16> = sink.microphones.lock().iter().map(|config| config.port).collect();
+        assert_eq!(vec![50_001], ports);
+
+        engine.on_teardown(&stale, 100);
+        engine.on_session_closed(&stale);
+        assert!(sink.microphones_stopped.lock().is_empty());
+
+        engine.on_teardown(&current, 100);
+        assert_eq!(
+            vec![audio_id(100, "speechrecognition")],
+            *sink.microphones_stopped.lock()
+        );
+        engine.on_session_closed(&current);
+    }
+
+    #[test]
+    fn a_stale_screen_cannot_deliver_or_deactivate_the_screen_another_session_owns() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let stale_fake = FakeSession::new();
+        let stale = session_of(&stale_fake);
+        let current_fake = FakeSession::new();
+        let current = session_of(&current_fake);
+        let connection = dict(&[("streamConnectionID", Value::Int(1))]);
+        engine.on_screen(&stale, 110, &connection).unwrap();
+        let stale_listener = screen_listener_of(&engine, &StreamKey::new(stale.id(), 110, ""));
+        let stale_recovery = Arc::clone(sink.recovery.lock().get(&110).unwrap());
+        engine.on_screen(&current, 110, &connection).unwrap();
+        let current_listener = screen_listener_of(&engine, &StreamKey::new(current.id(), 110, ""));
+        assert_eq!(vec![(110, true), (110, true)], *sink.screen_active.lock());
+
+        deliver_all(stale_listener.as_ref(), VideoCodec::H264);
+        assert!(sink.take_video().is_empty());
+        stale_recovery();
+        assert!(stale_fake.commands.lock().is_empty());
+        deliver_all(current_listener.as_ref(), VideoCodec::H265);
+        assert_eq!(expected(110, VideoCodec::H265), sink.take_video());
+
+        engine.on_teardown(&stale, 110);
+        engine.on_session_closed(&stale);
+        stale_listener.on_closed(None);
+        assert_eq!(vec![(110, true), (110, true)], *sink.screen_active.lock());
+        sink.recovery.lock().get(&110).unwrap()();
+        assert_eq!(1, current_fake.commands.lock().len());
+
+        engine.on_teardown(&current, 110);
+        assert_eq!(vec![(110, true), (110, true), (110, false)], *sink.screen_active.lock());
+        engine.on_session_closed(&current);
+    }
+
+    #[test]
+    fn only_the_ducking_session_can_restore_the_other_audio() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let first = session_of(&FakeSession::new());
+        let second = session_of(&FakeSession::new());
+        engine.on_audio_duck(&first, true, &Dict::new());
+        engine.on_audio_duck(&second, true, &Dict::new());
+        engine.on_audio_duck(&first, false, &Dict::new());
+        engine.on_session_closed(&first);
+        assert_eq!(vec![true, true], *sink.ducks.lock());
+        engine.on_audio_duck(&second, false, &Dict::new());
+        engine.on_audio_duck(&second, false, &Dict::new());
+        engine.on_session_closed(&second);
+        assert_eq!(vec![true, true, false], *sink.ducks.lock());
+    }
+
+    #[test]
+    fn a_microphone_start_callback_may_tear_its_stream_down() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = microphone_engine(&sink);
+        let session = session_of(&FakeSession::new());
+        {
+            let engine = Arc::downgrade(&engine);
+            let session = Arc::downgrade(&session);
+            let hook: Hook = Box::new(move || {
+                if let (Some(engine), Some(session)) = (engine.upgrade(), session.upgrade()) {
+                    engine.on_teardown(&session, 100);
+                }
+            });
+            assert!(sink.on_microphone.set(hook).is_ok());
+        }
+        assert!(engine.on_audio(&session, 100, &speech_setup(50_000)).is_some());
+        wait_for(5, || !sink.microphones_stopped.lock().is_empty());
+        assert_eq!(1, sink.microphones.lock().len());
+        assert_eq!(
+            vec![audio_id(100, "speechrecognition")],
+            *sink.microphones_stopped.lock()
+        );
+        assert!(engine.streams.lock().is_empty());
+    }
+
+    #[test]
+    fn a_stop_callback_may_reenter_the_engine_and_its_calls_follow_in_order() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let session = session_of(&FakeSession::new());
+        engine
+            .on_screen(&session, 110, &dict(&[("streamConnectionID", Value::Int(1))]))
+            .unwrap();
+        assert!(engine.on_audio(&session, 100, &audio_setup("media")).is_some());
+        sink.stopped.lock().clear();
+        let reentered = Arc::new(AtomicBool::new(false));
+        {
+            let engine = Arc::downgrade(&engine);
+            let session = Arc::downgrade(&session);
+            let reentered = Arc::clone(&reentered);
+            let hook: Hook = Box::new(move || {
+                if !reentered.swap(true, Ordering::SeqCst)
+                    && let (Some(engine), Some(session)) = (engine.upgrade(), session.upgrade())
+                {
+                    engine.on_teardown(&session, 110);
+                    engine.on_audio_duck(&session, true, &Dict::new());
+                }
+            });
+            assert!(sink.on_stop.set(hook).is_ok());
+        }
+        let (done, finished) = unbounded();
+        {
+            let engine = Arc::clone(&engine);
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                engine.on_teardown(&session, 100);
+                done.send(()).unwrap();
+            });
+        }
+        assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert_eq!(vec![audio_id(100, "media")], *sink.stopped.lock());
+        assert_eq!(vec![(110, true), (110, false)], *sink.screen_active.lock());
+        assert_eq!(vec![true], *sink.ducks.lock());
+        engine.on_session_closed(&session);
     }
 
     fn valid_setup() -> Dict {

@@ -16,6 +16,10 @@ pub struct AudioStreamId {
 }
 
 /// Rendering seam for the decrypted CarPlay media streams. Every method has an empty default.
+///
+/// Callbacks can run on session control, media stream, or timer threads. The media engine serializes its sink control
+/// callbacks across sessions. A callback must return without waiting for another thread that can enter the media
+/// handler, including a control thread processing session shutdown.
 pub trait MediaSink: Send + Sync {
     fn on_video_codec(&self, stream_type: i32, codec: VideoCodec) {
         let _ = (stream_type, codec);
