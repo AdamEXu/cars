@@ -5,10 +5,7 @@ use std::collections::HashMap;
 
 use cars_session::{CallKey, KnobInput, MediaKey};
 
-#[path = "keys.rs"]
-pub mod keys;
-
-pub use keys::{Key, KeyAction, KeyBinding, Modifiers};
+pub use super::keys::{Key, KeyAction, KeyBinding, Modifiers};
 
 /// Full deflection of the knob descriptor's X/Y axes (logical -127..127).
 const KNOB_NUDGE: i8 = 127;
