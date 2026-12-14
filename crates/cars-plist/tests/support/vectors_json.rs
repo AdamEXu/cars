@@ -55,7 +55,26 @@ impl<'a> Json<'a> {
         let Self::String(value) = self else {
             panic!("expected a string")
         };
+        assert!(!value.contains('\\'), "escaped strings need unescaped()");
         value
+    }
+
+    pub fn unescaped(&self) -> String {
+        let Self::String(raw) = self else {
+            panic!("expected a string")
+        };
+        let mut characters = raw.chars();
+        let mut text = String::with_capacity(raw.len());
+        while let Some(character) = characters.next() {
+            text.push(match character {
+                '\\' => match characters.next().unwrap() {
+                    escaped @ ('"' | '\\' | '/') => escaped,
+                    other => panic!("unsupported escape \\{other}"),
+                },
+                other => other,
+            });
+        }
+        text
     }
 
     pub fn int<T: std::str::FromStr>(&self) -> T
@@ -133,12 +152,17 @@ impl<'a> Reader<'a> {
 
     fn string(&mut self) -> &'a str {
         self.expect("\"");
-        let (text, rest) = self.0.split_once('"').unwrap();
-        assert!(
-            !text.contains('\\'),
-            "escaped strings are absent from the vector format"
-        );
-        self.0 = rest;
+        let mut escaped = false;
+        let end = self
+            .0
+            .find(|character| {
+                let closes = character == '"' && !escaped;
+                escaped = character == '\\' && !escaped;
+                closes
+            })
+            .unwrap();
+        let text = &self.0[..end];
+        self.0 = &self.0[end + 1..];
         text
     }
 
