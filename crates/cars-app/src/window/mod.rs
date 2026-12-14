@@ -5,6 +5,7 @@
 
 pub mod demo;
 pub mod input;
+pub mod media_keys;
 pub mod renderer;
 
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use input::{InputEvent, PointerSource, PointerTracker, WheelAccumulator};
+use media_keys::MediaKeys;
 use renderer::Renderer;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +182,7 @@ struct App {
     shared: Arc<Shared>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    media_keys: Option<MediaKeys>,
     pointers: PointerTracker,
     wheel: WheelAccumulator,
     cursor: Option<PhysicalPosition<f64>>,
@@ -195,6 +198,7 @@ impl App {
             shared,
             window: None,
             renderer: None,
+            media_keys: None,
             pointers: PointerTracker::default(),
             wheel: WheelAccumulator::default(),
             cursor: None,
@@ -225,6 +229,7 @@ impl App {
         self.renderer = Some(Renderer::new(window.clone())?);
         window.request_redraw();
         self.window = Some(window);
+        self.media_keys = Some(MediaKeys::claim(self.events.clone()));
         Ok(())
     }
 
@@ -381,6 +386,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.media_keys = None;
         self.renderer = None;
         self.window = None;
     }
