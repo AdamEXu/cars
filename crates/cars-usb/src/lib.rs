@@ -45,6 +45,8 @@ pub enum UsbError {
     InvalidArgument(String),
     #[error("{0}")]
     IllegalState(String),
+    #[error("{0}")]
+    Cancelled(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -174,6 +176,22 @@ pub struct WiredAttachment {
     pub connector: Arc<dyn DeviceConnector>,
     pub pair_records: Arc<dyn PairRecordSource>,
     pub link: WiredLink,
+    pub sessions: Arc<dyn WiredSessionRecorder>,
+}
+
+/// Remembers wired sessions started on one attachment.
+///
+/// The wired bring-up (T3-04, `cars_session::wired::bootstrap`) calls `session_started` on the
+/// attachment that `WiredParts::attach` returned, right when StartSession goes out on it.
+pub trait WiredSessionRecorder: Send + Sync {
+    fn session_started(&self);
+}
+
+/// For attachments whose USB enumeration belongs to the OS, which has nothing to remember.
+pub struct NoSessionRecord;
+
+impl WiredSessionRecorder for NoSessionRecord {
+    fn session_started(&self) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

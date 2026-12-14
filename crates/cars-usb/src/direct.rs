@@ -17,17 +17,17 @@ use crate::iphone::configuration::{
     USB_DIR_IN, USB_DIR_OUT, USB_ENDPOINT_XFER_BULK, endpoint_direction, endpoint_type,
 };
 use crate::iphone::configuration_action::WiredSessionMemory;
-use crate::iphone::host::{IphoneCarPlayDevice, IphoneUsbHost, IphoneUsbMatcher};
+use crate::iphone::host::{CarPlayOpenTimeouts, IphoneCarPlayDevice, IphoneUsbHost, IphoneUsbMatcher};
 use crate::mux::host::{DEFAULT_READ_TIMEOUT_MILLIS, Iap2UsbMuxHost};
 use crate::ncm::bridge::NcmUsbBridge;
 use crate::ncm::discovery::NcmFunctionDiscovery;
 use crate::ncm::netstack::NcmNetStack;
 use crate::{
     DeviceConnector, EthernetLink, LockdownPairRecord, PairRecordSource, UsbDeviceHandle, UsbEndpointDesc, UsbError,
-    UsbHost, UsbInterfaceHandle, UsbPipe, WiredAttachment, WiredLink,
+    UsbHost, UsbInterfaceHandle, UsbPipe, WiredAttachment, WiredLink, WiredSessionRecorder,
 };
 
-/// How long [`attach_direct`] waits for an iPhone to appear and finish its CarPlay re-enumeration.
+/// How long [`attach_direct`] waits for an iPhone to appear, and again for each CarPlay re-enumeration.
 pub const DIRECT_ATTACH_TIMEOUT_MILLIS: u64 = 30_000;
 
 pub const CH341_VENDOR_ID: u16 = 0x1a86;
@@ -46,26 +46,68 @@ const USB_RECIP_ENDPOINT_OUT: u8 = 0x02;
 const USB_REQUEST_CLEAR_FEATURE: u8 = 0x01;
 const USB_FEATURE_ENDPOINT_HALT: u16 = 0x0000;
 
-static LAST_ATTACHED_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+/// How a direct attachment waits, and what it remembers about wired sessions.
+#[derive(Clone, Debug)]
+pub struct DirectAttachOptions {
+    pub timeouts: CarPlayOpenTimeouts,
+    /// Shared by every attachment of a process, so a later attachment sees the enumeration an
+    /// earlier session started on.
+    pub session_memory: Arc<WiredSessionMemory>,
+}
+
+impl Default for DirectAttachOptions {
+    fn default() -> Self {
+        Self::within(DIRECT_ATTACH_TIMEOUT_MILLIS)
+    }
+}
+
+impl DirectAttachOptions {
+    /// The process-wide session memory, with `timeout_millis` for each phase of the wait.
+    pub fn within(timeout_millis: u64) -> Self {
+        Self {
+            timeouts: CarPlayOpenTimeouts::uniform(timeout_millis),
+            session_memory: process_session_memory().clone(),
+        }
+    }
+}
 
 /// The DirectUsb strategy: mode switch, CarPlay configuration, our own USBMUX and userspace NCM.
 pub fn attach_direct(host: Arc<dyn UsbHost>, store_dir: &Path, diag: Diag) -> Result<WiredAttachment, UsbError> {
-    attach_direct_within(host, store_dir, DIRECT_ATTACH_TIMEOUT_MILLIS, diag)
+    attach_direct_with(host, store_dir, DirectAttachOptions::default(), diag, &|| false)
 }
 
-/// [`attach_direct`] with its own limit on the wait for the iPhone.
+/// [`attach_direct`] with its own limit on each phase of the wait for the iPhone.
 pub fn attach_direct_within(
     host: Arc<dyn UsbHost>,
     store_dir: &Path,
     timeout_millis: u64,
     diag: Diag,
 ) -> Result<WiredAttachment, UsbError> {
+    attach_direct_with(
+        host,
+        store_dir,
+        DirectAttachOptions::within(timeout_millis),
+        diag,
+        &|| false,
+    )
+}
+
+/// [`attach_direct`] that gives up with [`UsbError::Cancelled`] once `is_cancelled` returns true,
+/// closing whatever it opened. It is polled while waiting for the iPhone and between USB steps;
+/// see [`IphoneUsbHost::open_carplay_within`] for what cannot be interrupted.
+pub fn attach_direct_with(
+    host: Arc<dyn UsbHost>,
+    store_dir: &Path,
+    options: DirectAttachOptions,
+    diag: Diag,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<WiredAttachment, UsbError> {
+    check_cancelled(is_cancelled)?;
     let iphone_host = IphoneUsbHost::new(host, IphoneUsbMatcher::apple_vendor(), diag.clone())
-        .with_session_memory(wired_session_memory().clone());
+        .with_session_memory(options.session_memory.clone());
     report_discovery(&iphone_host, &diag)?;
     diag("wired opening iPhone USB data paths");
-    let device = iphone_host.open_carplay(timeout_millis)?;
-    let device_key = device.device.info().key;
+    let device = iphone_host.open_carplay_within(options.timeouts, is_cancelled)?;
     let mut parts = DirectAttachmentParts {
         device: device.device.clone(),
         pipe: device.pipe.clone(),
@@ -74,10 +116,13 @@ pub fn attach_direct_within(
         net: None,
         closed: AtomicBool::new(false),
     };
-    match open_data_paths(&mut parts, &device, store_dir, &device_key, &diag) {
+    match open_data_paths(&mut parts, &device, store_dir, &diag, is_cancelled) {
         Ok(opened) => {
-            *LAST_ATTACHED_DEVICE.lock() = Some(device_key);
-            Ok(opened.into_attachment(parts))
+            let sessions = Arc::new(DirectSessionRecorder {
+                memory: options.session_memory,
+                device_key: device.key,
+            });
+            Ok(opened.into_attachment(parts, sessions))
         }
         Err(error) => {
             parts.close();
@@ -86,17 +131,31 @@ pub fn attach_direct_within(
     }
 }
 
-/// Marks the USB enumeration of the last direct attachment as one a wired session started on, so the next
-/// attachment there asks the iPhone for CarPlay mode again. Call it when StartSession goes out.
-pub fn record_wired_session_started() {
-    if let Some(key) = LAST_ATTACHED_DEVICE.lock().clone() {
-        wired_session_memory().started(&key);
+/// Marks the enumeration one attachment opened as one a wired session started on, so the next
+/// attachment there asks the iPhone for CarPlay mode again.
+struct DirectSessionRecorder {
+    memory: Arc<WiredSessionMemory>,
+    device_key: String,
+}
+
+impl WiredSessionRecorder for DirectSessionRecorder {
+    fn session_started(&self) {
+        self.memory.started(&self.device_key);
     }
 }
 
-fn wired_session_memory() -> &'static Arc<WiredSessionMemory> {
+fn process_session_memory() -> &'static Arc<WiredSessionMemory> {
     static MEMORY: OnceLock<Arc<WiredSessionMemory>> = OnceLock::new();
     MEMORY.get_or_init(|| Arc::new(WiredSessionMemory::new()))
+}
+
+fn check_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), UsbError> {
+    if is_cancelled() {
+        return Err(UsbError::Cancelled(
+            "The direct USB attachment was cancelled".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn report_discovery(iphone_host: &IphoneUsbHost, diag: &Diag) -> Result<(), UsbError> {
@@ -127,7 +186,7 @@ struct OpenedDataPaths {
 }
 
 impl OpenedDataPaths {
-    fn into_attachment(self, parts: DirectAttachmentParts) -> WiredAttachment {
+    fn into_attachment(self, parts: DirectAttachmentParts, sessions: Arc<dyn WiredSessionRecorder>) -> WiredAttachment {
         let connector: Arc<dyn DeviceConnector> = self.mux;
         let ethernet: Arc<dyn EthernetLink> = self.ncm;
         let host_address = self.net.host_address();
@@ -146,6 +205,7 @@ impl OpenedDataPaths {
                 ethernet: Some(ethernet),
                 closer: Arc::new(parts),
             },
+            sessions,
         }
     }
 }
@@ -154,27 +214,31 @@ fn open_data_paths(
     parts: &mut DirectAttachmentParts,
     device: &IphoneCarPlayDevice,
     store_dir: &Path,
-    device_key: &str,
     diag: &Diag,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<OpenedDataPaths, UsbError> {
     let udid = device.serial.as_deref().map(udid_from_serial);
     let pair_records = Arc::new(DirectPairRecords::new(store_dir, udid.as_deref())?);
 
+    check_cancelled(is_cancelled)?;
     let ncm = open_ncm(device, diag)?;
     parts.ncm = Some(ncm.clone());
 
+    check_cancelled(is_cancelled)?;
     let mux = Iap2UsbMuxHost::open(device.pipe.clone(), DEFAULT_READ_TIMEOUT_MILLIS, diag.clone())?;
     parts.mux = Some(mux.clone());
     diag("wired USBMUX host opened");
 
     let host_mac = ncm
         .host_mac()
-        .unwrap_or_else(|| stable_host_mac(udid.as_deref().unwrap_or(device_key)));
+        .unwrap_or_else(|| stable_host_mac(udid.as_deref().unwrap_or(&device.key)));
     diag(&format!("ncm using hostMac={}", mac_string(&host_mac)));
+    check_cancelled(is_cancelled)?;
     let net = NcmNetStack::start(ncm.clone(), host_mac, diag.clone())
         .map_err(|error| UsbError::DeviceUnavailable(format!("Could not attach the NCM AirPlay transport: {error}")))?;
     parts.net = Some(net.clone());
     diag("wired NCM AirPlay transport attached");
+    check_cancelled(is_cancelled)?;
 
     Ok(OpenedDataPaths {
         udid,
@@ -549,6 +613,7 @@ mod tests {
 
     use cars_core::DuplexStream;
     use cars_core::net::TcpConn;
+    use cars_core::no_diag;
     use cars_mfi::I2cTransport;
     use cars_mfi::ch341::encoder::Ch341I2cSpeed;
     use cars_mfi::ch341::transport::Ch341I2cTransport;
@@ -564,7 +629,7 @@ mod tests {
     const SERIAL: &str = "00008110001A2B3C4D5E801E";
     const UDID: &str = "00008110-001A2B3C4D5E801E";
     const INITIAL_KEY: &str = "1-1";
-    const CARPLAY_KEY: &str = "1-1.4";
+    const CARPLAY_KEY_FOR_DEFAULT_PORT: &str = "1-1.4";
     const DESCRIPTOR_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
     const PHONE_MAC: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
     const MAC_STRING_INDEX: u8 = 5;
@@ -599,12 +664,16 @@ mod tests {
     enum Mode {
         Absent,
         Initial,
+        Reenumerating,
         CarPlay,
         Unplugged,
     }
 
     struct FakeState {
         mode: Mode,
+        appears_at: Option<Instant>,
+        reenumeration_delay: Option<Duration>,
+        returns_at: Option<Instant>,
         active: u8,
         mux_in: VecDeque<Vec<u8>>,
         device_sequence: HashMap<u16, u32>,
@@ -614,6 +683,8 @@ mod tests {
 
     struct FakeIphone {
         scenario: Scenario,
+        initial_key: String,
+        carplay_key: String,
         state: Mutex<FakeState>,
         changed: Condvar,
         frames_to_phone: Sender<Vec<u8>>,
@@ -624,16 +695,32 @@ mod tests {
 
     impl FakeIphone {
         fn new(scenario: Scenario) -> Arc<Self> {
+            Self::on_port(scenario, INITIAL_KEY, None, Some(Duration::ZERO))
+        }
+
+        /// An iPhone enumerated as `port` until the CarPlay mode request, then as `port.4` after
+        /// `reenumeration_delay` (never when None). With `appears_after` it is plugged in late.
+        fn on_port(
+            scenario: Scenario,
+            port: &str,
+            appears_after: Option<Duration>,
+            reenumeration_delay: Option<Duration>,
+        ) -> Arc<Self> {
             let (frames_to_phone, frames_at_phone) = crossbeam_channel::bounded(4_096);
             let (blocks_from_phone, blocks_to_host) = crossbeam_channel::bounded(4_096);
             Arc::new(Self {
                 scenario,
+                initial_key: port.to_string(),
+                carplay_key: format!("{port}.4"),
                 state: Mutex::new(FakeState {
-                    mode: if scenario == Scenario::Absent {
+                    mode: if scenario == Scenario::Absent || appears_after.is_some() {
                         Mode::Absent
                     } else {
                         Mode::Initial
                     },
+                    appears_at: appears_after.map(|after| Instant::now() + after),
+                    reenumeration_delay,
+                    returns_at: None,
                     active: 1,
                     mux_in: VecDeque::new(),
                     device_sequence: HashMap::new(),
@@ -660,7 +747,7 @@ mod tests {
                 sequence: AtomicU16::new(0),
                 closed: AtomicBool::new(false),
             });
-            NcmNetStack::start(link, PHONE_MAC, cars_core::no_diag()).unwrap()
+            NcmNetStack::start(link, PHONE_MAC, no_diag()).unwrap()
         }
 
         fn info(key: &str) -> UsbDeviceInfo {
@@ -670,6 +757,25 @@ mod tests {
                 product_id: 0x12a8,
                 serial: Some(SERIAL.to_string()),
                 device_class: 0,
+            }
+        }
+
+        fn settle(state: &mut FakeState) {
+            let now = Instant::now();
+            if state.mode == Mode::Absent && state.appears_at.is_some_and(|at| now >= at) {
+                state.mode = Mode::Initial;
+            }
+            if state.mode == Mode::Reenumerating && state.returns_at.is_some_and(|at| now >= at) {
+                state.mode = Mode::CarPlay;
+            }
+        }
+
+        fn present_key(&self, state: &mut FakeState) -> Option<&str> {
+            Self::settle(state);
+            match state.mode {
+                Mode::Initial => Some(&self.initial_key),
+                Mode::CarPlay => Some(&self.carplay_key),
+                Mode::Absent | Mode::Reenumerating | Mode::Unplugged => None,
             }
         }
 
@@ -816,21 +922,16 @@ mod tests {
                 serial: None,
                 device_class: 0,
             };
-            Ok(match self.0.state.lock().mode {
-                Mode::Absent | Mode::Unplugged => vec![keyboard],
-                Mode::Initial => vec![FakeIphone::info(INITIAL_KEY), keyboard],
-                Mode::CarPlay => vec![FakeIphone::info(CARPLAY_KEY), keyboard],
+            let mut state = self.0.state.lock();
+            Ok(match self.0.present_key(&mut state) {
+                None => vec![keyboard],
+                Some(key) => vec![FakeIphone::info(key), keyboard],
             })
         }
 
         fn open(&self, device: &UsbDeviceInfo) -> Result<Arc<dyn UsbDeviceHandle>, UsbError> {
             let mut state = self.0.state.lock();
-            let present = match state.mode {
-                Mode::Initial => INITIAL_KEY,
-                Mode::CarPlay => CARPLAY_KEY,
-                Mode::Absent | Mode::Unplugged => "",
-            };
-            if device.key != present {
+            if self.0.present_key(&mut state) != Some(device.key.as_str()) {
                 return Err(UsbError::DeviceUnavailable(format!("{} is not attached", device.key)));
             }
             let handle = Arc::new(FakeHandle {
@@ -855,7 +956,7 @@ mod tests {
         }
 
         fn configurations(&self) -> Result<Vec<UsbConfigurationDesc>, UsbError> {
-            if self.info.key == CARPLAY_KEY {
+            if self.info.key == self.fake.carplay_key {
                 Ok(vec![
                     ptp(),
                     car_play(4, self.fake.scenario != Scenario::NoMacDescriptor),
@@ -887,8 +988,14 @@ mod tests {
                 0x52 if self.fake.scenario == Scenario::Locked => Err(UsbError::Protocol("LIBUSB_ERROR_PIPE".into())),
                 0x52 => {
                     let mut state = self.fake.state.lock();
-                    state.mode = Mode::CarPlay;
                     state.active = 1;
+                    match state.reenumeration_delay {
+                        Some(Duration::ZERO) => state.mode = Mode::CarPlay,
+                        delay => {
+                            state.mode = Mode::Reenumerating;
+                            state.returns_at = delay.map(|delay| Instant::now() + delay);
+                        }
+                    }
                     Ok(vec![1])
                 }
                 0x45 => Ok(vec![3, 3, 3, 0]),
@@ -1377,11 +1484,181 @@ mod tests {
         fake.assert_quiet();
     }
 
+    fn options(timeout_millis: u64, memory: &Arc<WiredSessionMemory>) -> DirectAttachOptions {
+        DirectAttachOptions {
+            timeouts: CarPlayOpenTimeouts::uniform(timeout_millis),
+            session_memory: memory.clone(),
+        }
+    }
+
+    fn cancel_after(millis: u64) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(millis));
+            setter.store(true, Ordering::SeqCst);
+        });
+        flag
+    }
+
     #[test]
-    fn a_started_session_marks_the_last_attached_enumeration() {
-        *LAST_ATTACHED_DEVICE.lock() = Some("9-9.direct-test".to_string());
-        record_wired_session_started();
-        assert!(wired_session_memory().started_on("9-9.direct-test"));
+    fn overlapping_attachments_each_record_the_enumeration_they_opened() {
+        let memory = Arc::new(WiredSessionMemory::new());
+        let first = FakeIphone::on_port(Scenario::Normal, "1-1", None, Some(Duration::ZERO));
+        let second = FakeIphone::on_port(Scenario::Normal, "2-3", None, Some(Duration::ZERO));
+        let (first_store, second_store) = (TempDir::new(), TempDir::new());
+
+        let (first_attachment, second_attachment) = std::thread::scope(|scope| {
+            let attach = |fake: &Arc<FakeIphone>, store: &TempDir| {
+                let host = fake.host();
+                let options = options(10_000, &memory);
+                let path = store.path().to_path_buf();
+                scope.spawn(move || attach_direct_with(host, &path, options, no_diag(), &|| false))
+            };
+            let first = attach(&first, &first_store);
+            let second = attach(&second, &second_store);
+            (first.join().unwrap().unwrap(), second.join().unwrap().unwrap())
+        });
+
+        assert!(!memory.started_on("1-1.4") && !memory.started_on("2-3.4"));
+        first_attachment.sessions.session_started();
+        assert!(memory.started_on("1-1.4"));
+        assert!(!memory.started_on("2-3.4"));
+        second_attachment.sessions.session_started();
+        assert!(memory.started_on("2-3.4"));
+        assert!(!memory.started_on("1-1.4"));
+        assert!(!process_session_memory().started_on("1-1.4"));
+        assert!(!process_session_memory().started_on("2-3.4"));
+
+        first_attachment.link.closer.close();
+        second_attachment.link.closer.close();
+        for fake in [&first, &second] {
+            fake.assert_everything_released();
+            fake.assert_quiet();
+        }
+    }
+
+    #[test]
+    fn a_late_phone_still_gets_its_whole_reenumeration_budget() {
+        let fake = FakeIphone::on_port(
+            Scenario::Normal,
+            "4-1",
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_millis(500)),
+        );
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let started = Instant::now();
+
+        let attachment =
+            attach_direct_with(fake.host(), store.path(), options(800, &memory), no_diag(), &|| false).unwrap();
+
+        assert!(started.elapsed() >= Duration::from_millis(1_000));
+        attachment.link.closer.close();
+        fake.assert_everything_released();
+        fake.assert_quiet();
+    }
+
+    #[test]
+    fn a_phone_that_never_returns_times_out_on_its_reenumeration_budget() {
+        let fake = FakeIphone::on_port(Scenario::Normal, "4-1", None, None);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+
+        let error = attach_direct_with(fake.host(), store.path(), options(300, &memory), no_diag(), &|| false)
+            .err()
+            .unwrap();
+
+        match error {
+            UsbError::TimedOut(message) => assert!(message.contains("did not re-enumerate"), "{message}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        fake.assert_everything_released();
+        fake.assert_quiet();
+    }
+
+    #[test]
+    fn cancelling_while_waiting_for_a_phone_returns_promptly() {
+        let fake = FakeIphone::new(Scenario::Absent);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let cancelled = cancel_after(150);
+        let started = Instant::now();
+
+        let error = attach_direct_with(fake.host(), store.path(), options(10_000, &memory), no_diag(), &|| {
+            cancelled.load(Ordering::SeqCst)
+        })
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, UsbError::Cancelled(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(fake.opened_handles(), 0);
+        fake.assert_quiet();
+    }
+
+    #[test]
+    fn cancelling_during_reenumeration_closes_the_phone() {
+        let fake = FakeIphone::on_port(Scenario::Normal, "4-1", None, None);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let cancelled = cancel_after(200);
+        let started = Instant::now();
+
+        let error = attach_direct_with(fake.host(), store.path(), options(10_000, &memory), no_diag(), &|| {
+            cancelled.load(Ordering::SeqCst)
+        })
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, UsbError::Cancelled(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(fake.opened_handles(), 1);
+        assert!(fake.claimed_interfaces().is_empty());
+        fake.assert_everything_released();
+        fake.assert_quiet();
+    }
+
+    #[test]
+    fn cancelling_after_the_usbmux_claim_releases_every_opened_part() {
+        let fake = FakeIphone::new(Scenario::Normal);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let watched = fake.clone();
+
+        let error = attach_direct_with(fake.host(), store.path(), options(10_000, &memory), no_diag(), &|| {
+            !watched.claimed_interfaces().is_empty()
+        })
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, UsbError::Cancelled(_)), "{error:?}");
+        assert_eq!(fake.claimed_interfaces(), [1]);
+        fake.assert_everything_released();
+        fake.assert_quiet();
+        assert!(!memory.started_on(CARPLAY_KEY_FOR_DEFAULT_PORT));
+    }
+
+    #[test]
+    fn cancelling_after_ncm_starts_closes_the_attachment() {
+        let fake = FakeIphone::new(Scenario::Normal);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let diag: Diag = Arc::new(move |message| {
+            if message == "wired NCM AirPlay transport attached" {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = attach_direct_with(fake.host(), store.path(), options(10_000, &memory), diag, &|| {
+            cancelled.load(Ordering::SeqCst)
+        });
+
+        assert!(matches!(result, Err(UsbError::Cancelled(_))));
+        fake.assert_everything_released();
+        fake.assert_quiet();
     }
 
     #[test]

@@ -8,10 +8,14 @@ use cars_core::net::OsNetStack;
 use cars_core::{Closeable, Diag};
 
 use crate::usbmuxd::{SystemPairRecords, UsbmuxdConnector, UsbmuxdDevice, list_devices};
-use crate::{DeviceConnector, SystemNcmInterface, SystemNcmLookup, UsbError, UsbmuxdAddr, WiredAttachment, WiredLink};
+use crate::{
+    DeviceConnector, NoSessionRecord, SystemNcmInterface, SystemNcmLookup, UsbError, UsbmuxdAddr, WiredAttachment,
+    WiredLink,
+};
 
 pub const NCM_APPEAR_TIMEOUT_MILLIS: u64 = 15_000;
-const NCM_ATTEMPT_TIMEOUT_MILLIS: u64 = 1_000;
+pub const NCM_ATTEMPT_TIMEOUT_MILLIS: u64 = 1_000;
+pub const NCM_CANCEL_POLL_MILLIS: u64 = 100;
 const NCM_RETRY_DELAY_MILLIS: u64 = 250;
 
 /// The SystemUsbmuxd strategy: the OS keeps the device; we use its usbmuxd, pair record and NCM interface.
@@ -26,27 +30,34 @@ pub fn attach_system_device(
     ncm: &dyn SystemNcmLookup,
     diag: Diag,
 ) -> Result<WiredAttachment, UsbError> {
-    attach(usbmuxd, udid, ncm, &diag, NCM_APPEAR_TIMEOUT_MILLIS)
+    attach_system_within(usbmuxd, udid, ncm, NCM_APPEAR_TIMEOUT_MILLIS, diag, &|| false)
 }
 
-fn attach(
+/// [`attach_system_device`] with its own limit on the wait for the NCM interface, giving up with
+/// [`UsbError::Cancelled`] once `is_cancelled` returns true. It is polled between NCM lookups, at
+/// least every [`NCM_CANCEL_POLL_MILLIS`] while idle; a lookup already under way first runs to its
+/// own limit of at most [`NCM_ATTEMPT_TIMEOUT_MILLIS`], and a usbmuxd request to its socket timeout.
+pub fn attach_system_within(
     usbmuxd: UsbmuxdAddr,
     udid: Option<&str>,
     ncm: &dyn SystemNcmLookup,
-    diag: &Diag,
     ncm_timeout_millis: u64,
+    diag: Diag,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<WiredAttachment, UsbError> {
+    check_cancelled(is_cancelled)?;
     let device = select_device(list_devices(&usbmuxd)?, udid, &usbmuxd)?;
     diag(&format!(
         "usbmuxd {usbmuxd}: using iPhone device {} over USB",
         device.device_id
     ));
-    let interface = find_ncm(ncm, &device.udid, ncm_timeout_millis)?;
+    let interface = find_ncm(ncm, &device.udid, ncm_timeout_millis, is_cancelled)?;
     diag(&format!(
         "NCM interface {} (scope {}) for usbmuxd device {}",
         interface.name, interface.scope_id, device.device_id
     ));
 
+    check_cancelled(is_cancelled)?;
     let connector = Arc::new(UsbmuxdConnector::new(usbmuxd.clone(), device.device_id));
     let pair_records = Arc::new(SystemPairRecords::new(usbmuxd, device.udid.clone()));
     Ok(WiredAttachment {
@@ -62,6 +73,7 @@ fn attach(
             ethernet: None,
             closer: Arc::new(SystemLinkCloser { connector }),
         },
+        sessions: Arc::new(NoSessionRecord),
     })
 }
 
@@ -86,9 +98,15 @@ fn select_device(
     }
 }
 
-fn find_ncm(ncm: &dyn SystemNcmLookup, udid: &str, timeout_millis: u64) -> Result<SystemNcmInterface, UsbError> {
+fn find_ncm(
+    ncm: &dyn SystemNcmLookup,
+    udid: &str,
+    timeout_millis: u64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<SystemNcmInterface, UsbError> {
     let deadline = Instant::now() + Duration::from_millis(timeout_millis);
     loop {
+        check_cancelled(is_cancelled)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempt_millis = u64::try_from(remaining.as_millis())
             .unwrap_or(u64::MAX)
@@ -98,14 +116,30 @@ fn find_ncm(ncm: &dyn SystemNcmLookup, udid: &str, timeout_millis: u64) -> Resul
             Err(error @ (UsbError::DeviceUnavailable(_) | UsbError::TimedOut(_))) => error,
             Err(error) => return Err(error),
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(UsbError::TimedOut(format!(
                 "the iPhone's NCM interface did not appear within {timeout_millis} ms: {last}"
             )));
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(NCM_RETRY_DELAY_MILLIS)));
+        let retry_at = deadline.min(Instant::now() + Duration::from_millis(NCM_RETRY_DELAY_MILLIS));
+        loop {
+            check_cancelled(is_cancelled)?;
+            let left = retry_at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(NCM_CANCEL_POLL_MILLIS)));
+        }
     }
+}
+
+fn check_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), UsbError> {
+    if is_cancelled() {
+        return Err(UsbError::Cancelled(
+            "The system USB attachment was cancelled".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 struct SystemLinkCloser {
@@ -269,7 +303,8 @@ mod tests {
         let sink = messages.clone();
         let diag: Diag = Arc::new(move |message: &str| sink.lock().push(message.to_owned()));
 
-        let attachment = attach(usbmuxd.addr.clone(), None, &ncm, &diag, 5_000).unwrap();
+        let attachment =
+            attach_system_within(usbmuxd.addr.clone(), None, &ncm, 5_000, diag.clone(), &|| false).unwrap();
 
         assert_eq!(attachment.udid.as_deref(), Some("00008110-FIRST"));
         let link = &attachment.link;
@@ -304,7 +339,15 @@ mod tests {
         ]);
         let ncm = FakeNcm::after(0);
 
-        let attachment = attach(usbmuxd.addr.clone(), Some("00008110-SECOND"), &ncm, &no_diag(), 1_000).unwrap();
+        let attachment = attach_system_within(
+            usbmuxd.addr.clone(),
+            Some("00008110-SECOND"),
+            &ncm,
+            1_000,
+            no_diag(),
+            &|| false,
+        )
+        .unwrap();
 
         assert_eq!(attachment.udid.as_deref(), Some("00008110-second"));
         assert_eq!(ncm.udids.lock().as_slice(), ["00008110-second"]);
@@ -316,7 +359,7 @@ mod tests {
         let usbmuxd = FakeUsbmuxd::listing(vec![device_entry(3, "00008110-NETWORK", "Network")]);
         let ncm = FakeNcm::after(0);
 
-        let error = attach(usbmuxd.addr.clone(), None, &ncm, &no_diag(), 1_000)
+        let error = attach_system_within(usbmuxd.addr.clone(), None, &ncm, 1_000, no_diag(), &|| false)
             .err()
             .unwrap();
 
@@ -330,9 +373,16 @@ mod tests {
         let usbmuxd = FakeUsbmuxd::listing(vec![device_entry(7, "00008110-FIRST", "USB")]);
         let ncm = FakeNcm::after(0);
 
-        let error = attach(usbmuxd.addr.clone(), Some("00008110-OTHER"), &ncm, &no_diag(), 1_000)
-            .err()
-            .unwrap();
+        let error = attach_system_within(
+            usbmuxd.addr.clone(),
+            Some("00008110-OTHER"),
+            &ncm,
+            1_000,
+            no_diag(),
+            &|| false,
+        )
+        .err()
+        .unwrap();
 
         assert!(matches!(error, UsbError::DeviceUnavailable(_)), "{error:?}");
         assert!(!error.to_string().contains("00008110-OTHER"));
@@ -344,7 +394,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("cars-system-usbmuxd-missing-{}.sock", std::process::id()));
         let ncm = FakeNcm::after(0);
 
-        let error = attach(UsbmuxdAddr::UnixSocket(path), None, &ncm, &no_diag(), 1_000)
+        let error = attach_system_within(UsbmuxdAddr::UnixSocket(path), None, &ncm, 1_000, no_diag(), &|| false)
             .err()
             .unwrap();
 
@@ -357,7 +407,9 @@ mod tests {
         let ncm = FakeNcm::never(|| UsbError::TimedOut("no NCM interface yet".into()));
         let started = Instant::now();
 
-        let error = attach(usbmuxd.addr.clone(), None, &ncm, &no_diag(), 600).err().unwrap();
+        let error = attach_system_within(usbmuxd.addr.clone(), None, &ncm, 600, no_diag(), &|| false)
+            .err()
+            .unwrap();
 
         assert!(matches!(error, UsbError::TimedOut(_)), "{error:?}");
         assert!(error.to_string().contains("NCM interface did not appear within 600 ms"));
@@ -371,13 +423,74 @@ mod tests {
         let usbmuxd = FakeUsbmuxd::listing(vec![device_entry(7, "00008110-FIRST", "USB")]);
         let ncm = FakeNcm::never(|| UsbError::PermissionDenied("ioreg is not allowed".into()));
 
-        let error = attach(usbmuxd.addr.clone(), None, &ncm, &no_diag(), 5_000)
+        let error = attach_system_within(usbmuxd.addr.clone(), None, &ncm, 5_000, no_diag(), &|| false)
             .err()
             .unwrap();
 
         assert!(matches!(error, UsbError::PermissionDenied(_)), "{error:?}");
         assert_eq!(ncm.calls.load(Ordering::SeqCst), 1);
         usbmuxd.requests();
+    }
+
+    #[test]
+    fn cancelling_the_ncm_wait_returns_promptly_and_stops_looking() {
+        let usbmuxd = FakeUsbmuxd::listing(vec![device_entry(7, "00008110-FIRST", "USB")]);
+        let ncm = FakeNcm::never(|| UsbError::DeviceUnavailable("no NCM interface yet".into()));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setter = cancelled.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+
+        let error = attach_system_within(usbmuxd.addr.clone(), None, &ncm, 10_000, no_diag(), &|| {
+            cancelled.load(Ordering::SeqCst)
+        })
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, UsbError::Cancelled(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(400 + NCM_CANCEL_POLL_MILLIS + 300));
+        let calls = ncm.calls.load(Ordering::SeqCst);
+        assert!(calls >= 1);
+        std::thread::sleep(Duration::from_millis(NCM_RETRY_DELAY_MILLIS * 2));
+        assert_eq!(ncm.calls.load(Ordering::SeqCst), calls);
+        usbmuxd.requests();
+    }
+
+    #[test]
+    fn cancelling_after_the_ncm_lookup_rejects_the_attachment() {
+        let usbmuxd = FakeUsbmuxd::listing(vec![device_entry(7, "00008110-FIRST", "USB")]);
+        let ncm = FakeNcm::after(0);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let diag: Diag = Arc::new(move |message| {
+            if message.starts_with("NCM interface ") {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = attach_system_within(usbmuxd.addr.clone(), None, &ncm, 1_000, diag, &|| {
+            cancelled.load(Ordering::SeqCst)
+        });
+
+        assert!(matches!(result, Err(UsbError::Cancelled(_))));
+        assert_eq!(ncm.calls.load(Ordering::SeqCst), 1);
+        usbmuxd.requests();
+    }
+
+    #[test]
+    fn an_attachment_cancelled_before_it_starts_asks_usbmuxd_nothing() {
+        let path = std::env::temp_dir().join(format!("cars-system-usbmuxd-cancelled-{}.sock", std::process::id()));
+        let ncm = FakeNcm::after(0);
+
+        let error = attach_system_within(UsbmuxdAddr::UnixSocket(path), None, &ncm, 1_000, no_diag(), &|| true)
+            .err()
+            .unwrap();
+
+        assert!(matches!(error, UsbError::Cancelled(_)), "{error:?}");
+        assert_eq!(ncm.calls.load(Ordering::SeqCst), 0);
     }
 
     /// The NCM interface named by CARS_NCM_INTERFACE (for example en7), read from ifconfig.

@@ -17,6 +17,8 @@ use super::pipe::{IphoneUsbPipe, describe_usb_endpoint};
 
 /// An iPhone switched to its CarPlay configuration, with the USBMUX bulk pipe open.
 pub struct IphoneCarPlayDevice {
+    /// The enumeration this device was opened on (`UsbDeviceInfo::key`).
+    pub key: String,
     pub device: Arc<dyn UsbDeviceHandle>,
     pub configuration: UsbConfigurationDesc,
     pub pipe: Arc<dyn UsbPipe>,
@@ -38,6 +40,25 @@ pub const REENUMERATION_WAIT_MILLIS: u64 = 10_000;
 pub const DEVICE_POLL_INTERVAL_MILLIS: u64 = 100;
 
 const USB_CLASS_HUB: u8 = 0x09;
+
+/// The limits [`IphoneUsbHost::open_carplay_within`] waits under, one per phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarPlayOpenTimeouts {
+    /// For an iPhone to be listed at all.
+    pub appear_millis: u64,
+    /// For each CarPlay mode request to bring the iPhone back, counted from that request, so an
+    /// iPhone plugged in late still gets the whole budget.
+    pub reenumeration_millis: u64,
+}
+
+impl CarPlayOpenTimeouts {
+    pub fn uniform(timeout_millis: u64) -> Self {
+        Self {
+            appear_millis: timeout_millis,
+            reenumeration_millis: timeout_millis,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UsbDeviceId {
@@ -140,10 +161,22 @@ impl IphoneUsbHost {
     /// Finds an attached iPhone, switches it to its CarPlay configuration (requesting CarPlay mode
     /// and waiting for re-enumeration when needed) and claims the USBMUX interface.
     pub fn open_carplay(&self, timeout_millis: u64) -> Result<IphoneCarPlayDevice, UsbError> {
-        let deadline = deadline_after_millis(timeout_millis);
-        let mut info = self.wait_for_iphone(deadline, timeout_millis)?;
+        self.open_carplay_within(CarPlayOpenTimeouts::uniform(timeout_millis), &|| false)
+    }
+
+    /// [`Self::open_carplay`] with a limit per phase and a way out: `is_cancelled` is polled while
+    /// waiting for the iPhone (at least every [`DEVICE_POLL_INTERVAL_MILLIS`]) and between USB
+    /// operations. A control transfer or claim already under way finishes first; the backends
+    /// cannot abort one. A cancelled open returns [`UsbError::Cancelled`] with every handle closed.
+    pub fn open_carplay_within(
+        &self,
+        timeouts: CarPlayOpenTimeouts,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<IphoneCarPlayDevice, UsbError> {
+        let mut info = self.wait_for_iphone(timeouts.appear_millis, is_cancelled)?;
         let mut reenumeration_attempts: u32 = 0;
         loop {
+            check_cancelled(is_cancelled)?;
             let handle = self.host.open(&info)?;
             let configurations = match handle.configurations() {
                 Ok(configurations) => configurations,
@@ -178,6 +211,10 @@ impl IphoneUsbHost {
                 },
                 action.diagnostic(),
             ));
+            if let Err(error) = check_cancelled(is_cancelled) {
+                handle.close();
+                return Err(error);
+            }
             match (action, configuration) {
                 (WiredConfigurationAction::Use | WiredConfigurationAction::UseWithoutAppleEthernet, Some(chosen)) => {
                     return self.open_iap2_usb_session(&info, handle, &configurations, chosen);
@@ -198,8 +235,8 @@ impl IphoneUsbHost {
                                 &info,
                                 requested_at,
                                 reenumeration_attempts,
-                                deadline,
-                                timeout_millis,
+                                timeouts.reenumeration_millis,
+                                is_cancelled,
                             )?;
                         }
                         Err(error) => match configuration {
@@ -230,8 +267,10 @@ impl IphoneUsbHost {
         (self.on_diagnostic)(message);
     }
 
-    fn wait_for_iphone(&self, deadline: u64, timeout_millis: u64) -> Result<UsbDeviceInfo, UsbError> {
+    fn wait_for_iphone(&self, timeout_millis: u64, is_cancelled: &dyn Fn() -> bool) -> Result<UsbDeviceInfo, UsbError> {
+        let deadline = deadline_after_millis(timeout_millis);
         loop {
+            check_cancelled(is_cancelled)?;
             if let Some(found) = self.discover()?.into_iter().next() {
                 return Ok(found);
             }
@@ -252,11 +291,13 @@ impl IphoneUsbHost {
         previous: &UsbDeviceInfo,
         requested_at: u64,
         attempt: u32,
-        deadline: u64,
         timeout_millis: u64,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<UsbDeviceInfo, UsbError> {
         let unanswered_after = requested_at.saturating_add(self.reenumeration_wait_millis.saturating_mul(1_000_000));
+        let deadline = requested_at.saturating_add(timeout_millis.saturating_mul(1_000_000));
         loop {
+            check_cancelled(is_cancelled)?;
             let devices = self.discover()?;
             if let Some(found) = devices
                 .iter()
@@ -319,6 +360,7 @@ impl IphoneUsbHost {
         let device = current.into_inner();
         match result {
             Ok(pipe) => Ok(IphoneCarPlayDevice {
+                key: info.key.clone(),
                 device,
                 configuration,
                 pipe,
@@ -447,6 +489,13 @@ fn transferred_length(result: Result<Vec<u8>, UsbError>) -> i32 {
         Ok(bytes) => i32::try_from(bytes.len()).unwrap_or(i32::MAX),
         Err(_) => -1,
     }
+}
+
+fn check_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), UsbError> {
+    if is_cancelled() {
+        return Err(UsbError::Cancelled("Opening the iPhone was cancelled".to_string()));
+    }
+    Ok(())
 }
 
 fn sleep_until_next_poll(deadline: u64) {
