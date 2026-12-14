@@ -18,6 +18,7 @@ use cars_iap2::{
     Iap2WirelessControlResult, Iap2WirelessSecurity, WirelessControlArgs,
 };
 use cars_mfi::MfiAuthenticator;
+use cars_platform::{PairingObserver, PairingPrompt};
 use cars_plist::Dict;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
@@ -338,6 +339,8 @@ pub struct FakeParts {
     pub connected: AtomicBool,
     /// The Bluetooth run sends CarPlayStartSession as the iPhone asks for it.
     pub start_session: bool,
+    /// What calling the iPhone asks the user, as a Bluetooth pairing would.
+    pub pairing_prompts: Vec<PairingPrompt>,
 }
 
 impl FakeParts {
@@ -401,9 +404,16 @@ impl WirelessParts for FakeParts {
         Ok(Box::new(CountedCloseable(self.advertisement_closes.clone())))
     }
 
-    fn connect_iphone(&self, _now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError> {
+    fn connect_iphone(
+        &self,
+        _now: &SessionConfig,
+        on_pairing: PairingObserver,
+    ) -> Result<Arc<dyn DuplexStream>, SessionError> {
         if let Some(gate) = &self.gate {
             gate.pass(Stage::ConnectIphone);
+        }
+        for prompt in &self.pairing_prompts {
+            on_pairing(*prompt);
         }
         self.connected.store(true, Ordering::SeqCst);
         Ok(self.link.clone())
@@ -457,6 +467,7 @@ pub struct HarnessOptions {
     pub read_config: Option<ReadConfig>,
     pub start_session: bool,
     pub first_tcp_millis: Option<u64>,
+    pub pairing_prompts: Vec<PairingPrompt>,
 }
 
 impl Default for HarnessOptions {
@@ -473,6 +484,7 @@ impl Default for HarnessOptions {
             read_config: None,
             start_session: false,
             first_tcp_millis: None,
+            pairing_prompts: Vec::new(),
         }
     }
 }
@@ -510,6 +522,7 @@ impl Harness {
         let made = (stacks.clone(), parts.clone(), previous_port_free.clone(), previous_port);
         let gate = options.gate.clone();
         let start_session = options.start_session;
+        let pairing_prompts = options.pairing_prompts.clone();
         let bootstrap = WirelessBootstrap::new(
             session_config(options.join_timeout_millis),
             options.sink.clone(),
@@ -547,6 +560,7 @@ impl Harness {
                     advertisement_closes: Arc::new(AtomicUsize::new(0)),
                     connected: AtomicBool::new(false),
                     start_session,
+                    pairing_prompts: pairing_prompts.clone(),
                 });
                 parts.lock().push(made.clone());
                 Ok(made as Arc<dyn WirelessParts>)
