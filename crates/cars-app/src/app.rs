@@ -1208,8 +1208,12 @@ impl AppCore {
         };
         *self.last_night.lock() = Some(night);
         self.sender.execute(move || {
-            let sent = link.night_mode(night);
-            tracing::info!("CarPlay theme {} sent={sent}", if night { "dark" } else { "light" });
+            let theme = if night { "dark" } else { "light" };
+            if link.night_mode(night) {
+                tracing::info!("CarPlay theme {theme} sent");
+            } else {
+                tracing::info!("CarPlay theme {theme} queued until the event channel opens");
+            }
         });
     }
 
