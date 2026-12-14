@@ -38,6 +38,7 @@ use super::start_watchdog::{
 use crate::carplay::config::CarPlayConfig;
 use crate::carplay::link::{CarPlayLinks, Keyframes, reporting_feedback};
 use crate::listener::{AcceptErrorHandler, AirPlayListener, SessionFactory};
+use crate::trace_redaction::redacting;
 use crate::{LinkStatus, PhoneConnection, PhoneLink, SessionConfig, SessionError, WiredParts};
 
 type StatusListener = Arc<dyn Fn(LinkStatus) + Send + Sync>;
@@ -457,7 +458,7 @@ impl WiredBootstrap {
             diag.clone(),
             connection_diagnostic(diag.clone(), attempt),
         ));
-        let csm = Iap2Session::open(traced, "wired", diag.clone(), Arc::new(|_| {}));
+        let csm = Iap2Session::open(traced, "wired", redacting(diag.clone()), Arc::new(|_| {}));
         let csm_closer = csm.clone();
         stack.own(Arc::new(CloseWith(move || CsmSession::close(csm_closer.as_ref()))))?;
         self.log("wired iAP2 CSM channel opened");

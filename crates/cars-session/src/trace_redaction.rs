@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/session/TraceRedaction.kt).
 
+use std::sync::Arc;
+
+use cars_core::Diag;
 use cars_iap2::Iap2FieldSpec;
 use cars_iap2::catalog::endpoint::Iap2Endpoints;
 
@@ -17,6 +20,11 @@ pub fn redact_trace(trace: &str) -> String {
     }
     let header = trace.split('\n').next().unwrap_or(trace);
     format!("{header} [body redacted]")
+}
+
+/// `log` with each iAP2 trace line passed through [redact_trace].
+pub fn redacting(log: Diag) -> Diag {
+    Arc::new(move |trace: &str| log(&redact_trace(trace)))
 }
 
 /// The id of a trace line `IAP2 TX|RX [<context>] 0x<4 lowercase hex digits>`.
@@ -71,6 +79,19 @@ mod tests {
         assert!(!redacted.contains('\n'));
         assert!(redacted.starts_with("IAP2 TX [wireless-rfcomm] 0x5703"));
         assert!(redacted.ends_with("[body redacted]"));
+    }
+
+    #[test]
+    fn a_redacting_log_hears_the_redacted_trace() {
+        let frame = Iap2WirelessMessages::accessory_wifi_configuration("Home", PASSPHRASE, 36, 3, None).unwrap();
+        let trace = Iap2FrameFormatter::format(Iap2TraceDirection::Tx, "wired", &frame);
+        let heard = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = heard.clone();
+
+        redacting(Arc::new(move |line: &str| sink.lock().push(line.to_owned())))(&trace);
+
+        assert_eq!(*heard.lock(), vec![redact_trace(&trace)]);
+        assert!(!heard.lock()[0].contains(PASSPHRASE));
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::commands::AudioDuckCommands;
 use crate::data::feed::{DataLink, PhoneDataTap};
 use crate::listener::{AirPlayListener, SessionFactory};
 use crate::network::address_policy::HotspotAddressPolicy;
-use crate::trace_redaction::redact_trace;
+use crate::trace_redaction::redacting;
 use crate::{LinkStatus, PhoneConnection, PhoneLink, SessionConfig, SessionError, WirelessHotspotManager};
 
 const NETWORK_TIMEOUT_MILLIS: u64 = 10_000;
@@ -188,8 +188,7 @@ impl WirelessBootstrap {
     }
 
     fn trace(&self) -> Diag {
-        let listener = self.listener.clone();
-        Arc::new(move |message: &str| listener.on_debug_log(&redact_trace(message)))
+        redacting(self.diag())
     }
 
     fn status(&self, status: LinkStatus) {
