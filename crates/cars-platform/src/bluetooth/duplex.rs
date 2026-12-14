@@ -823,9 +823,9 @@ mod tests {
         let failure = stream_error(&error).expect("typed stream error");
         assert_eq!(failure.operation.name(), "READ");
         assert_eq!(failure.reason.name(), "READ_FAILED");
+        stream.close();
         assert!(any_line(&lines, "reason=READ_FAILED"));
         assert_eq!(link.closes.load(Ordering::SeqCst), 1);
-        stream.close();
     }
 
     #[test]
