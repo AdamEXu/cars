@@ -11,8 +11,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cars_airplay::{
-    AirPlayConfig, AirPlayIdentity, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, CarPlayMediaEngine,
-    IapTunnelHandler, MediaSink, PairingStore,
+    AirPlayConfig, AirPlayIdentity, AirPlayInfoPlist, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener,
+    CarPlayMediaEngine, IapTunnelHandler, MediaSink, PairingStore,
 };
 use cars_core::net::{NetStack, OsNetStack, ScopedAddress};
 use cars_core::{Closeable, no_diag};
@@ -25,10 +25,11 @@ use cars_iap2::{
 };
 use cars_media::{CarPlayMediaSink, MediaError, PcmLine, PcmLineFactory, ScreenKind, VideoFrame, VideoOutput};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticator};
+use cars_plist::Value;
 use cars_session::carplay::config::CarPlayConfig;
 use cars_session::carplay::link::{CarPlayLinks, reporting_feedback};
 use cars_session::listener::{AirPlayListener, SessionFactory};
-use cars_session::phone::{Dock, Insets, TouchMode};
+use cars_session::phone::{AltscreenCards, AltscreenContent, ClusterSpec, Dock, Insets, ScreenArea, TouchMode};
 use cars_session::{PhoneControl, PhoneLink, ScreenSpec, SessionConfig, TouchPoint};
 use cars_testkit::fake_phone::{AccessoryPairing, EventCommand, FakePhone, IapSender};
 use cars_usb::ncm::netstack::NcmNetStack;
@@ -63,6 +64,9 @@ const FIXTURE_WIDTH: u32 = 320;
 const FIXTURE_HEIGHT: u32 = 240;
 
 const MAIN_SCREEN: u8 = 110;
+const ALT_SCREEN: u8 = 111;
+const CLUSTER_WIDTH: i32 = 1440;
+const CLUSTER_HEIGHT: i32 = 540;
 const ALT_AUDIO: u8 = 101;
 const LPCM_16K_MONO: u64 = 0x10;
 const SAMPLES_PER_PACKET: u32 = 160;
@@ -70,6 +74,7 @@ const AUDIO_PACKETS: u32 = 40;
 const PCM_SAMPLE: i16 = 0x1234;
 
 const SCREEN_CONNECTION: u64 = 0x5c5c_0001;
+const CLUSTER_CONNECTION: u64 = 0x5c5c_0004;
 const AUDIO_CONNECTION: u64 = 0x5c5c_0002;
 const IAP_CONNECTION: u64 = 0x5c5c_0003;
 const IAP_SEED: u64 = 0x1a2b_3c4d;
@@ -97,6 +102,113 @@ fn a_phone_connects_streams_touches_tunnels_and_reconnects_over_two_ncm_stacks()
     let stacks = ncm_pair();
     run_scenario(&stacks);
     stacks.close();
+}
+
+#[test]
+fn the_cluster_is_declared_and_its_stream_reaches_its_own_screen_beside_the_main_one() {
+    let stacks = os_loopback();
+    let receiver = HeadUnit::start_with(
+        &stacks,
+        Some(ClusterSpec {
+            width: CLUSTER_WIDTH,
+            height: CLUSTER_HEIGHT,
+            physical_mm: None,
+            safe: Insets::default(),
+            areas: vec![ScreenArea {
+                width: CLUSTER_WIDTH,
+                height: CLUSTER_HEIGHT,
+                x: 0,
+                y: 0,
+                safe: None,
+            }],
+            content: AltscreenContent::MapCard,
+            cards: AltscreenCards::Top,
+        }),
+    );
+    let identity = AirPlayIdentity::generate(&OsRandom);
+    let mut phone = FakePhone::connect_with_identity(
+        stacks.phone.clone(),
+        None,
+        stacks.remote(receiver.port),
+        identity,
+        Arc::new(OsRandom),
+    )
+    .unwrap();
+
+    let info = phone.info().unwrap();
+    let displays = info["displays"].as_array().unwrap();
+    assert_eq!(displays.len(), 2);
+    let alt = displays[1].as_dict().unwrap();
+    assert_eq!(alt["type"].as_i64(), Some(i64::from(ALT_SCREEN)));
+    assert_eq!(alt["uuid"].as_str(), Some(AirPlayInfoPlist::ALT_UUID));
+    assert_eq!(alt["widthPixels"].as_i64(), Some(i64::from(CLUSTER_WIDTH)));
+    assert_eq!(alt["heightPixels"].as_i64(), Some(i64::from(CLUSTER_HEIGHT)));
+    assert_ne!(
+        displays[0].as_dict().unwrap()["uuid"].as_str(),
+        Some(AirPlayInfoPlist::ALT_UUID)
+    );
+
+    let accessory = phone.pair_setup().unwrap();
+    phone.pair_verify(&accessory).unwrap();
+    phone.auth_setup().unwrap();
+    let setup = phone.setup_session(false, &[]).unwrap();
+    assert!(setup.enabled_features.iter().any(|feature| feature == "altScreen"));
+    phone.connect_events(setup.event_port).unwrap();
+    phone.record().unwrap();
+    receiver.sessions.await_count("active", 1);
+    let session = receiver.links.live().unwrap().session().clone();
+
+    let mut main = phone.setup_screen(SCREEN_CONNECTION).unwrap();
+    let mut cluster = phone.setup_alt_screen(CLUSTER_CONNECTION).unwrap();
+    assert_eq!(session.cluster_stream(), 1);
+    assert_eq!(
+        session.cluster_url().as_deref(),
+        Some("maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned")
+    );
+    main.send_config(AVCC).unwrap();
+    cluster.send_config(AVCC).unwrap();
+    for frame in FRAMES {
+        main.send_frame(ntp_now(), &length_prefixed(frame)).unwrap();
+    }
+    for frame in FRAMES.iter().take(2) {
+        cluster.send_frame(ntp_now(), &length_prefixed(frame)).unwrap();
+    }
+    wait_until("the fixture frames on both screens", || {
+        receiver.video.presented(ScreenKind::Main).len() == FRAMES.len()
+            && receiver.video.presented(ScreenKind::Cluster).len() == 2
+    });
+    assert!(receiver.video.activity().contains(&(ScreenKind::Cluster, true)));
+    for (width, height) in receiver.video.presented(ScreenKind::Cluster) {
+        assert_eq!((width, height), (FIXTURE_WIDTH, FIXTURE_HEIGHT));
+    }
+
+    assert!(receiver.links.live().unwrap().cluster_ui(false));
+    let stop = recv_command(&phone, "stopUI", WAIT).unwrap();
+    assert_eq!(
+        stop.body
+            .get("params")
+            .and_then(Value::as_dict)
+            .and_then(|params| params.get("uuid"))
+            .and_then(Value::as_str),
+        Some(AirPlayInfoPlist::ALT_UUID)
+    );
+
+    phone.teardown_streams(&[ALT_SCREEN]).unwrap();
+    wait_until("the cluster stream to stop", || {
+        receiver.video.activity().last() == Some(&(ScreenKind::Cluster, false))
+    });
+    assert_eq!(session.cluster_stream(), 0);
+    assert!(!receiver.links.live().unwrap().cluster_ui(true));
+    main.send_frame(ntp_now(), &length_prefixed(FRAMES[0])).unwrap();
+    wait_until("the main screen to go on alone", || {
+        receiver.video.presented(ScreenKind::Main).len() == FRAMES.len() + 1
+    });
+
+    phone.teardown_streams(&[MAIN_SCREEN]).unwrap();
+    drop((main, cluster));
+    phone.teardown().unwrap();
+    receiver.sessions.await_count("ended", 1);
+    receiver.close();
 }
 
 fn run_scenario(stacks: &Stacks) {
@@ -459,6 +571,10 @@ struct HeadUnit {
 
 impl HeadUnit {
     fn start(stacks: &Stacks) -> Self {
+        Self::start_with(stacks, None)
+    }
+
+    fn start_with(stacks: &Stacks, cluster: Option<ClusterSpec>) -> Self {
         let mfi = ThrowawayMfi::new();
         let identity = AirPlayIdentity::generate(&OsRandom);
         let pairing_saves = Arc::new(AtomicUsize::new(0));
@@ -485,7 +601,11 @@ impl HeadUnit {
             tunnels.handler(mfi.authenticator.clone(), runtime_identification()),
         ));
 
-        let air_play = CarPlayConfig::air_play(&session_config(&identity, &pairings)).unwrap();
+        let config = SessionConfig {
+            cluster,
+            ..session_config(&identity, &pairings)
+        };
+        let air_play = CarPlayConfig::air_play(&config).unwrap();
         let listener = AirPlayListener::new(
             stacks.receiver.clone(),
             vec![stacks.bind],
@@ -569,6 +689,7 @@ fn session_config(identity: &AirPlayIdentity, pairings: &Arc<PairingStore>) -> S
             touch: TouchMode::Swipe,
             draw_outside_safe: false,
         },
+        cluster: None,
         identity: identity.clone(),
         pairings: pairings.clone(),
         wifi: None,

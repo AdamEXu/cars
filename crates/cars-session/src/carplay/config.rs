@@ -6,7 +6,7 @@ use cars_crypto::sha256;
 use cars_iap2::Iap2IdentificationConfig;
 
 use crate::carplay::experiments::{bootstrap_route_guidance, car_play_availability, source_version};
-use crate::{SessionConfig, SessionError};
+use crate::{ClusterSpec, SessionConfig, SessionError};
 
 /// What the iPhone is told of the receiver and its screens, from the app's settings ([SessionConfig]).
 pub struct CarPlayConfig;
@@ -90,7 +90,7 @@ impl CarPlayConfig {
             microphone_opus: true,
             video_in_car: false,
             main_buffered_audio: config.buffered_music,
-            cluster: None,
+            cluster: config.cluster.as_ref().map(ClusterSpec::to_air_play),
             oem_label: config.car_label.clone(),
             icons: config.car_icons.clone(),
             ..AirPlayConfig::new(
@@ -108,10 +108,12 @@ impl CarPlayConfig {
 mod tests {
     use std::sync::Arc;
 
-    use cars_airplay::{AirPlayIcon, PairingStore};
+    use cars_airplay::session::setup_enabled_features;
+    use cars_airplay::{AirPlayIcon, AirPlayInfoPlist, PairingStore};
+    use cars_plist::Value;
 
     use super::*;
-    use crate::phone::{Dock, Insets, ScreenSpec, TouchMode};
+    use crate::phone::{AltscreenCards, AltscreenContent, Dock, Insets, ScreenArea, ScreenSpec, TouchMode};
 
     fn identity(public_key: [u8; 32]) -> AirPlayIdentity {
         AirPlayIdentity {
@@ -137,6 +139,7 @@ mod tests {
                 touch: TouchMode::Swipe,
                 draw_outside_safe: true,
             },
+            cluster: None,
             identity: identity([1; 32]),
             pairings: Arc::new(PairingStore::new(None)),
             wifi: None,
@@ -267,5 +270,57 @@ mod tests {
 
         assert_eq!(air_play.oem_label, "Car");
         assert_eq!(air_play.icons, vec![icon]);
+    }
+
+    #[test]
+    fn a_cluster_in_the_settings_is_offered_as_the_alt_screen() {
+        let cluster = ClusterSpec {
+            width: 1440,
+            height: 540,
+            physical_mm: None,
+            safe: Insets::default(),
+            areas: vec![ScreenArea {
+                width: 1440,
+                height: 540,
+                x: 0,
+                y: 0,
+                safe: None,
+            }],
+            content: AltscreenContent::MapCard,
+            cards: AltscreenCards::Top,
+        };
+        let config = SessionConfig {
+            cluster: Some(cluster.clone()),
+            ..session_config()
+        };
+
+        let air_play = CarPlayConfig::air_play(&config).unwrap();
+
+        assert_eq!(air_play.cluster, Some(cluster.to_air_play()));
+        let info = AirPlayInfoPlist::build(&air_play);
+        let displays = info["displays"].as_array().unwrap();
+        assert_eq!(displays.len(), 2);
+        let alt = displays[1].as_dict().unwrap();
+        assert_eq!(alt["type"], Value::Int(111));
+        assert_eq!(alt["uuid"].as_str(), Some(AirPlayInfoPlist::ALT_UUID));
+        assert_eq!(
+            (alt["widthPixels"].clone(), alt["heightPixels"].clone()),
+            (Value::Int(1440), Value::Int(540))
+        );
+        assert_eq!(
+            (alt["widthPhysical"].clone(), alt["heightPhysical"].clone()),
+            (Value::Int(292), Value::Int(110))
+        );
+        assert_eq!(alt["features"], Value::Int(0));
+        assert_eq!(alt["primaryInputDevice"], Value::Int(0));
+        assert_eq!(
+            alt["initialURL"].as_str(),
+            Some("maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned")
+        );
+        assert!(setup_enabled_features(&air_play, None).contains(&"altScreen".to_owned()));
+        assert!(
+            !setup_enabled_features(&CarPlayConfig::air_play(&session_config()).unwrap(), None)
+                .contains(&"altScreen".to_owned())
+        );
     }
 }

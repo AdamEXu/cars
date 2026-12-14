@@ -329,6 +329,7 @@ mod tests {
                 touch: TouchMode::Swipe,
                 draw_outside_safe: false,
             },
+            cluster: None,
             identity: AirPlayIdentity {
                 private_key: [0; 32],
                 public_key: [0; 32],

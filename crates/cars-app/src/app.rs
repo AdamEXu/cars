@@ -192,6 +192,7 @@ pub(crate) fn session_config(config: &Config, identity: AirPlayIdentity, pairing
             touch: TouchMode::Swipe,
             draw_outside_safe: false,
         },
+        cluster: None,
         identity,
         pairings,
         wifi: config.wifi.ssid.as_ref().map(|ssid| cars_session::WifiConfig {
