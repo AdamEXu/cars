@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import shutil
@@ -9,6 +10,42 @@ def replace(path, old, new):
     assert text.count(old) == 1, path
     source.write_text(text.replace(old, new))
 
+
+def prepare_info():
+    # Apply the wire-relevant ChairPlay patches with keyboard and spatial audio disabled.
+    # Keep DiPlay's original builder for the existing default_info vector.
+    airplay = Path('core/airplay')
+    shutil.copy(airplay / 'AirPlayInfoPlist.kt', airplay / 'ChairPlayInfoPlist.kt')
+    replace('airplay/ChairPlayInfoPlist.kt', 'object AirPlayInfoPlist {', 'object ChairPlayInfoPlist {')
+    replace('airplay/ChairPlayInfoPlist.kt', 'val displaySafe = display.safeArea ?: AirPlayInsets()',
+            'val displaySafe = area?.safeArea ?: display.safeArea ?: AirPlayInsets()')
+    replace('airplay/ChairPlayInfoPlist.kt', '        if (config.icons.isNotEmpty()) {',
+            '        if (config.icons.isEmpty()) info["oemIconVisible"] = false\n'
+            '        if (config.icons.isNotEmpty()) {')
+    replace('airplay/AirPlayConfig.kt', '    val dockEdge: Int? = null,\n)',
+            '    val dockEdge: Int? = null,\n    val safeArea: AirPlayInsets? = null,\n)')
+
+    # Convert the transcript's effective Kotlin data-class inputs into JSON.
+    transcript = Path('info-transcript.txt').read_text(encoding='utf-8')
+    strings = r'\b(deviceName|deviceId|btMac|sourceVersion|initialUrl|manufacturer|model|oemLabel)=([^,)]+)'
+    cases = []
+    for section in transcript.split('## ')[1:]:
+        name, config_line, *details = section.splitlines()
+        label, config = config_line.split(' ', 1)
+        assert label in ('airPlay', 'airPlayNow'), name
+        if label == 'airPlay':
+            assert details[-1] == 'airPlayNow as airPlay', name
+        config = re.sub(strings, lambda m: m[1] + '=' + (m[2] if m[2] == 'null' else json.dumps(m[2])), config)
+        config = re.sub(r'AirPlay(?:Config|DisplayConfig|Insets|ViewArea)\(', '{', config)
+        config = re.sub(r'([,{] *)(\w+)=', r'\1"\2":', config.replace(')', '}'))
+        config = json.loads(config)
+        assert config.pop('spatialAudio') is False and not config['icons'], name
+        del config['keyboardInput']
+        cases.append(dict(name=name, config=config))
+    Path('info-configs.json').write_text(json.dumps(cases), encoding='utf-8')
+
+
+prepare_info()
 
 transport = Path('core/transport')
 shutil.copy('src/main/kotlin/com/shilapi/xcertplay/transport/Iap2IdentificationClient.kt', transport)

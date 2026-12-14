@@ -16,6 +16,7 @@ git -C "$chair" archive "$chair_pin" src/shim/kotlin/android \
     src/main/kotlin/com/shilapi/xcertplay/transport/Iap2IdentificationClient.kt |
     ssh "$host" cd "$scratch" '&& tar -xf -'
 scp -q tools/vectors/{*.kt,prepare.py,generate.sh} "$host:$scratch/"
+scp -q testdata/airplay/{info-transcript.txt,info-icon.png} "$host:$scratch/"
 ssh "$host" cd "$scratch" '&& bash generate.sh'
 mkdir -p testdata/vectors
 scp -q "$host:$scratch/first/*.json" testdata/vectors/

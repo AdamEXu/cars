@@ -31,13 +31,17 @@ from pathlib import Path
 
 files = list(Path('first').glob('*.json'))
 assert {path.stem for path in files} == set('''crypto srp tlv8 rtsp control_cipher pair_setup pair_verify
-    auth_setup bplist screen audio microphone iap2 lockdown'''.split())
+    auth_setup bplist screen audio microphone iap2 lockdown info'''.split())
 for path in files:
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding='utf-8'))
     assert 'DiPlay 28d6002' in data['source'] and data['cases'], path
     for case in data['cases']:
         assert case['inputs'] and case['outputs'], path
         bytes.fromhex(case['random'])
+        if path.stem == 'info':
+            info = plistlib.loads(bytes.fromhex(case['outputs']['encoded']))
+            assert info['name'] == case['inputs']['config']['deviceName']
+            assert info['oemIcons'][0]['imageData'] == Path('info-icon.png').read_bytes()
         if path.stem == 'lockdown':
             frame = bytes.fromhex(case['outputs']['frame'])
             assert int.from_bytes(frame[:4], 'big') == len(frame) - 4
@@ -47,5 +51,5 @@ for path in files:
                 if isinstance(value, dict):
                     request['PairRecord'][key] = bytes.fromhex(value['data_hex'])
             assert plistlib.loads(frame[4:]) == request
-print('Validated 14 byte-identical vector sets')
+print('Validated 15 byte-identical vector sets')
 PY
