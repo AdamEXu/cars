@@ -13,6 +13,7 @@ pub mod hid;
 pub mod iap_tunnel;
 pub mod iap_tunnel_stream;
 pub mod info_plist;
+mod java_math;
 pub mod media_engine;
 pub mod microphone;
 pub mod ntp_clock;

@@ -35,6 +35,33 @@ impl MicrophoneConfig {
     /// A 1,500-byte link MTU less the 40-byte IPv6 and 8-byte UDP headers.
     const MAX_UDP_PAYLOAD: u32 = 1500 - 40 - 8;
 
+    /// An LPCM stream with the defaults DiPlay's `MicrophoneConfig` uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        audio_type: impl Into<String>,
+        sample_rate: u32,
+        channels: u16,
+        payload_type: i32,
+        frame_millis: u32,
+        host: IpAddr,
+        port: u16,
+        key: Vec<u8>,
+    ) -> Self {
+        Self {
+            audio_type: audio_type.into(),
+            sample_rate,
+            channels,
+            payload_type,
+            frame_millis,
+            host,
+            port,
+            key,
+            codec: AudioCodecKind::Lpcm,
+            bitrate: None,
+            opus_clock_rate: Self::OPUS_CAPTURE_RATE,
+        }
+    }
+
     pub fn samples_per_packet(&self) -> u32 {
         if self.codec == AudioCodecKind::Opus {
             Self::OPUS_SAMPLES_PER_PACKET
@@ -323,6 +350,23 @@ mod tests {
             bitrate: None,
             opus_clock_rate,
         }
+    }
+
+    #[test]
+    fn new_uses_the_kotlin_defaults() {
+        let config = MicrophoneConfig::new(
+            "speechrecognition",
+            16_000,
+            1,
+            100,
+            20,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1,
+            vec![0; 32],
+        );
+        assert_eq!(config.codec, AudioCodecKind::Lpcm);
+        assert_eq!(config.bitrate, None);
+        assert_eq!(config.opus_clock_rate, MicrophoneConfig::OPUS_CAPTURE_RATE);
     }
 
     fn test_key() -> Vec<u8> {
