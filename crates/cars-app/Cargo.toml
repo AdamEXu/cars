@@ -11,6 +11,7 @@ name = "cars"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph.workspace = true
 anyhow.workspace = true
 cars-airplay.workspace = true
 cars-core.workspace = true

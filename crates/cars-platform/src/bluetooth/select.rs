@@ -10,16 +10,14 @@ const MAJOR_CLASS_UNCATEGORIZED: u32 = 0x1F;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IphoneSelectionError {
-    #[error("Bluetooth device {0} is not paired with this computer")]
+    #[error("Bluetooth device {0} is not paired with this computer; pair it, or change bluetooth.iphone_address")]
     NotPaired(String),
     #[error("No paired phone; pair the iPhone in Bluetooth settings, or set bluetooth.iphone_address")]
     NoPairedPhone,
-    #[error("Several paired phones, pass one address: {0}")]
-    SeveralPhones(String),
 }
 
-/// The name of the phone [`select_iphone`] would choose, for the screens: None when none is paired, or the configured one
-/// is not; with several phones and no address, the first, as one is paired though the bring-up would ask which.
+/// The name of the phone [`iphone_candidates`] puts first, for the screens: None when none is paired, or the configured
+/// one is not.
 pub fn paired_iphone_name(paired: &[PairedDevice], configured_address: Option<&str>) -> Option<String> {
     paired_iphone(paired, configured_address).map(|device| device.name.clone())
 }
@@ -46,33 +44,35 @@ fn paired_iphone<'a>(paired: &'a [PairedDevice], configured_address: Option<&str
         Some(address) => paired
             .iter()
             .find(|device| device.address.eq_ignore_ascii_case(address)),
-        None => paired.iter().find(|device| is_phone(device)),
+        None => phones_in_calling_order(paired).into_iter().next(),
     }
 }
 
-pub fn select_iphone(
+fn phones_in_calling_order(paired: &[PairedDevice]) -> Vec<&PairedDevice> {
+    let mut phones: Vec<&PairedDevice> = paired.iter().filter(|device| is_phone(device)).collect();
+    phones.sort_by_key(|device| !device.connected);
+    phones
+}
+
+/// The phones a bring-up calls, in turn until one answers: the paired device at `configured_address`, or else every
+/// paired phone, those Bluetooth has a link to first. Upstream refused to choose among several phones, but a Mac
+/// can keep an old and a new iPhone paired under the same name, and only the one in range answers.
+pub fn iphone_candidates(
     paired: &[PairedDevice],
     configured_address: Option<&str>,
-) -> Result<PairedDevice, IphoneSelectionError> {
+) -> Result<Vec<PairedDevice>, IphoneSelectionError> {
     if let Some(address) = configured_address {
         return paired
             .iter()
             .find(|device| device.address.eq_ignore_ascii_case(address))
-            .cloned()
+            .map(|device| vec![device.clone()])
             .ok_or_else(|| IphoneSelectionError::NotPaired(address.to_string()));
     }
-    let phones: Vec<&PairedDevice> = paired.iter().filter(|device| is_phone(device)).collect();
-    match phones.as_slice() {
-        [phone] => Ok((*phone).clone()),
-        [] => Err(IphoneSelectionError::NoPairedPhone),
-        _ => Err(IphoneSelectionError::SeveralPhones(
-            phones
-                .iter()
-                .map(|device| format!("{} {}", device.name, device.address))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )),
+    let phones = phones_in_calling_order(paired);
+    if phones.is_empty() {
+        return Err(IphoneSelectionError::NoPairedPhone);
     }
+    Ok(phones.into_iter().cloned().collect())
 }
 
 #[cfg(test)]
@@ -135,36 +135,56 @@ mod tests {
 
     #[test]
     fn configured_address_wins() {
-        let chosen = select_iphone(&[phone(), air_pods()], Some("aa:bb:cc:dd:ee:02")).unwrap();
-        assert_eq!(chosen, air_pods());
+        let chosen = iphone_candidates(&[phone(), air_pods()], Some("aa:bb:cc:dd:ee:02")).unwrap();
+        assert_eq!(chosen, vec![air_pods()]);
     }
 
     #[test]
     fn single_phone_class_device_chosen_without_config() {
-        assert_eq!(select_iphone(&[air_pods(), phone()], None).unwrap(), phone());
+        assert_eq!(iphone_candidates(&[air_pods(), phone()], None).unwrap(), vec![phone()]);
     }
 
     #[test]
-    fn ambiguous_phones_throw_listing_candidates() {
-        let message = select_iphone(&[phone(), pixel()], None).unwrap_err().to_string();
-        assert!(message.contains("iPhone") && message.contains("Pixel"), "{message}");
+    fn several_phones_are_all_called_the_connected_one_first() {
         assert_eq!(
-            message,
-            "Several paired phones, pass one address: iPhone AA:BB:CC:DD:EE:01, Pixel AA:BB:CC:DD:EE:03"
+            iphone_candidates(&[phone(), air_pods(), pixel()], None).unwrap(),
+            vec![phone(), pixel()]
+        );
+        let here = PairedDevice {
+            connected: true,
+            ..pixel()
+        };
+        assert_eq!(
+            iphone_candidates(&[phone(), here.clone()], None).unwrap(),
+            vec![here.clone(), phone()]
+        );
+        assert_eq!(paired_iphone_name(&[phone(), here], None).as_deref(), Some("Pixel"));
+    }
+
+    #[test]
+    fn two_continuity_iphones_of_the_same_name_are_both_called() {
+        let away = device("Jane's iPhone", "AA:BB:CC:DD:EE:02", 0);
+        let near = device("Jane's iPhone", "AA:BB:CC:DD:EE:01", 0);
+        assert_eq!(
+            iphone_candidates(&[away.clone(), air_pods(), near.clone()], None).unwrap(),
+            vec![away, near]
         );
     }
 
     #[test]
-    fn configured_address_missing_throws() {
-        let message = select_iphone(&[phone()], Some("11:22:33:44:55:66"))
+    fn configured_address_missing_names_the_setting() {
+        let message = iphone_candidates(&[phone()], Some("11:22:33:44:55:66"))
             .unwrap_err()
             .to_string();
-        assert!(message.contains("11:22:33:44:55:66"), "{message}");
+        assert_eq!(
+            message,
+            "Bluetooth device 11:22:33:44:55:66 is not paired with this computer; pair it, or change bluetooth.iphone_address"
+        );
     }
 
     #[test]
     fn no_phone_without_config_throws() {
-        let message = select_iphone(&[air_pods()], None).unwrap_err().to_string();
+        let message = iphone_candidates(&[air_pods()], None).unwrap_err().to_string();
         assert_eq!(
             message,
             "No paired phone; pair the iPhone in Bluetooth settings, or set bluetooth.iphone_address"
@@ -176,8 +196,8 @@ mod tests {
         let continuity = device("My iPhone", "AA-BB-CC-DD-EE-01", 0x000000);
         let mac = device("MacBook Pro", "AA-BB-CC-DD-EE-03", 0x000000);
         assert_eq!(
-            select_iphone(&[air_pods(), mac.clone(), continuity.clone()], None).unwrap(),
-            continuity
+            iphone_candidates(&[air_pods(), mac.clone(), continuity.clone()], None).unwrap(),
+            vec![continuity.clone()]
         );
         assert_eq!(
             paired_iphone_name(&[mac.clone(), continuity.clone()], None).as_deref(),

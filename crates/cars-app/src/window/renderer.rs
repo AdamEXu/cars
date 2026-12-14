@@ -103,8 +103,8 @@ struct Planes {
     color: ColorSpace,
 }
 
-/// Draws the newest picture letterboxed into the window's surface, black around it, or the placeholder
-/// while there is none.
+/// Draws the newest picture letterboxed into the window's surface, black around it, or while there is none the
+/// notice, or the placeholder.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -117,6 +117,7 @@ pub struct Renderer {
     params: wgpu::Buffer,
     blank: wgpu::BindGroup,
     planes: Option<Planes>,
+    notice: Option<Planes>,
     srgb_target: bool,
 }
 
@@ -270,6 +271,7 @@ impl Renderer {
             params,
             blank,
             planes: None,
+            notice: None,
             srgb_target: is_srgb(format),
         })
     }
@@ -297,18 +299,41 @@ impl Renderer {
         self.planes = None;
     }
 
+    pub fn has_picture(&self) -> bool {
+        self.planes.is_some()
+    }
+
     /// Copies `frame`'s planes into the picture's textures; nothing changes when the frame is malformed.
     pub fn upload(&mut self, frame: &VideoFrame) -> anyhow::Result<()> {
+        let mut planes = self.planes.take();
+        let result = self.upload_into(&mut planes, frame);
+        self.planes = planes;
+        result
+    }
+
+    /// `frame`, drawn in place of the placeholder until it is replaced or `None` takes it away.
+    pub fn set_notice(&mut self, frame: Option<&VideoFrame>) -> anyhow::Result<()> {
+        let Some(frame) = frame else {
+            self.notice = None;
+            return Ok(());
+        };
+        let mut notice = self.notice.take();
+        let result = self.upload_into(&mut notice, frame);
+        self.notice = notice;
+        result
+    }
+
+    fn upload_into(&self, slot: &mut Option<Planes>, frame: &VideoFrame) -> anyhow::Result<()> {
         let specs = plane_specs(frame)?;
         let key = PlaneKey {
             format: frame.format,
             width: frame.width,
             height: frame.height,
         };
-        if self.planes.as_ref().map(|planes| planes.key) != Some(key) {
-            self.planes = Some(self.create_planes(key, &specs));
+        if slot.as_ref().map(|planes| planes.key) != Some(key) {
+            *slot = Some(self.create_planes(key, &specs));
         }
-        let Some(planes) = &mut self.planes else {
+        let Some(planes) = slot else {
             return Ok(());
         };
         planes.color = frame.color;
@@ -336,7 +361,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Draws one frame: the picture, or the placeholder at `placeholder`'s shape, letterboxed on black.
+    /// Draws one frame: the picture, or the notice or placeholder at `placeholder`'s shape, letterboxed on black.
     pub fn render(&mut self, placeholder: (u32, u32)) {
         if !self.configured {
             return;
@@ -354,14 +379,20 @@ impl Renderer {
                 return;
             }
         };
-        let (bind_group, mode, picture, color) = match &self.planes {
-            Some(planes) => (
+        let (bind_group, mode, picture, color) = match (&self.planes, &self.notice) {
+            (Some(planes), _) => (
                 &planes.bind_group,
                 mode_of(planes.key.format),
                 (planes.key.width, planes.key.height),
                 planes.color,
             ),
-            None => (&self.blank, MODE_SOLID, placeholder, ColorSpace::default()),
+            (None, Some(notice)) => (
+                &notice.bind_group,
+                mode_of(notice.key.format),
+                placeholder,
+                notice.color,
+            ),
+            (None, None) => (&self.blank, MODE_SOLID, placeholder, ColorSpace::default()),
         };
         self.queue.write_buffer(
             &self.params,

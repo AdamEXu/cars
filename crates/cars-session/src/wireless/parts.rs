@@ -11,8 +11,9 @@ use cars_iap2::{
 };
 use cars_mfi::MfiAuthenticator;
 use cars_platform::bluetooth::duplex::to_duplex_stream;
-use cars_platform::bluetooth::select::select_iphone;
+use cars_platform::bluetooth::select::iphone_candidates;
 use cars_platform::{Bluetooth, Mdns, PcNetwork};
+use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::data::subscriptions::DataSubscriptions;
@@ -39,7 +40,8 @@ pub trait WirelessParts: Send + Sync {
         identity: &AirPlayIdentity,
         addresses: &[ScopedAddress],
     ) -> Result<Box<dyn Closeable>, SessionError>;
-    fn connect_iphone(&self) -> Result<Arc<dyn DuplexStream>, SessionError>;
+    /// The iPhone this bring-up's reading of the settings (`now`) names, or else the paired one that answers.
+    fn connect_iphone(&self, now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError>;
     fn control(
         &self,
         session: Arc<dyn CsmSession>,
@@ -47,62 +49,90 @@ pub trait WirelessParts: Send + Sync {
     ) -> Result<Iap2WirelessControlResult, SessionError>;
 }
 
-/// The iAP2 stream to the iPhone over RFCOMM: the paired device at `configured_address`, or else the one paired
-/// phone. Closing the stream closes the link.
+/// The address of the iPhone that last answered, kept across bring-ups so a reconnect calls it first.
+pub type LastIphone = Arc<Mutex<Option<String>>>;
+
+/// The iAP2 stream to the iPhone over RFCOMM: the paired device at `configured_address`, or else the first paired
+/// phone to answer, a connected one or `last` first. Closing the stream closes the link.
 pub fn open_iphone_link(
     bluetooth: &dyn Bluetooth,
     configured_address: Option<&str>,
+    last: &LastIphone,
     log: &Diag,
 ) -> Result<Arc<dyn DuplexStream>, SessionError> {
-    let iphone = select_iphone(&bluetooth.paired_devices()?, configured_address)
+    let mut candidates = iphone_candidates(&bluetooth.paired_devices()?, configured_address)
         .map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
-    log(&format!("RFCOMM connecting to {} {}", iphone.name, iphone.address));
-    let link = bluetooth.connect_rfcomm(&iphone.address, IAP2_IPHONE_UUID)?;
-    Ok(to_duplex_stream(link, log.clone())?)
+    if let Some(last) = last.lock().as_deref() {
+        candidates.sort_by_key(|device| (!device.connected, !device.address.eq_ignore_ascii_case(last)));
+    }
+    let mut failures = Vec::new();
+    for iphone in &candidates {
+        log(&format!("RFCOMM connecting to {} {}", iphone.name, iphone.address));
+        match bluetooth.connect_rfcomm(&iphone.address, IAP2_IPHONE_UUID) {
+            Ok(link) => {
+                *last.lock() = Some(iphone.address.clone());
+                return Ok(to_duplex_stream(link, log.clone())?);
+            }
+            Err(error) if candidates.len() == 1 => return Err(error.into()),
+            Err(error) => {
+                log(&format!("RFCOMM to {} {} failed: {error}", iphone.name, iphone.address));
+                failures.push((format!("{} {}: {error}", iphone.name, iphone.address), error.kind()));
+            }
+        }
+    }
+    let kind = failures.last().map_or(std::io::ErrorKind::NotFound, |(_, kind)| *kind);
+    let tried: Vec<String> = failures.into_iter().map(|(failure, _)| failure).collect();
+    Err(SessionError::Io(std::io::Error::new(
+        kind,
+        format!(
+            "None of the paired phones answered over Bluetooth ({}); bring the iPhone near, or set bluetooth.iphone_address to its address",
+            tried.join("; ")
+        ),
+    )))
 }
 
 /// The parts of this PC: its MFi authenticator, network, Bluetooth radio, Bonjour, and the iPhone paired with it.
 pub struct DesktopParts {
-    config: SessionConfig,
     mfi: Option<Arc<dyn MfiAuthenticator>>,
     bluetooth: Arc<dyn Bluetooth>,
     mdns: Arc<dyn Mdns>,
     pc_network: Arc<dyn PcNetwork>,
     net: Arc<dyn NetStack>,
+    last_iphone: LastIphone,
     log: Diag,
 }
 
 impl DesktopParts {
     /// The platform's Bluetooth, mDNS and network interfaces, with the MFi authenticator the app loaded. Loading it
     /// belongs in the bring-up's `new_parts`, so missing MFi files fail the bring-up before it calls the iPhone.
-    pub fn new(config: SessionConfig, mfi: Arc<dyn MfiAuthenticator>, log: Diag) -> Result<Self, SessionError> {
+    pub fn new(mfi: Arc<dyn MfiAuthenticator>, last_iphone: LastIphone, log: Diag) -> Result<Self, SessionError> {
         Ok(Self::with_platform(
-            config,
             Some(mfi),
             cars_platform::bluetooth()?,
             cars_platform::mdns()?,
             cars_platform::pc_network(),
             OsNetStack::shared(),
+            last_iphone,
             log,
         ))
     }
 
     pub fn with_platform(
-        config: SessionConfig,
         mfi: Option<Arc<dyn MfiAuthenticator>>,
         bluetooth: Arc<dyn Bluetooth>,
         mdns: Arc<dyn Mdns>,
         pc_network: Arc<dyn PcNetwork>,
         net: Arc<dyn NetStack>,
+        last_iphone: LastIphone,
         log: Diag,
     ) -> Self {
         Self {
-            config,
             mfi,
             bluetooth,
             mdns,
             pc_network,
             net,
+            last_iphone,
             log,
         }
     }
@@ -151,10 +181,11 @@ impl WirelessParts for DesktopParts {
         Ok(Box::new(bonjour))
     }
 
-    fn connect_iphone(&self) -> Result<Arc<dyn DuplexStream>, SessionError> {
+    fn connect_iphone(&self, now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError> {
         open_iphone_link(
             self.bluetooth.as_ref(),
-            self.config.iphone_bluetooth_address.as_deref(),
+            now.iphone_bluetooth_address.as_deref(),
+            &self.last_iphone,
             &self.log,
         )
     }
@@ -253,6 +284,7 @@ mod tests {
         radio: String,
         link: Arc<FakeRfcommLink>,
         connected: Mutex<Vec<(String, Uuid)>>,
+        out_of_range: Vec<String>,
     }
 
     impl Bluetooth for FakeBluetooth {
@@ -266,6 +298,12 @@ mod tests {
 
         fn connect_rfcomm(&self, address: &str, service: Uuid) -> std::io::Result<Box<dyn RfcommLink>> {
             self.connected.lock().push((address.to_owned(), service));
+            if self.out_of_range.iter().any(|away| away == address) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("baseband connection to {address} timed out"),
+                ));
+            }
             Ok(Box::new(LinkHandle(self.link.clone())))
         }
     }
@@ -310,6 +348,7 @@ mod tests {
             radio: "02:00:00:00:00:01".to_owned(),
             link: Arc::new(FakeRfcommLink::default()),
             connected: Mutex::new(Vec::new()),
+            out_of_range: Vec::new(),
         }
     }
 
@@ -348,7 +387,7 @@ mod tests {
     #[test]
     fn the_iphone_link_opens_the_iap2_service_on_the_paired_phone() {
         let bluetooth = bluetooth();
-        open_iphone_link(&bluetooth, None, &cars_core::no_diag())
+        open_iphone_link(&bluetooth, None, &LastIphone::default(), &cars_core::no_diag())
             .unwrap()
             .close();
         assert_eq!(
@@ -360,20 +399,93 @@ mod tests {
     #[test]
     fn a_configured_address_picks_that_device() {
         let bluetooth = bluetooth();
-        open_iphone_link(&bluetooth, Some("aa:bb:cc:dd:ee:02"), &cars_core::no_diag())
-            .unwrap()
-            .close();
+        open_iphone_link(
+            &bluetooth,
+            Some("aa:bb:cc:dd:ee:02"),
+            &LastIphone::default(),
+            &cars_core::no_diag(),
+        )
+        .unwrap()
+        .close();
         assert_eq!(
             *bluetooth.connected.lock(),
             vec![("AA:BB:CC:DD:EE:02".to_owned(), IAP2_IPHONE_UUID)]
         );
     }
 
+    fn two_iphones_of_one_name(out_of_range: &[&str]) -> FakeBluetooth {
+        FakeBluetooth {
+            paired: vec![
+                device("Jane's iPhone", "AA:BB:CC:DD:EE:02", 0),
+                device("AirPods", "AA:BB:CC:DD:EE:02", 0x240418),
+                device("Jane's iPhone", "AA:BB:CC:DD:EE:01", 0),
+            ],
+            out_of_range: out_of_range.iter().map(|address| (*address).to_owned()).collect(),
+            ..bluetooth()
+        }
+    }
+
+    fn called(bluetooth: &FakeBluetooth) -> Vec<String> {
+        bluetooth
+            .connected
+            .lock()
+            .drain(..)
+            .map(|(address, _)| address)
+            .collect()
+    }
+
+    #[test]
+    fn with_several_paired_iphones_the_one_in_range_is_called_and_remembered() {
+        let bluetooth = two_iphones_of_one_name(&["AA:BB:CC:DD:EE:02"]);
+        let last = LastIphone::default();
+        open_iphone_link(&bluetooth, None, &last, &cars_core::no_diag())
+            .unwrap()
+            .close();
+        assert_eq!(called(&bluetooth), ["AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:01"]);
+        assert_eq!(last.lock().as_deref(), Some("AA:BB:CC:DD:EE:01"));
+
+        open_iphone_link(&bluetooth, None, &last, &cars_core::no_diag())
+            .unwrap()
+            .close();
+        assert_eq!(called(&bluetooth), ["AA:BB:CC:DD:EE:01"]);
+    }
+
+    #[test]
+    fn when_no_paired_iphone_answers_the_error_lists_them_and_names_the_setting() {
+        let bluetooth = two_iphones_of_one_name(&["AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:01"]);
+        let error = open_iphone_link(&bluetooth, None, &LastIphone::default(), &cars_core::no_diag())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "None of the paired phones answered over Bluetooth (Jane's iPhone AA:BB:CC:DD:EE:02: baseband connection \
+             to AA:BB:CC:DD:EE:02 timed out; Jane's iPhone AA:BB:CC:DD:EE:01: baseband connection to AA:BB:CC:DD:EE:01 \
+             timed out); bring the iPhone near, or set bluetooth.iphone_address to its address"
+        );
+    }
+
+    #[test]
+    fn the_iphone_called_is_the_one_this_bring_ups_reading_of_the_settings_names() {
+        let parts = DesktopParts::with_platform(
+            None,
+            Arc::new(two_iphones_of_one_name(&[])),
+            Arc::new(NoMdns),
+            Arc::new(NoNics),
+            OsNetStack::shared(),
+            LastIphone::default(),
+            cars_core::no_diag(),
+        );
+        let mut now = config();
+        now.iphone_bluetooth_address = Some("aa:bb:cc:dd:ee:01".to_owned());
+        parts.connect_iphone(&now).unwrap().close();
+        assert_eq!(parts.last_iphone.lock().as_deref(), Some("AA:BB:CC:DD:EE:01"));
+    }
+
     #[test]
     fn the_iphone_stream_carries_the_links_bytes_and_closes_it() {
         let bluetooth = bluetooth();
         let link = bluetooth.link.clone();
-        let stream = open_iphone_link(&bluetooth, None, &cars_core::no_diag()).unwrap();
+        let stream = open_iphone_link(&bluetooth, None, &LastIphone::default(), &cars_core::no_diag()).unwrap();
         stream.send(&[1, 2, 3]).unwrap();
         assert_eq!(*link.output.lock(), vec![1, 2, 3]);
         link.receive(&[4, 5]);
@@ -388,12 +500,12 @@ mod tests {
         let mut bluetooth = bluetooth();
         bluetooth.radio = "11:22:33:44:55:66".to_owned();
         let parts = DesktopParts::with_platform(
-            config(),
             None,
             Arc::new(bluetooth),
             Arc::new(NoMdns),
             Arc::new(NoNics),
             OsNetStack::shared(),
+            LastIphone::default(),
             cars_core::no_diag(),
         );
         assert_eq!(parts.radio_address().unwrap(), "11:22:33:44:55:66");
@@ -402,12 +514,12 @@ mod tests {
     #[test]
     fn a_bring_up_without_a_wi_fi_network_says_how_to_set_one() {
         let parts = DesktopParts::with_platform(
-            config(),
             None,
             Arc::new(bluetooth()),
             Arc::new(NoMdns),
             Arc::new(NoNics),
             OsNetStack::shared(),
+            LastIphone::default(),
             cars_core::no_diag(),
         );
         let error = parts.network(&config()).err().unwrap();

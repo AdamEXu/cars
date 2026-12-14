@@ -7,6 +7,7 @@ pub mod demo;
 mod fonts;
 pub mod input;
 pub mod media_keys;
+mod notice;
 pub mod renderer;
 
 use std::mem;
@@ -25,8 +26,9 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 pub use fonts::SystemFonts;
-use input::{InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator};
+use input::{InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator, letterbox};
 use media_keys::MediaKeys;
+use notice::NoticeFont;
 use renderer::Renderer;
 
 use crate::input::key_controls::WheelAction;
@@ -67,6 +69,7 @@ enum UserEvent {
 struct Shared {
     latest: Mutex<Option<VideoFrame>>,
     shown: Mutex<Option<VideoFrame>>,
+    notice: Mutex<Option<String>>,
     clear: AtomicBool,
     wake_pending: AtomicBool,
     proxy: Mutex<EventLoopProxy<UserEvent>>,
@@ -108,6 +111,16 @@ impl WindowOutput {
     /// Closes the window; the event loop then returns.
     pub fn close(&self) {
         self.shared.send(UserEvent::Close);
+    }
+
+    /// Text the window shows while it has no picture; None for the plain placeholder.
+    pub fn set_notice(&self, notice: Option<&str>) {
+        let mut current = self.shared.notice.lock();
+        if current.as_deref() != notice {
+            *current = notice.map(str::to_owned);
+            drop(current);
+            self.shared.wake();
+        }
     }
 
     /// Drops the picture shown, back to the placeholder until the next frame.
@@ -154,6 +167,7 @@ pub fn run_window(
     let shared = Arc::new(Shared {
         latest: Mutex::new(None),
         shown: Mutex::new(None),
+        notice: Mutex::new(None),
         clear: AtomicBool::new(false),
         wake_pending: AtomicBool::new(false),
         proxy: Mutex::new(event_loop.create_proxy()),
@@ -183,6 +197,8 @@ struct App {
     accessory: bool,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    notice_font: Option<Option<NoticeFont>>,
+    notice_drawn: Option<(String, (u32, u32))>,
     media_keys: Option<MediaKeys>,
     pointers: PointerTracker,
     wheel: WheelAccumulator,
@@ -209,6 +225,8 @@ impl App {
             accessory,
             window: None,
             renderer: None,
+            notice_font: None,
+            notice_drawn: None,
             media_keys: None,
             pointers: PointerTracker::default(),
             wheel: WheelAccumulator::default(),
@@ -286,7 +304,38 @@ impl App {
                 }
             }
         }
-        renderer.render((self.config.width, self.config.height));
+        if !renderer.has_picture() {
+            self.update_notice();
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.render((self.config.width, self.config.height));
+        }
+    }
+
+    /// Draws the notice at the size the placeholder takes on the surface, so its text stays sharp.
+    fn update_notice(&mut self) {
+        let text = self.shared.notice.lock().clone();
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let size = letterbox(renderer.surface_size(), (self.config.width, self.config.height))
+            .map(|rect| (rect.width, rect.height));
+        let wanted = text.zip(size);
+        if wanted == self.notice_drawn {
+            return;
+        }
+        let frame = match &wanted {
+            Some((text, size)) => self
+                .notice_font
+                .get_or_insert_with(NoticeFont::system)
+                .as_ref()
+                .map(|font| font.render(text, *size)),
+            None => None,
+        };
+        if let Err(error) = renderer.set_notice(frame.as_ref()) {
+            tracing::debug!("the window's notice was not drawn: {error:#}");
+        }
+        self.notice_drawn = wanted;
     }
 
     fn toggle_fullscreen(&self) {

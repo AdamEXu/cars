@@ -709,8 +709,8 @@ pub(crate) const DEFAULT_CONFIG_TEXT: &str = r#"# cars settings. Every setting i
 #interface = ""
 
 [bluetooth]
-# The iPhone's Bluetooth address, like AA:BB:CC:DD:EE:FF; blank picks the phone
-# paired with this computer. `cars devices` lists them.
+# The iPhone's Bluetooth address, like AA:BB:CC:DD:EE:FF; blank calls the phones
+# paired with this computer until one answers. `cars devices` lists them.
 #iphone_address = ""
 
 [mfi]

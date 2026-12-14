@@ -26,7 +26,7 @@ use cars_session::phone::{Dock, Insets, TouchMode};
 use cars_session::wired::bootstrap::HostIds;
 use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
 use cars_session::wireless::bootstrap::{ReadConfig, WirelessCarPlay};
-use cars_session::wireless::parts::DesktopParts;
+use cars_session::wireless::parts::{DesktopParts, LastIphone};
 use cars_session::{
     KnobInput, LinkStatus, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig, SessionError, TouchPoint,
     WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
@@ -709,8 +709,8 @@ fn wireless_connection(
     listener: &Arc<dyn AirPlaySessionListener>,
     mfi: &Arc<dyn MfiAuthenticator>,
 ) -> Arc<dyn PhoneConnection> {
-    let parts_config = session.clone();
     let mfi = mfi.clone();
+    let last_iphone = LastIphone::default();
     let connection = WirelessBootstrap::new(
         session.clone(),
         sink.clone() as Arc<dyn MediaSink>,
@@ -719,7 +719,7 @@ fn wireless_connection(
         WirelessCarPlay::new(session, keyframes(sink)),
         cars_session::wireless::bootstrap::RETRY_DELAY_MILLIS,
         Arc::new(move || {
-            let parts = DesktopParts::new(parts_config.clone(), mfi.clone(), logging::diag())?;
+            let parts = DesktopParts::new(mfi.clone(), last_iphone.clone(), logging::diag())?;
             Ok(Arc::new(parts) as Arc<dyn WirelessParts>)
         }),
     );
@@ -987,6 +987,7 @@ impl PhoneConnection for AutoConnection {
 /// The window as the app's core drives it, from any thread.
 pub(crate) trait AppWindow: Send + Sync {
     fn set_title(&self, title: &str);
+    fn set_notice(&self, notice: Option<&str>);
     fn clear_picture(&self);
     fn toggle_fullscreen(&self);
     fn picture(&self) -> Option<VideoFrame>;
@@ -995,6 +996,10 @@ pub(crate) trait AppWindow: Send + Sync {
 impl AppWindow for WindowOutput {
     fn set_title(&self, title: &str) {
         WindowOutput::set_title(self, title);
+    }
+
+    fn set_notice(&self, notice: Option<&str>) {
+        WindowOutput::set_notice(self, notice);
     }
 
     fn clear_picture(&self) {
@@ -1038,7 +1043,7 @@ fn main_window_title(size: (u32, u32), status: Option<&str>) -> String {
 }
 
 /// The main window's title: the size of the picture it shows, and, while there is no session to show, where the
-/// connection stands and why.
+/// connection stands and why, which the window itself shows too.
 pub(crate) struct MainTitle {
     window: Arc<dyn AppWindow>,
     size: (u32, u32),
@@ -1070,6 +1075,7 @@ impl MainTitle {
 
     fn session(&self) {
         self.set_base(main_window_title(self.size, None));
+        self.window.set_notice(None);
     }
 
     fn connecting(&self) {
@@ -1079,6 +1085,7 @@ impl MainTitle {
             CONNECTING
         };
         self.set_base(main_window_title(self.size, Some(notice)));
+        self.window.set_notice(Some(notice));
     }
 
     fn reconnect(&self) {
@@ -1088,13 +1095,28 @@ impl MainTitle {
 
     fn not_connected(&self) {
         self.set_base(main_window_title(self.size, Some(NOT_CONNECTED)));
+        self.window.set_notice(Some(NOT_CONNECTED));
     }
 
     fn status(&self, status: &LinkStatus) {
         match status_notice(status) {
-            Some(notice) => self.set_base(main_window_title(self.size, Some(&notice))),
+            Some(notice) => {
+                self.set_base(main_window_title(self.size, Some(&notice)));
+                self.window.set_notice(Some(&window_notice(status).unwrap_or(notice)));
+            }
             None => self.connecting(),
         }
+    }
+}
+
+/// What the window says of a status, where the title has too little room: the whole of a failure's message.
+fn window_notice(status: &LinkStatus) -> Option<String> {
+    match status {
+        LinkStatus::Failed { message, retry_millis } => Some(format!(
+            "Failed: {message}\n\nTrying again in {} s",
+            retry_millis.div_ceil(1_000)
+        )),
+        _ => None,
     }
 }
 
@@ -1243,6 +1265,7 @@ pub(crate) struct AppCore {
     closed: Mutex<bool>,
     closing: Condvar,
     theme_watch: Mutex<Option<JoinHandle<()>>>,
+    last_failure: Mutex<Option<String>>,
     shutdown: Mutex<Shutdown>,
     shut: Condvar,
 }
@@ -1280,6 +1303,7 @@ impl AppCore {
             closed: Mutex::new(false),
             closing: Condvar::new(),
             theme_watch: Mutex::new(None),
+            last_failure: Mutex::new(None),
             shutdown: Mutex::new(Shutdown::Open),
             shut: Condvar::new(),
         });
@@ -1314,9 +1338,17 @@ impl AppCore {
         self.active.read().clone()
     }
 
+    /// A failure that recurs on every retry is warned of once; the window keeps showing it.
     fn status(&self, status: &LinkStatus) {
         match status {
-            LinkStatus::Failed { .. } => tracing::warn!("bring-up {}", describe(status)),
+            LinkStatus::Failed { message, .. } => {
+                let repeated = self.last_failure.lock().replace(message.clone()).as_ref() == Some(message);
+                if repeated {
+                    tracing::debug!("bring-up {}", describe(status));
+                } else {
+                    tracing::warn!("bring-up {}", describe(status));
+                }
+            }
             _ => tracing::info!("bring-up: {}", describe(status)),
         }
         if self.active().is_none() {
@@ -1329,6 +1361,7 @@ impl AppCore {
         match link {
             Some(link) => {
                 *self.active.write() = Some(link.clone());
+                self.last_failure.lock().take();
                 tracing::info!("CarPlay session active");
                 self.session_changed();
                 self.title.reconnecting.store(false, Ordering::Release);
@@ -1858,6 +1891,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingWindow {
         titles: Mutex<Vec<String>>,
+        notice: Mutex<Option<String>>,
         clears: AtomicU64,
         fullscreen_toggles: AtomicU64,
         picture: Mutex<Option<VideoFrame>>,
@@ -1872,6 +1906,10 @@ mod tests {
     impl AppWindow for RecordingWindow {
         fn set_title(&self, title: &str) {
             self.titles.lock().push(title.to_owned());
+        }
+
+        fn set_notice(&self, notice: Option<&str>) {
+            *self.notice.lock() = notice.map(str::to_owned);
         }
 
         fn clear_picture(&self) {
@@ -2009,7 +2047,7 @@ mod tests {
             Ok(Box::new(NoAdvertisement))
         }
 
-        fn connect_iphone(&self) -> Result<Arc<dyn DuplexStream>, SessionError> {
+        fn connect_iphone(&self, _now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError> {
             Ok(Arc::new(SilentLink::default()))
         }
 
@@ -2521,6 +2559,28 @@ mod tests {
         assert!(link.night.lock().is_empty());
         assert!(core.close_within(CLOSE_BUDGET));
         assert_eq!(connection.calls(), ["start", "stop", "close"]);
+    }
+
+    #[test]
+    fn the_window_shows_the_bring_up_and_the_whole_of_a_failure() {
+        let (core, connection, window) = fake_core(NightMode::Phone, false);
+        assert_eq!(window.notice.lock().as_deref(), Some("Connecting…"));
+        connection.status(LinkStatus::CallingPhone);
+        assert_eq!(window.notice.lock().as_deref(), Some("Calling the iPhone…"));
+        connection.status(LinkStatus::Failed {
+            message: "None of the paired phones answered over Bluetooth\nsecond line".to_owned(),
+            retry_millis: 5_000,
+        });
+        assert_eq!(
+            window.notice.lock().as_deref(),
+            Some("Failed: None of the paired phones answered over Bluetooth\nsecond line\n\nTrying again in 5 s")
+        );
+        connection.link(Some(Arc::new(FakeLink::default())));
+        assert_eq!(*window.notice.lock(), None);
+        connection.link(None);
+        assert_eq!(window.notice.lock().as_deref(), Some("Reconnecting…"));
+        assert!(core.close_within(CLOSE_BUDGET));
+        assert_eq!(window.notice.lock().as_deref(), Some("Not connected"));
     }
 
     #[test]
