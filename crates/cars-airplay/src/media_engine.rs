@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use crate::video_in_car::VideoInCar;
 use crate::video_settings_channel::VideoSettingsChannel;
 use crate::{
     AirPlayError, AirPlayMediaHandler, AudioCodecKind, AudioFormat, AudioStreamId, IapTunnelHandler, MediaSink,
-    MicrophoneConfig, Session, SessionHandle, SessionId, VideoCodec,
+    MicrophoneConfig, MicrophoneUplink, Session, SessionHandle, SessionId, VideoCodec,
 };
 
 const STREAM_TYPE_MAIN_SCREEN: i32 = 110;
@@ -161,6 +161,7 @@ struct Owner {
 struct OwnedMicrophone {
     session: SessionId,
     config: Arc<MicrophoneConfig>,
+    uplink: MicrophoneUplink,
 }
 
 /// Which session's stream drives each sink resource. The sink keys screens by stream type and audio and
@@ -209,9 +210,18 @@ impl SinkOwners {
     }
 
     fn owns_microphone(&self, id: &AudioStreamId, session: SessionId, config: &Arc<MicrophoneConfig>) -> bool {
+        self.owned_microphone(id, session, config).is_some()
+    }
+
+    fn owned_microphone(
+        &self,
+        id: &AudioStreamId,
+        session: SessionId,
+        config: &Arc<MicrophoneConfig>,
+    ) -> Option<&OwnedMicrophone> {
         self.microphones
             .get(id)
-            .is_some_and(|owned| owned.session == session && Arc::ptr_eq(&owned.config, config))
+            .filter(|owned| owned.session == session && Arc::ptr_eq(&owned.config, config))
     }
 }
 
@@ -375,14 +385,51 @@ impl CarPlayMediaEngine {
             // Queued under the lock TEARDOWN holds while it releases the microphone and queues its stop,
             // so a start is never delivered after that stop.
             let owners = self.owners.lock();
-            if !owners.owns_microphone(id, session, config) {
+            let Some(owned) = owners.owned_microphone(id, session, config) else {
                 return;
-            }
-            let (id, config) = (id.clone(), Arc::clone(config));
+            };
+            let (id, config, uplink) = (id.clone(), Arc::clone(config), owned.uplink.clone());
             self.sink_calls
-                .push(move |sink| sink.on_microphone_started(&id, &config));
+                .push(move |sink| sink.on_microphone_started(&id, &config, &uplink));
         }
         self.try_deliver();
+    }
+
+    /// Queues the stream's start once, and `rtp` behind it, under the owners lock that TEARDOWN, session close and
+    /// a replacing SETUP hold while they release the renderer and queue its stop: the stop is then delivered after
+    /// this start, never before it. Nothing is queued once `listener` no longer drives the renderer.
+    fn queue_audio(&self, listener: &EngineAudioListener, first_sample: Option<u32>, rtp: Option<(&[u8], u32)>) {
+        {
+            let owners = self.owners.lock();
+            if owners.audio.get(&listener.id) != Some(&listener.owner) {
+                return;
+            }
+            let delivery = &listener.delivery;
+            if !delivery.start_queued.load(Ordering::SeqCst) {
+                let Some(first_sample) = first_sample else {
+                    return;
+                };
+                delivery.start_queued.store(true, Ordering::SeqCst);
+                let (id, format) = (listener.id.clone(), listener.format.clone());
+                self.push_audio(delivery, move |sink| {
+                    sink.on_audio_started(&id, &format, first_sample);
+                });
+            }
+            if let Some((rtp, sample)) = rtp {
+                let (id, format, rtp) = (listener.id.clone(), listener.format.clone(), rtp.to_vec());
+                self.push_audio(delivery, move |sink| sink.on_audio_rtp(&id, &format, &rtp, sample));
+            }
+        }
+        self.try_deliver();
+    }
+
+    fn push_audio(&self, delivery: &Arc<AudioDelivery>, call: impl FnOnce(&dyn MediaSink) + Send + 'static) {
+        delivery.pending.fetch_add(1, Ordering::SeqCst);
+        let delivery = Arc::clone(delivery);
+        self.sink_calls.push(move |sink| {
+            call(sink);
+            delivery.pending.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 
     fn register(&self, key: StreamKey, token: u64, stream: Arc<dyn Closeable>) -> Option<Registered> {
@@ -467,7 +514,7 @@ impl CarPlayMediaEngine {
         stream_type: i32,
         stream: &Dict,
         format: &AudioFormat,
-    ) -> Option<MicrophoneConfig> {
+    ) -> Option<(MicrophoneConfig, MicrophoneUplink)> {
         if !self.microphone_enabled || stream_type != STREAM_TYPE_MAIN_AUDIO {
             return None;
         }
@@ -479,7 +526,7 @@ impl CarPlayMediaEngine {
             return None;
         }
         let port = u16::try_from(port).ok()?;
-        let host = session.remote_address()?;
+        let peer = session.remote_scoped_address()?;
         let key = data_stream_key(session, stream, DATASTREAM_INPUT_KEY)?;
         let format_bits = format_bits(stream);
         let frames_per_packet = plist_i32(stream, "framesPerPacket").unwrap_or(0);
@@ -498,19 +545,18 @@ impl CarPlayMediaEngine {
         } else {
             48_000
         };
-        Some(MicrophoneConfig {
+        let config = MicrophoneConfig {
             audio_type: format.audio_type.clone(),
             sample_rate: format.sample_rate,
             channels: format.channels,
             payload_type: stream_type,
             frame_millis,
-            host,
-            port,
             key,
             codec: format.codec,
             bitrate: (format.codec == AudioCodecKind::Opus).then_some(opus_bitrate),
             opus_clock_rate: MicrophoneConfig::opus_clock_rate(format_bits),
-        })
+        };
+        Some((config, MicrophoneUplink::new(session.net(), peer, port)))
     }
 
     fn schedule_silent_microphone_start(
@@ -880,9 +926,10 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             started: Mutex::new(None),
             position: FeedbackPositionMonitor::new(i32::try_from(format.rtp_clock_rate).unwrap_or(i32::MAX).max(1)),
         });
-        let microphone = self
-            .microphone_config(session, stream_type, stream, &format)
-            .map(Arc::new);
+        let (microphone, uplink) = match self.microphone_config(session, stream_type, stream, &format) {
+            Some((config, uplink)) => (Some(Arc::new(config)), Some(uplink)),
+            None => (None, None),
+        };
         if stream_type == STREAM_TYPE_MAIN_AUDIO && audio_type != "media" {
             let mut keys: Vec<&str> = stream.keys().map(String::as_str).collect();
             keys.sort_unstable();
@@ -929,6 +976,7 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
             id: stream_id.clone(),
             format,
             microphone_start: microphone_start.clone(),
+            delivery: Arc::default(),
             clock_probe: RtpClockProbe::new(),
             session: Arc::downgrade(session),
             format_bits: bits,
@@ -948,18 +996,19 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
         {
             let mut owners = self.owners.lock();
             let evicted_audio = owners.audio.insert(stream_id.clone(), owner).is_some();
-            let evicted_microphone = match &microphone {
-                Some(config) => owners
+            let evicted_microphone = match (&microphone, uplink) {
+                (Some(config), Some(uplink)) => owners
                     .microphones
                     .insert(
                         stream_id.clone(),
                         OwnedMicrophone {
                             session: owner.session,
                             config: Arc::clone(config),
+                            uplink,
                         },
                     )
                     .is_some(),
-                None => owners.microphones.remove(&stream_id).is_some(),
+                _ => owners.microphones.remove(&stream_id).is_some(),
             };
             self.queue_audio_stop(stream_id.clone(), evicted_microphone, evicted_audio);
         }
@@ -1419,6 +1468,14 @@ impl ScreenStreamListener for EngineScreenListener {
     }
 }
 
+/// A stream thread's start and the RTP queued behind it. While any is still queued, later RTP queues too, so no
+/// packet overtakes the start; once all are delivered, RTP goes to the sink directly again.
+#[derive(Default)]
+struct AudioDelivery {
+    start_queued: AtomicBool,
+    pending: AtomicUsize,
+}
+
 struct EngineAudioListener {
     meta: Arc<AudioMeta>,
     engine: Weak<CarPlayMediaEngine>,
@@ -1427,6 +1484,7 @@ struct EngineAudioListener {
     id: AudioStreamId,
     format: AudioFormat,
     microphone_start: Option<Arc<MicrophoneStart>>,
+    delivery: Arc<AudioDelivery>,
     clock_probe: RtpClockProbe,
     session: Weak<dyn SessionHandle>,
     format_bits: u64,
@@ -1445,8 +1503,8 @@ impl EngineAudioListener {
 impl AudioStreamListener for EngineAudioListener {
     fn on_started(&self, first_sample: u32) {
         *self.meta.started.lock() = Some((first_sample, nano_time()));
-        if self.owns_renderer() {
-            self.sink.on_audio_started(&self.id, &self.format, first_sample);
+        if let Some(engine) = self.engine.upgrade() {
+            engine.queue_audio(self, Some(first_sample), None);
         }
         if let Some(start) = &self.microphone_start {
             start.on_downlink();
@@ -1467,8 +1525,16 @@ impl AudioStreamListener for EngineAudioListener {
                     .map_or_else(|| "none".to_owned(), |rate| rate.to_string())
             ));
         }
-        if self.owns_renderer() {
-            self.sink.on_audio_rtp(&self.id, &self.format, rtp, sample);
+        let delivery = &self.delivery;
+        if delivery.start_queued.load(Ordering::SeqCst) && delivery.pending.load(Ordering::SeqCst) == 0 {
+            if self.owns_renderer() {
+                self.sink.on_audio_rtp(&self.id, &self.format, rtp, sample);
+            }
+        } else if let Some(engine) = self.engine.upgrade() {
+            // A start missed while the SETUP that spawned this stream had not yet claimed the renderer goes out
+            // with the first packet after the claim.
+            let first_sample = self.meta.started.lock().map(|(first_sample, _)| first_sample);
+            engine.queue_audio(self, first_sample, Some((rtp, sample)));
         }
     }
 }
@@ -1783,7 +1849,7 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    use cars_core::net::{NetStack, OsNetStack};
+    use cars_core::net::{NetStack, OsNetStack, ScopedAddress};
     use cars_crypto::{chacha_seal, nonce64};
     use crossbeam_channel::{Receiver, Sender, unbounded};
 
@@ -1793,6 +1859,8 @@ mod tests {
         id: SessionId,
         closed: AtomicBool,
         remote: Option<IpAddr>,
+        scoped_remote: Option<ScopedAddress>,
+        net: Arc<dyn NetStack>,
         secret: Option<Vec<u8>>,
         video_in_car: bool,
         commands: Mutex<Vec<Dict>>,
@@ -1806,6 +1874,8 @@ mod tests {
                 id: SessionId::next(),
                 closed: AtomicBool::new(false),
                 remote: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                scoped_remote: None,
+                net: OsNetStack::shared(),
                 secret,
                 video_in_car,
                 commands: Mutex::new(Vec::new()),
@@ -1816,6 +1886,14 @@ mod tests {
 
         fn new() -> Arc<Self> {
             Self::build(Some(secret()), false)
+        }
+
+        fn reached_over(net: Arc<dyn NetStack>, peer: ScopedAddress) -> Arc<Self> {
+            let mut session = Arc::into_inner(Self::new()).unwrap();
+            session.remote = Some(peer.address());
+            session.scoped_remote = Some(peer);
+            session.net = net;
+            Arc::new(session)
         }
 
         fn has_rendered_main_frame(&self) -> bool {
@@ -1838,11 +1916,15 @@ mod tests {
         }
 
         fn net(&self) -> Arc<dyn NetStack> {
-            OsNetStack::shared()
+            Arc::clone(&self.net)
         }
 
         fn remote_address(&self) -> Option<IpAddr> {
             self.remote
+        }
+
+        fn remote_scoped_address(&self) -> Option<ScopedAddress> {
+            self.scoped_remote.or_else(|| self.remote.map(ScopedAddress::unscoped))
         }
 
         fn local_address(&self) -> Option<IpAddr> {
@@ -1900,9 +1982,11 @@ mod tests {
         frames: OnceLock<Sender<Vec<u8>>>,
         diagnostics: Mutex<HashMap<i32, Diag>>,
         recovery: Mutex<HashMap<i32, Arc<dyn Fn() + Send + Sync>>>,
-        microphones: Mutex<Vec<MicrophoneConfig>>,
+        microphones: Mutex<Vec<(MicrophoneConfig, MicrophoneUplink)>>,
         microphones_stopped: Mutex<Vec<AudioStreamId>>,
         ducks: Mutex<Vec<bool>>,
+        on_start: OnceLock<Hook>,
+        on_duck: OnceLock<Hook>,
         on_rtp: OnceLock<Hook>,
         on_stop: OnceLock<Hook>,
         on_microphone: OnceLock<Hook>,
@@ -1956,6 +2040,9 @@ mod tests {
 
         fn on_audio_started(&self, _id: &AudioStreamId, _format: &AudioFormat, first_sample: u32) {
             self.events.lock().push(format!("start:{first_sample}"));
+            if let Some(hook) = self.on_start.get() {
+                hook();
+            }
         }
 
         fn on_audio_rtp(&self, _id: &AudioStreamId, _format: &AudioFormat, _rtp: &[u8], sample: u32) {
@@ -1973,8 +2060,8 @@ mod tests {
             }
         }
 
-        fn on_microphone_started(&self, _id: &AudioStreamId, config: &MicrophoneConfig) {
-            self.microphones.lock().push(config.clone());
+        fn on_microphone_started(&self, _id: &AudioStreamId, config: &MicrophoneConfig, uplink: &MicrophoneUplink) {
+            self.microphones.lock().push((config.clone(), uplink.clone()));
             if let Some(hook) = self.on_microphone.get() {
                 hook();
             }
@@ -1986,6 +2073,9 @@ mod tests {
 
         fn on_audio_duck(&self, ducked: bool, _params: &Dict) {
             self.ducks.lock().push(ducked);
+            if let Some(hook) = self.on_duck.get() {
+                hook();
+            }
         }
     }
 
@@ -2156,8 +2246,8 @@ mod tests {
         ]);
         assert!(engine.on_audio(&session, 100, &setup).is_some());
         wait_for(5, || !sink.microphones.lock().is_empty());
-        let config = sink.microphones.lock()[0].clone();
-        assert_eq!(50_000, config.port);
+        let (config, uplink) = sink.microphones.lock()[0].clone();
+        assert_eq!("127.0.0.1:50000".parse::<SocketAddr>().unwrap(), uplink.destination());
         assert_eq!(20, config.frame_millis);
         assert_eq!(Some(96_000), config.bitrate);
         assert_eq!(AudioCodecKind::Opus, config.codec);
@@ -2534,6 +2624,7 @@ mod tests {
             id: audio_id(stream_type, audio_type),
             format,
             microphone_start: None,
+            delivery: Arc::default(),
             clock_probe: RtpClockProbe::new(),
             session: Arc::downgrade(session),
             format_bits: 0x8000,
@@ -2561,7 +2652,7 @@ mod tests {
         assert_eq!(None, engine.on_feedback(&closing));
         assert_eq!(vec![100], feedback_types(&engine, &live));
         wait_for(5, || !sink.microphones.lock().is_empty());
-        assert_eq!(50_000, sink.microphones.lock()[0].port);
+        assert_eq!(50_000, sink.microphones.lock()[0].1.destination().port());
 
         engine.on_teardown(&live, 100);
         assert_eq!(
@@ -2618,7 +2709,12 @@ mod tests {
 
         wait_for(5, || !sink.microphones.lock().is_empty());
         std::thread::sleep(Duration::from_millis(200));
-        let ports: Vec<u16> = sink.microphones.lock().iter().map(|config| config.port).collect();
+        let ports: Vec<u16> = sink
+            .microphones
+            .lock()
+            .iter()
+            .map(|(_, uplink)| uplink.destination().port())
+            .collect();
         assert_eq!(vec![50_001], ports);
 
         engine.on_teardown(&stale, 100);
@@ -2749,6 +2845,168 @@ mod tests {
         assert_eq!(vec![(110, true), (110, false)], *sink.screen_active.lock());
         assert_eq!(vec![true], *sink.ducks.lock());
         engine.on_session_closed(&session);
+    }
+
+    fn hold_delivery(engine: &Arc<CarPlayMediaEngine>, sink: &Arc<RecordingSink>, session: &Session) -> Sender<()> {
+        let (holding, held) = unbounded();
+        let (release, released) = unbounded::<()>();
+        let first = AtomicBool::new(true);
+        let hook: Hook = Box::new(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                holding.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        assert!(sink.on_duck.set(hook).is_ok());
+        let (engine, session) = (Arc::clone(engine), Arc::clone(session));
+        std::thread::spawn(move || engine.on_audio_duck(&session, true, &Dict::new()));
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        release
+    }
+
+    #[test]
+    fn a_start_deferred_behind_another_delivery_keeps_its_first_packets_and_precedes_the_teardown_stop() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let session = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&session, 100, &audio_setup("telephony")).is_some());
+        let listener = audio_listener_of(&engine, &session, 100, "telephony");
+        sink.events.lock().clear();
+        sink.stopped.lock().clear();
+        let release = hold_delivery(&engine, &sink, &session);
+
+        listener.on_started(5);
+        listener.on_rtp(&[0x80, 0, 0, 1], 5);
+        listener.on_rtp(&[0x80, 0, 0, 2], 6);
+        assert!(sink.events().is_empty());
+        let (done, finished) = unbounded();
+        {
+            let (engine, session) = (Arc::clone(&engine), Arc::clone(&session));
+            std::thread::spawn(move || {
+                engine.on_teardown(&session, 100);
+                done.send(()).unwrap();
+            });
+        }
+        wait_for(5, || engine.sink_calls.queue.lock().len() == 4);
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert_eq!(vec!["start:5", "rtp:5", "rtp:6", "stop"], sink.events());
+        listener.on_rtp(&[0x80, 0, 0, 3], 7);
+        assert_eq!(4, sink.events().len());
+        engine.on_session_closed(&session);
+    }
+
+    #[test]
+    fn rtp_goes_straight_to_the_sink_once_the_deferred_start_and_its_packets_are_delivered() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let session = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&session, 100, &audio_setup("media")).is_some());
+        let listener = audio_listener_of(&engine, &session, 100, "media");
+        sink.events.lock().clear();
+        let release = hold_delivery(&engine, &sink, &session);
+        listener.on_started(1);
+        listener.on_rtp(&[0x80, 0, 0, 1], 1);
+        release.send(()).unwrap();
+        wait_for(5, || listener.delivery.pending.load(Ordering::SeqCst) == 0);
+
+        listener.on_rtp(&[0x80, 0, 0, 2], 2);
+        assert_eq!(vec!["start:1", "rtp:1", "rtp:2"], sink.events());
+        assert!(engine.sink_calls.queue.lock().is_empty());
+        engine.on_session_closed(&session);
+    }
+
+    #[test]
+    fn a_start_missed_before_the_setup_claimed_the_renderer_goes_out_with_the_next_packet() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let session = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&session, 100, &audio_setup("media")).is_some());
+        let listener = audio_listener_of(&engine, &session, 100, "media");
+        sink.events.lock().clear();
+        let claim = engine.owners.lock().audio.remove(&listener.id).unwrap();
+
+        listener.on_started(1);
+        listener.on_rtp(&[0x80, 0, 0, 1], 1);
+        assert!(sink.events().is_empty());
+        engine.owners.lock().audio.insert(listener.id.clone(), claim);
+        listener.on_rtp(&[0x80, 0, 0, 2], 2);
+        listener.on_rtp(&[0x80, 0, 0, 3], 3);
+        assert_eq!(vec!["start:1", "rtp:2", "rtp:3"], sink.events());
+        engine.on_session_closed(&session);
+    }
+
+    #[test]
+    fn a_start_callback_on_the_stream_thread_may_tear_its_stream_down() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = engine_with(&sink);
+        let session = session_of(&FakeSession::new());
+        assert!(engine.on_audio(&session, 100, &audio_setup("telephony")).is_some());
+        sink.events.lock().clear();
+        {
+            let engine = Arc::downgrade(&engine);
+            let session = Arc::downgrade(&session);
+            let hook: Hook = Box::new(move || {
+                if let (Some(engine), Some(session)) = (engine.upgrade(), session.upgrade()) {
+                    engine.on_teardown(&session, 100);
+                }
+            });
+            assert!(sink.on_start.set(hook).is_ok());
+        }
+        let listener = Arc::new(audio_listener_of(&engine, &session, 100, "telephony"));
+        let (done, finished) = unbounded();
+        {
+            let listener = Arc::clone(&listener);
+            std::thread::spawn(move || {
+                listener.on_started(1);
+                listener.on_rtp(&[0x80, 0, 0, 1], 1);
+                done.send(()).unwrap();
+            });
+        }
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(vec!["start:1", "stop"], sink.events());
+        assert!(engine.streams.lock().is_empty());
+    }
+
+    #[test]
+    fn each_microphone_uplink_carries_its_own_sessions_network_and_scoped_peer() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = microphone_engine(&sink);
+        let usb: Arc<dyn NetStack> = Arc::new(OsNetStack::new());
+        let wifi: Arc<dyn NetStack> = Arc::new(OsNetStack::new());
+        let link_local: Ipv6Addr = "fe80::1c2:3ff:fe04:506".parse().unwrap();
+        let wired = session_of(&FakeSession::reached_over(
+            Arc::clone(&usb),
+            ScopedAddress::new(IpAddr::V6(link_local), 9),
+        ));
+        let wireless = session_of(&FakeSession::reached_over(
+            Arc::clone(&wifi),
+            ScopedAddress::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 9),
+        ));
+        assert!(engine.on_audio(&wired, 100, &speech_setup(50_000)).is_some());
+        let mut app_setup = audio_setup("default");
+        app_setup.insert("dataPort".to_owned(), Value::Int(50_001));
+        assert!(engine.on_audio(&wireless, 100, &app_setup).is_some());
+        wait_for(5, || sink.microphones.lock().len() == 2);
+
+        let uplinks: HashMap<String, MicrophoneUplink> = sink
+            .microphones
+            .lock()
+            .iter()
+            .map(|(config, uplink)| (config.audio_type.clone(), uplink.clone()))
+            .collect();
+        let speech = &uplinks["speechrecognition"];
+        assert!(Arc::ptr_eq(speech.net(), &usb));
+        assert_eq!(
+            SocketAddr::V6(std::net::SocketAddrV6::new(link_local, 50_000, 0, 9)),
+            speech.destination()
+        );
+        let app = &uplinks["default"];
+        assert!(Arc::ptr_eq(app.net(), &wifi));
+        assert_eq!("192.0.2.7:50001".parse::<SocketAddr>().unwrap(), app.destination());
+        engine.on_session_closed(&wired);
+        engine.on_session_closed(&wireless);
     }
 
     fn valid_setup() -> Dict {

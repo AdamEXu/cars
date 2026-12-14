@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cars_core::Diag;
 use cars_plist::Dict;
 
-use crate::{AudioFormat, MicrophoneConfig, VideoCodec};
+use crate::{AudioFormat, MicrophoneConfig, MicrophoneUplink, VideoCodec};
 
 /// Identity of one CarPlay audio stream: the stream type plus its CarPlay audio type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -58,8 +58,9 @@ pub trait MediaSink: Send + Sync {
         let _ = id;
     }
 
-    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig) {
-        let _ = (id, config);
+    /// `uplink` belongs to the session that set the stream up: keep it with the stream, not the sink.
+    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig, uplink: &MicrophoneUplink) {
+        let _ = (id, config, uplink);
     }
 
     fn on_microphone_stopped(&self, id: &AudioStreamId) {

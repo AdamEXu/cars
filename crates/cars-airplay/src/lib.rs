@@ -36,7 +36,7 @@ pub use config::{AirPlayConfig, AirPlayDisplayConfig, AirPlayIcon, AirPlayInsets
 pub use hid::{AirPlayContact, AirPlayKnobState};
 pub use info_plist::AirPlayInfoPlist;
 pub use media_engine::CarPlayMediaEngine;
-pub use microphone::MicrophoneConfig;
+pub use microphone::{MicrophoneConfig, MicrophoneUplink};
 pub use pairing::identity::AirPlayIdentity;
 pub use pairing::store::PairingStore;
 pub use screen_stream::VideoCodec;

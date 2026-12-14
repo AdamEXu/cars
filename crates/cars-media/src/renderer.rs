@@ -221,6 +221,10 @@ impl AudioRenderer {
         }
     }
 
+    pub fn is_playing(&self, id: &AudioStreamId) -> bool {
+        self.streams.lock().contains_key(id)
+    }
+
     /// Packets `id` refused as older than its playhead or because its queue was full.
     pub fn dropped_packets(&self, id: &AudioStreamId) -> i32 {
         let output = self.streams.lock().get(id).cloned();
