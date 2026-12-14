@@ -743,6 +743,7 @@ fn unpaired_error(refused: &io::Error, pair_error: io::Error) -> io::Error {
 }
 
 fn pair(device: &IOBluetoothDevice, label: &str, on_pairing: &PairingObserver) -> io::Result<()> {
+    on_pairing(PairingPrompt::Unlock);
     let delegate = PairingDelegate::new(label.to_string());
     // Started on the main thread like the SDP query, whose answer IOBluetooth delivers on the main run loop.
     // SAFETY: the delegate implements startPairing:, and performSelectorOnMainThread retains it and the device until

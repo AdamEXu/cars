@@ -15,6 +15,8 @@ use std::sync::Arc;
 /// What the user has to do on the phone while the PC pairs with it over Bluetooth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PairingPrompt {
+    /// The pairing request is on its way; a locked phone does not show it.
+    Unlock,
     /// Numeric comparison: the PC has confirmed this code; the phone shows the same one and asks to pair.
     ConfirmCode(u32),
     /// Passkey entry: the phone asks for this code.

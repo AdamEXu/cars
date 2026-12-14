@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use cars_core::Closeable;
 use cars_media::ScreenKind;
+use cars_platform::PairingPrompt;
 
 /// How far a connection's bring-up got, for the start screen. A link that goes live is reported apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,12 +14,12 @@ pub enum LinkStatus {
     Starting,
     /// Calling the paired phone over Bluetooth.
     CallingPhone,
+    /// The PC is pairing with the phone over Bluetooth before it can call it; the user is to do what `0` says.
+    BluetoothPairing(PairingPrompt),
     /// The phone answered and is to join the Wi-Fi; a new one asks the driver to accept the car first.
     Joining { known_phone: bool },
     /// Wired: waiting for the user to trust this computer on the phone.
     Pairing,
-    /// Wireless: pairing with the phone over Bluetooth, which asks the user about the prompt's code.
-    BluetoothPairing(cars_platform::PairingPrompt),
     /// Wired: opening the iAP2 control channel.
     ConnectingControl,
     /// The bring-up failed for `message`; the next one starts after `retry_millis`.

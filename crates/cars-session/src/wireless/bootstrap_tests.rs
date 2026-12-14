@@ -152,15 +152,19 @@ fn the_bring_up_reports_its_progress() {
 }
 
 #[test]
-fn a_bluetooth_pairing_shows_its_code_while_calling_the_iphone() {
+fn the_bring_up_passes_on_what_pairing_asks_of_the_user() {
     let harness = Harness::with(HarnessOptions {
-        pairing_prompts: vec![PairingPrompt::ConfirmCode(892_734)],
+        pairing_prompts: vec![PairingPrompt::Unlock, PairingPrompt::ConfirmCode(892_734)],
         ..HarnessOptions::default()
     });
     harness.next_port();
 
     assert_eq!(harness.status(), Some(LinkStatus::Starting));
     assert_eq!(harness.status(), Some(LinkStatus::CallingPhone));
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::BluetoothPairing(PairingPrompt::Unlock))
+    );
     assert_eq!(
         harness.status(),
         Some(LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(892_734)))

@@ -216,16 +216,6 @@ impl WirelessBootstrap {
         on_status(status);
     }
 
-    fn pairing_status(&self, stack: &Arc<BringUpStack>) -> PairingObserver {
-        let on_status = self.on_status.read().clone();
-        let stack = stack.clone();
-        Arc::new(move |prompt| {
-            if !stack.closed() {
-                on_status(LinkStatus::BluetoothPairing(prompt));
-            }
-        })
-    }
-
     fn spawn(&self, name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         let handle = std::thread::Builder::new().name(name.to_owned()).spawn(run)?;
         let mut threads = self.threads.lock();
@@ -473,7 +463,7 @@ impl WirelessBootstrap {
         if !stack.closed() {
             self.status(LinkStatus::CallingPhone);
         }
-        let rfcomm = parts.connect_iphone(&now, self.pairing_status(stack))?;
+        let rfcomm = parts.connect_iphone(&now, self.pairing_prompts(stack))?;
         let closer = rfcomm.clone();
         let rfcomm_resource = stack.own(move || closer.close())?;
         let known = (self.carplay.iphone_known)();
@@ -609,6 +599,19 @@ impl WirelessBootstrap {
                 media.clone(),
                 Arc::new(OsRandom),
             )
+        })
+    }
+
+    /// A stack stopped meanwhile says nothing more, as with its other statuses.
+    fn pairing_prompts(&self, stack: &Arc<BringUpStack>) -> PairingObserver {
+        let bootstrap = self.this.clone();
+        let stack = Arc::downgrade(stack);
+        Arc::new(move |prompt| {
+            if let (Some(bootstrap), Some(stack)) = (bootstrap.upgrade(), stack.upgrade())
+                && !stack.closed()
+            {
+                bootstrap.status(LinkStatus::BluetoothPairing(prompt));
+            }
         })
     }
 

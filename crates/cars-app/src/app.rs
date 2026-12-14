@@ -20,7 +20,6 @@ use cars_mfi::ch341::encoder::Ch341I2cSpeed;
 use cars_mfi::ch341::transport::Ch341I2cTransport;
 use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticationClient, MfiAuthenticator};
-use cars_platform::PairingPrompt;
 use cars_session::carplay::config::CarPlayConfig;
 use cars_session::data::feed::PhoneDataTap;
 use cars_session::phone::{AltscreenCards, AltscreenContent, Dock, Insets, ScreenArea, TouchMode};
@@ -29,8 +28,8 @@ use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
 use cars_session::wireless::bootstrap::{ReadConfig, WirelessCarPlay};
 use cars_session::wireless::parts::{DesktopParts, LastIphone};
 use cars_session::{
-    ClusterSpec, KnobInput, LinkStatus, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig, SessionError,
-    TouchPoint, WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
+    ClusterSpec, KnobInput, LinkStatus, PairingPrompt, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig,
+    SessionError, TouchPoint, WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
 };
 use cars_usb::UsbHost;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -1115,12 +1114,13 @@ fn main_window_title(size: (u32, u32), status: Option<&str>) -> String {
 }
 
 /// The main window's title: the size of the picture it shows, and, while there is no session to show, where the
-/// connection stands and why, which the window itself shows too.
+/// connection stands, which the window itself shows too.
 pub(crate) struct MainTitle {
     window: Arc<dyn AppWindow>,
     size: (u32, u32),
     base: Mutex<String>,
     reconnecting: AtomicBool,
+    reached: Mutex<LinkStatus>,
 }
 
 impl MainTitle {
@@ -1130,6 +1130,7 @@ impl MainTitle {
             size,
             base: Mutex::new(Self::opening(size)),
             reconnecting: AtomicBool::new(false),
+            reached: Mutex::new(LinkStatus::Starting),
         }
     }
 
@@ -1171,60 +1172,60 @@ impl MainTitle {
     }
 
     fn status(&self, status: &LinkStatus) {
-        match status_notice(status) {
-            Some(notice) => {
-                self.set_base(main_window_title(self.size, Some(&notice)));
-                self.window.set_notice(Some(&window_notice(status).unwrap_or(notice)));
+        let line = {
+            let mut reached = self.reached.lock();
+            let line = status_line(status, &reached);
+            if !matches!(status, LinkStatus::Failed { .. } | LinkStatus::Locked { .. }) {
+                *reached = status.clone();
+            }
+            line
+        };
+        match line {
+            Some(line) => {
+                self.set_base(main_window_title(self.size, Some(&line)));
+                self.window.set_notice(Some(&line));
             }
             None => self.connecting(),
         }
     }
 }
 
-const UNLOCK_THE_IPHONE: &str = "Unlock your iPhone";
+const UNLOCK_THE_IPHONE: &str = "Unlock your iPhone to start CarPlay";
 
-/// What the window says of a status, where the title has too little room: the whole of a failure's message, and
-/// what to do with a Bluetooth pairing code.
-fn window_notice(status: &LinkStatus) -> Option<String> {
-    match status {
-        LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(code)) => Some(format!(
-            "Bluetooth pairing code {code:06}\n\nUnlock the iPhone and tap Pair if it shows the same code"
-        )),
-        LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(code)) => Some(format!(
-            "Bluetooth pairing code {code:06}\n\nUnlock the iPhone and type this code when it asks"
-        )),
-        LinkStatus::Failed { message, retry_millis } => Some(format!(
-            "Failed: {message}\n\nTrying again in {} s",
-            retry_millis.div_ceil(1_000)
-        )),
-        LinkStatus::Locked { .. } => Some(format!("{UNLOCK_THE_IPHONE}\n\nCarPlay starts once it is unlocked")),
-        _ => None,
-    }
-}
-
-/// A bring-up's progress as the title says it; None for plain connecting.
-fn status_notice(status: &LinkStatus) -> Option<String> {
-    match status {
-        LinkStatus::Starting => None,
-        LinkStatus::CallingPhone => Some("Calling the iPhone…".to_owned()),
-        LinkStatus::Joining { known_phone: true } => Some("Waiting for the iPhone to join the Wi-Fi…".to_owned()),
-        LinkStatus::Joining { known_phone: false } => Some("Accept CarPlay on the iPhone…".to_owned()),
-        LinkStatus::Pairing => Some("Tap Trust on the iPhone…".to_owned()),
+/// One plain line for the driver: what to do on the iPhone, or, for a failure, which step of the bring-up
+/// (`reached`) failed. The failure's own message is for the log. None for plain connecting.
+fn status_line(status: &LinkStatus, reached: &LinkStatus) -> Option<String> {
+    let line = match status {
+        LinkStatus::Starting => return None,
+        LinkStatus::CallingPhone | LinkStatus::ConnectingControl => "Connecting to your iPhone…".to_owned(),
+        LinkStatus::BluetoothPairing(PairingPrompt::Unlock) => "Unlock your iPhone to pair it".to_owned(),
         LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(code)) => {
-            Some(format!("Tap Pair on the iPhone if it shows {code:06}…"))
+            format!("Confirm code {code:06} on your iPhone")
         }
         LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(code)) => {
-            Some(format!("Type {code:06} on the iPhone…"))
+            format!("Enter code {code:06} on your iPhone")
         }
-        LinkStatus::ConnectingControl => Some("Connecting to the iPhone…".to_owned()),
-        LinkStatus::Failed { message, retry_millis } => {
-            let first_line = message.lines().next().unwrap_or_default();
-            Some(format!(
-                "Failed: {first_line} (again in {} s)",
-                retry_millis.div_ceil(1_000)
-            ))
-        }
-        LinkStatus::Locked { .. } => Some(UNLOCK_THE_IPHONE.to_owned()),
+        LinkStatus::Joining { known_phone: true } => "Waiting for your iPhone to join the Wi-Fi…".to_owned(),
+        LinkStatus::Joining { known_phone: false } => "Accept CarPlay on your iPhone".to_owned(),
+        LinkStatus::Pairing => "Unlock your iPhone and tap Trust".to_owned(),
+        LinkStatus::Locked { .. } => UNLOCK_THE_IPHONE.to_owned(),
+        LinkStatus::Failed { retry_millis, .. } => format!(
+            "{}. Retrying in {} s",
+            failure_line(reached),
+            retry_millis.div_ceil(1_000)
+        ),
+    };
+    Some(line)
+}
+
+fn failure_line(reached: &LinkStatus) -> &'static str {
+    match reached {
+        LinkStatus::Starting | LinkStatus::Failed { .. } | LinkStatus::Locked { .. } => "CarPlay couldn't start",
+        LinkStatus::CallingPhone => "Couldn't reach your iPhone",
+        LinkStatus::BluetoothPairing(_) => "Couldn't pair with your iPhone",
+        LinkStatus::Joining { .. } => "Your iPhone didn't join the Wi-Fi",
+        LinkStatus::Pairing => "Your iPhone didn't trust this computer",
+        LinkStatus::ConnectingControl => "Couldn't connect to your iPhone",
     }
 }
 
@@ -1232,6 +1233,9 @@ fn describe(status: &LinkStatus) -> String {
     match status {
         LinkStatus::Starting => "starting".to_owned(),
         LinkStatus::CallingPhone => "calling the iPhone over Bluetooth".to_owned(),
+        LinkStatus::BluetoothPairing(PairingPrompt::Unlock) => {
+            "pairing over Bluetooth; the iPhone shows the request only while unlocked".to_owned()
+        }
         LinkStatus::Joining { known_phone } => format!(
             "the {} iPhone is to join the Wi-Fi",
             if *known_phone { "known" } else { "new" }
@@ -2704,14 +2708,14 @@ mod tests {
         connection.status(LinkStatus::Starting);
         assert!(window.titles.lock().is_empty());
         connection.status(LinkStatus::Joining { known_phone: false });
-        assert_eq!(window.title(), "cars · 800×480 · Accept CarPlay on the iPhone…");
+        assert_eq!(window.title(), "cars · 800×480 · Accept CarPlay on your iPhone");
         connection.status(LinkStatus::Failed {
             message: "no Wi-Fi network is set\nsecond line".to_owned(),
             retry_millis: 5_000,
         });
         assert_eq!(
             window.title(),
-            "cars · 800×480 · Failed: no Wi-Fi network is set (again in 5 s)"
+            "cars · 800×480 · Your iPhone didn't join the Wi-Fi. Retrying in 5 s"
         );
         let link = Arc::new(FakeLink::default());
         connection.link(Some(link.clone()));
@@ -2727,42 +2731,55 @@ mod tests {
     }
 
     #[test]
-    fn the_window_shows_the_bring_up_and_the_whole_of_a_failure() {
+    fn the_window_says_what_to_do_on_the_iphone_in_one_plain_line() {
         let (core, connection, window) = fake_core(NightMode::Phone, false);
-        assert_eq!(window.notice.lock().as_deref(), Some("Connecting…"));
+        let notice = || window.notice.lock().clone().unwrap_or_default();
+        assert_eq!(notice(), "Connecting…");
+        connection.status(LinkStatus::Starting);
         connection.status(LinkStatus::CallingPhone);
-        assert_eq!(window.notice.lock().as_deref(), Some("Calling the iPhone…"));
+        assert_eq!(notice(), "Connecting to your iPhone…");
+        connection.status(LinkStatus::BluetoothPairing(PairingPrompt::Unlock));
+        assert_eq!(notice(), "Unlock your iPhone to pair it");
+        connection.status(LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(92_734)));
+        assert_eq!(notice(), "Confirm code 092734 on your iPhone");
+        assert_eq!(window.title(), "cars · 800×480 · Confirm code 092734 on your iPhone");
         connection.status(LinkStatus::Failed {
-            message: "None of the paired phones answered over Bluetooth\nsecond line".to_owned(),
+            message: "RFCOMM channel 1 on AA:BB:CC:DD:EE:01 failed: general error, 0xe00002bc: the Mac has no \
+                      Bluetooth pairing with the iPhone, and pairing failed: pairing with AA:BB:CC:DD:EE:01 failed: \
+                      IOReturn 0x0000001f; tap Pair on the iPhone if it asks (keep it unlocked with Settings > \
+                      Bluetooth open) and start again"
+                .to_owned(),
             retry_millis: 5_000,
         });
+        assert_eq!(notice(), "Couldn't pair with your iPhone. Retrying in 5 s");
         assert_eq!(
-            window.notice.lock().as_deref(),
-            Some("Failed: None of the paired phones answered over Bluetooth\nsecond line\n\nTrying again in 5 s")
+            window.title(),
+            "cars · 800×480 · Couldn't pair with your iPhone. Retrying in 5 s"
         );
+
+        connection.status(LinkStatus::Starting);
+        assert_eq!(notice(), "Connecting…");
+        connection.status(LinkStatus::CallingPhone);
+        connection.status(LinkStatus::Failed {
+            message: "None of the paired phones answered over Bluetooth\nsecond line".to_owned(),
+            retry_millis: 4_200,
+        });
+        assert_eq!(notice(), "Couldn't reach your iPhone. Retrying in 5 s");
+        connection.status(LinkStatus::Starting);
+        connection.status(LinkStatus::Failed {
+            message: "no Wi-Fi network is set: enter it on the start screen (wifi.ssid)".to_owned(),
+            retry_millis: 5_000,
+        });
+        assert_eq!(notice(), "CarPlay couldn't start. Retrying in 5 s");
+        connection.status(LinkStatus::Pairing);
+        assert_eq!(notice(), "Unlock your iPhone and tap Trust");
+
         connection.link(Some(Arc::new(FakeLink::default())));
         assert_eq!(*window.notice.lock(), None);
         connection.link(None);
-        assert_eq!(window.notice.lock().as_deref(), Some("Reconnecting…"));
+        assert_eq!(notice(), "Reconnecting…");
         assert!(core.close_within(CLOSE_BUDGET));
-        assert_eq!(window.notice.lock().as_deref(), Some("Not connected"));
-    }
-
-    #[test]
-    fn the_window_shows_the_bluetooth_pairing_code_to_match_on_the_iphone() {
-        let (core, connection, window) = fake_core(NightMode::Phone, false);
-        connection.status(LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(42_734)));
-        assert_eq!(
-            window.title(),
-            "cars · 800×480 · Tap Pair on the iPhone if it shows 042734…"
-        );
-        assert_eq!(
-            window.notice.lock().as_deref(),
-            Some("Bluetooth pairing code 042734\n\nUnlock the iPhone and tap Pair if it shows the same code")
-        );
-        connection.status(LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(123_456)));
-        assert_eq!(window.title(), "cars · 800×480 · Type 123456 on the iPhone…");
-        assert!(core.close_within(CLOSE_BUDGET));
+        assert_eq!(notice(), "Not connected");
     }
 
     #[test]
@@ -2770,10 +2787,10 @@ mod tests {
         let (core, connection, window) = fake_core(NightMode::Phone, false);
         connection.status(LinkStatus::ConnectingControl);
         connection.status(LinkStatus::Locked { retry_millis: 5_000 });
-        assert_eq!(window.title(), "cars · 800×480 · Unlock your iPhone");
+        assert_eq!(window.title(), "cars · 800×480 · Unlock your iPhone to start CarPlay");
         assert_eq!(
             window.notice.lock().as_deref(),
-            Some("Unlock your iPhone\n\nCarPlay starts once it is unlocked")
+            Some("Unlock your iPhone to start CarPlay")
         );
         connection.link(Some(Arc::new(FakeLink::default())));
         assert_eq!(*window.notice.lock(), None);
