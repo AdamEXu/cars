@@ -412,7 +412,6 @@ mod macos_app {
 
     const ACTIVATION_POLICY_REGULAR: isize = 0;
 
-    /// Turns the accessory app the window opened as into a regular one, with its Dock icon and menu bar.
     pub(super) fn show_in_dock_and_menu_bar() {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];

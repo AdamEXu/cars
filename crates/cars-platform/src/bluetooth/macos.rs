@@ -644,7 +644,6 @@ fn open_channel(
     )
 }
 
-/// Opens the cached channel if there is one, and only queries SDP when there is none or it no longer opens.
 fn open_service_channel<T>(
     cached: Option<BluetoothRFCOMMChannelID>,
     mut open: impl FnMut(BluetoothRFCOMMChannelID) -> io::Result<T>,
