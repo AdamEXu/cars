@@ -5,7 +5,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use cars_airplay::PairingStore;
@@ -17,7 +19,7 @@ use cars_airplay::pairing::pair_setup::PairSetup;
 use cars_airplay::pairing::pair_verify::PairVerify;
 use cars_airplay::rtsp::{Request, Response, RtspMessage};
 use cars_airplay::screen_stream::ScreenCodec;
-use cars_core::net::OsNetStack;
+use cars_core::net::{OsNetStack, UdpSock};
 use cars_core::testing::duplex_pair;
 use cars_core::{DuplexStream, no_diag};
 use cars_crypto::{FixedRandom, aes_ctr128, sha1, x25519_generate, x25519_shared};
@@ -26,6 +28,7 @@ use super::*;
 
 const WAIT: Duration = Duration::from_secs(5);
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const SHORT_DEADLINE: Duration = Duration::from_millis(150);
 
 #[test]
 fn pairs_in_memory_and_switches_to_encrypted_rtsp() {
@@ -304,6 +307,90 @@ fn phone_timing_answers_receiver_requests() {
     assert!(receiver.await_synced(REQUEST_TIMEOUT_MILLIS));
 }
 
+#[test]
+fn rtsp_deadline_bounds_a_write_the_peer_never_reads() {
+    let stalled = StalledTcp::default();
+    let mut phone = FakePhone::from_connection(
+        Arc::new(OsNetStack),
+        Box::new(stalled.clone()),
+        AirPlayIdentity::generate(fixed(21).as_ref()),
+        fixed(22),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let result = phone
+        .control
+        .request("GET", "/info", &HeaderMap::new(), &[], started + SHORT_DEADLINE);
+    assert!(matches!(result, Err(AirPlayError::TimedOut(_))), "{result:?}");
+    assert!(started.elapsed() < WAIT);
+    assert_eq!(stalled.writes(), 1);
+    assert!(stalled.is_shut());
+}
+
+#[test]
+fn rtsp_deadline_bounds_a_reply_the_peer_never_sends() {
+    let (controller, receiver) = duplex_pair();
+    let mut phone = FakePhone::from_connection(
+        Arc::new(OsNetStack),
+        Box::new(MemoryTcp(controller)),
+        AirPlayIdentity::generate(fixed(23).as_ref()),
+        fixed(24),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let result = phone
+        .control
+        .request("GET", "/info", &HeaderMap::new(), &[], started + SHORT_DEADLINE);
+    assert!(matches!(result, Err(AirPlayError::TimedOut(_))), "{result:?}");
+    assert!(started.elapsed() < WAIT);
+    let request = receive_request(&MemoryTcp(receiver.clone()), None);
+    assert_eq!(request.path, "/info");
+    assert!(receiver.send(b"late").is_err());
+}
+
+#[test]
+fn media_write_deadline_bounds_a_stalled_reader() {
+    let stalled = StalledTcp::default();
+    let started = Instant::now();
+    let result = media::write_record_until(&stalled, &[0; 64], started + SHORT_DEADLINE);
+    assert!(matches!(result, Err(AirPlayError::TimedOut(_))), "{result:?}");
+    assert!(started.elapsed() < WAIT);
+    assert!(stalled.is_shut());
+}
+
+#[test]
+fn empty_stream_teardown_sends_nothing() {
+    let (controller, receiver) = duplex_pair();
+    let mut phone = FakePhone::from_connection(
+        Arc::new(OsNetStack),
+        Box::new(MemoryTcp(controller)),
+        AirPlayIdentity::generate(fixed(25).as_ref()),
+        fixed(26),
+    )
+    .unwrap();
+    phone.teardown_streams(&[]).unwrap();
+    assert_eq!(receiver.recv(64, 0).unwrap(), None);
+    phone.control.ensure_open().unwrap();
+}
+
+#[test]
+fn failed_audio_send_consumes_only_its_nonce() {
+    let socket = FlakyUdp::default();
+    let destination = SocketAddr::new(LOOPBACK, 7010);
+    let mut phone = AudioSender::new(Box::new(socket.clone()), destination, vec![0x44; 32], 100);
+    phone.send_packet(&[1], 160).unwrap();
+    socket.fail_next.store(true, Ordering::Release);
+    assert!(phone.send_packet(&[2], 160).is_err());
+    phone.send_packet(&[3], 160).unwrap();
+    let sent = socket.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    for (packet, sequence, timestamp, nonce) in [(&sent[0], 0u16, 0u32, 0u64), (&sent[1], 1, 160, 2)] {
+        assert_eq!(&packet[2..4], &sequence.to_be_bytes());
+        assert_eq!(&packet[4..8], &timestamp.to_be_bytes());
+        assert_eq!(&packet[packet.len() - 8..], &nonce.to_le_bytes());
+    }
+}
+
 fn fixed(byte: u8) -> Arc<FixedRandom> {
     Arc::new(FixedRandom::new(vec![byte; 512]))
 }
@@ -409,4 +496,106 @@ impl TcpConn for MemoryTcp {
     fn shutdown(&self) {
         self.0.close();
     }
+}
+
+#[derive(Clone, Default)]
+struct StalledTcp(Arc<StalledState>);
+
+#[derive(Default)]
+struct StalledState {
+    shut: Mutex<bool>,
+    changed: Condvar,
+    writes: AtomicUsize,
+}
+
+impl StalledTcp {
+    fn is_shut(&self) -> bool {
+        *self.0.shut.lock().unwrap()
+    }
+
+    fn writes(&self) -> usize {
+        self.0.writes.load(Ordering::Acquire)
+    }
+}
+
+impl TcpConn for StalledTcp {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::new(LOOPBACK, 7000))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::new(LOOPBACK, 7001))
+    }
+
+    fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+        let shut = self.0.shut.lock().unwrap();
+        let (shut, _) = self
+            .0
+            .changed
+            .wait_timeout_while(shut, Duration::from_millis(100), |shut| !*shut)
+            .unwrap();
+        if *shut {
+            Ok(0)
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    fn write_all(&self, _: &[u8]) -> io::Result<()> {
+        self.0.writes.fetch_add(1, Ordering::AcqRel);
+        let shut = self.0.shut.lock().unwrap();
+        drop(self.0.changed.wait_while(shut, |shut| !*shut).unwrap());
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn set_read_timeout_millis(&self, _: Option<u64>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_nodelay(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_keepalive(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_linger_zero(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        *self.0.shut.lock().unwrap() = true;
+        self.0.changed.notify_all();
+    }
+}
+
+#[derive(Clone, Default)]
+struct FlakyUdp {
+    fail_next: Arc<AtomicBool>,
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl UdpSock for FlakyUdp {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::new(LOOPBACK, 7011))
+    }
+
+    fn recv_from(&self, _: &mut [u8], _: u64) -> io::Result<Option<(usize, SocketAddr)>> {
+        Ok(None)
+    }
+
+    fn send_to(&self, data: &[u8], _: SocketAddr) -> io::Result<usize> {
+        if self.fail_next.swap(false, Ordering::AcqRel) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        self.sent.lock().unwrap().push(data.to_vec());
+        Ok(data.len())
+    }
+
+    fn set_recv_buffer_bytes(&self, bytes: usize) -> io::Result<usize> {
+        Ok(bytes)
+    }
+
+    fn close(&self) {}
 }

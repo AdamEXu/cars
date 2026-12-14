@@ -15,7 +15,7 @@ use cars_airplay::rtsp::{HeaderMap, Request, Response, RtspMessage};
 use cars_core::net::TcpConn;
 use cars_plist::{Dict, Value};
 
-use super::{REQUEST_TIMEOUT_MILLIS, decode_dict, protocol};
+use super::{decode_dict, protocol, request_deadline, run_tcp_until};
 
 const POLL_MILLIS: u64 = 100;
 const READ_BYTES: usize = 16 * 1024;
@@ -109,6 +109,7 @@ impl RtspChannel {
         path: &str,
         headers: &HeaderMap,
         body: &[u8],
+        deadline: Instant,
     ) -> Result<RtspReply, AirPlayError> {
         self.ensure_open()?;
         self.cseq = self.cseq.wrapping_add(1);
@@ -125,12 +126,14 @@ impl RtspChannel {
         wire.push_str("\r\n");
         let mut wire = wire.into_bytes();
         wire.extend_from_slice(body);
-        self.write(&wire)?;
-        self.read_reply(&cseq)
+        let conn = self.conn.clone();
+        run_tcp_until(conn.as_ref(), deadline, || {
+            self.write(&wire)?;
+            self.read_reply(&cseq, deadline)
+        })
     }
 
-    fn read_reply(&mut self, cseq: &str) -> Result<RtspReply, AirPlayError> {
-        let deadline = Instant::now() + Duration::from_millis(REQUEST_TIMEOUT_MILLIS);
+    fn read_reply(&mut self, cseq: &str, deadline: Instant) -> Result<RtspReply, AirPlayError> {
         loop {
             if let Some(message) = self.poll_message()? {
                 // The RTSP parser splits the start line into three fields for both message forms.
@@ -264,7 +267,10 @@ fn next_event(channel: &mut RtspChannel) -> Result<Option<EventCommand>, AirPlay
     if request.method.starts_with("RTSP/") || request.method.starts_with("HTTP/") {
         return Ok(None);
     }
-    channel.write(&RtspMessage::build_response(&request, &Response::default()))?;
+    let conn = channel.conn.clone();
+    run_tcp_until(conn.as_ref(), request_deadline(), || {
+        channel.write(&RtspMessage::build_response(&request, &Response::default()))
+    })?;
     if request.method != "POST" || !request.path.ends_with("/command") {
         return Ok(None);
     }

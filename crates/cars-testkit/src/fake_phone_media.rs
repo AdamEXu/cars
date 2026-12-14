@@ -3,6 +3,7 @@
 
 use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use cars_airplay::AirPlayError;
 use cars_airplay::control_cipher::ControlCipher;
@@ -10,6 +11,8 @@ use cars_airplay::microphone::{MicrophoneCounters, MicrophonePacketizer};
 use cars_airplay::screen_stream::ScreenCodec;
 use cars_core::net::{TcpConn, UdpSock};
 use cars_crypto::{CryptoError, chacha_seal, nonce64};
+
+use super::{request_deadline, run_tcp_until};
 
 const SCREEN_HEADER_LEN: usize = 128;
 const SCREEN_MAX_BODY: usize = 8 * 1024 * 1024;
@@ -115,11 +118,15 @@ impl AudioSender {
     }
 
     pub fn send_packet(&mut self, payload: &[u8], samples: u32) -> Result<(), AirPlayError> {
-        let packet = build_audio_packet(&self.key, self.stream_type, &mut self.counters, payload, samples)?;
+        let mut next = self.counters;
+        let packet = build_audio_packet(&self.key, self.stream_type, &mut next, payload, samples)?;
+        // Each sealed packet consumes its nonce, including packets rejected by the socket.
+        self.counters.nonce = next.nonce;
         let sent = self.socket.send_to(&packet, self.destination)?;
         if sent != packet.len() {
             return Err(Error::new(ErrorKind::WriteZero, "Incomplete audio datagram").into());
         }
+        self.counters = next;
         Ok(())
     }
 }
@@ -170,9 +177,9 @@ fn record_size(payload: &[u8], overhead: usize, max: usize, name: &str) -> Resul
 }
 
 fn write_record(conn: &dyn TcpConn, bytes: &[u8]) -> Result<(), AirPlayError> {
-    if let Err(error) = conn.write_all(bytes) {
-        conn.shutdown();
-        return Err(error.into());
-    }
-    Ok(())
+    write_record_until(conn, bytes, request_deadline())
+}
+
+pub(super) fn write_record_until(conn: &dyn TcpConn, bytes: &[u8], deadline: Instant) -> Result<(), AirPlayError> {
+    run_tcp_until(conn, deadline, || Ok(conn.write_all(bytes)?)).inspect_err(|_| conn.shutdown())
 }

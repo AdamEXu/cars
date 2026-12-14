@@ -41,7 +41,7 @@ pub trait TcpConn: Send + Sync {
     fn set_nodelay(&self, on: bool) -> std::io::Result<()>;
     fn set_keepalive(&self, on: bool) -> std::io::Result<()>;
     fn set_linger_zero(&self) -> std::io::Result<()>;
-    /// Idempotent; unblocks readers on other threads.
+    /// Idempotent; unblocks pending reads and writes on other threads.
     fn shutdown(&self);
 }
 

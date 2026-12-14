@@ -3,7 +3,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cars_airplay::ntp_clock::NtpClock;
 use cars_airplay::rtsp::HeaderMap;
@@ -11,6 +12,7 @@ use cars_airplay::{AirPlayError, AirPlayIdentity};
 use cars_core::net::{NetStack, TcpConn};
 use cars_crypto::{RandomSource, hkdf_sha512};
 use cars_plist::{Dict, Value, bplist};
+use crossbeam_channel::RecvTimeoutError;
 
 #[path = "fake_phone_media.rs"]
 mod media;
@@ -111,7 +113,7 @@ impl FakePhone {
         body: &[u8],
     ) -> Result<RtspReply, AirPlayError> {
         self.control
-            .request(method, path, headers, body)
+            .request(method, path, headers, body, request_deadline())
             .inspect_err(|_| self.close())
     }
 
@@ -253,7 +255,11 @@ impl FakePhone {
         optional_dict(reply.body)
     }
 
+    /// Tears down the listed streams. An empty list leaves the session open.
     pub fn teardown_streams(&mut self, stream_types: &[u8]) -> Result<(), AirPlayError> {
+        if stream_types.is_empty() {
+            return Ok(());
+        }
         let streams = stream_types
             .iter()
             .map(|&stream_type| Value::Dict(Dict::from_iter([("type".into(), Value::UInt(stream_type.into()))])))
@@ -333,6 +339,45 @@ impl Drop for FakePhone {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn request_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(REQUEST_TIMEOUT_MILLIS)
+}
+
+/// Shuts down the socket on expiry so a stalled TCP write or read can return.
+fn run_tcp_until<T>(
+    conn: &dyn TcpConn,
+    deadline: Instant,
+    operation: impl FnOnce() -> Result<T, AirPlayError>,
+) -> Result<T, AirPlayError> {
+    let timeout = || AirPlayError::TimedOut("FakePhone TCP operation timed out".into());
+    if Instant::now() >= deadline {
+        conn.shutdown();
+        return Err(timeout());
+    }
+
+    thread::scope(|scope| {
+        let (completed, pending) = crossbeam_channel::bounded::<()>(0);
+        let watchdog = thread::Builder::new()
+            .name("fake-phone-tcp-deadline".into())
+            .spawn_scoped(scope, move || {
+                let timed_out = pending.recv_deadline(deadline) == Err(RecvTimeoutError::Timeout);
+                if timed_out {
+                    conn.shutdown();
+                }
+                timed_out
+            })?;
+        let result = operation();
+        let expired = Instant::now() >= deadline;
+        drop(completed);
+        let cancelled = watchdog.join().map_err(|_| protocol("TCP deadline worker panicked"))?;
+        if cancelled || expired {
+            conn.shutdown();
+            return Err(timeout());
+        }
+        result
+    })
 }
 
 fn port(dict: &Dict, name: &str) -> Result<u16, AirPlayError> {

@@ -133,8 +133,9 @@ impl FakePhone {
         Ok(())
     }
 
-    /// Parses the SAP response and opens its encrypted signature for fixture assertions.
+    /// Uses verified control to parse the SAP response and open its signature for fixture assertions.
     pub fn auth_setup(&mut self) -> Result<AuthSetupResponse, AirPlayError> {
+        self.shared_secret()?;
         let pair = x25519_generate(self.rng.as_ref());
         let request = [&[1u8][..], &pair.public_key].concat();
         let reply = self
