@@ -217,6 +217,7 @@ mod tests {
 
     #[test]
     fn every_knob_field_reaches_the_same_field_of_the_knob_state() {
+        let _serial = BACK_TEST_LOCK.lock();
         let (wire, control) = rig();
 
         control.knob(
