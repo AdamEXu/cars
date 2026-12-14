@@ -220,10 +220,22 @@ impl<'a> MakeWriter<'a> for FileWriter {
     }
 }
 
-/// `level` when given, else RUST_LOG, else info.
+/// wgpu and naga log every generated shader and pipeline probe at debug; RUST_LOG still reaches them.
+const GRAPHICS_TARGETS: [&str; 4] = ["wgpu", "wgpu_core", "wgpu_hal", "naga"];
+
+/// `level` when given (graphics crates at most info), else RUST_LOG, else info.
 fn env_filter(level: Option<LogLevel>) -> EnvFilter {
     match level {
-        Some(level) => EnvFilter::default().add_directive(level.filter().into()),
+        Some(level) => {
+            let graphics = level.filter().min(LevelFilter::INFO);
+            GRAPHICS_TARGETS
+                .iter()
+                .filter_map(|target| format!("{target}={graphics}").parse().ok())
+                .fold(
+                    EnvFilter::default().add_directive(level.filter().into()),
+                    EnvFilter::add_directive,
+                )
+        }
         None => EnvFilter::builder()
             .with_default_directive(LevelFilter::INFO.into())
             .from_env_lossy(),
@@ -376,6 +388,21 @@ mod tests {
             assert_eq!(LogLevel::of(level.key()), Some(level));
         }
         assert!(LogLevel::Error < LogLevel::Trace);
+    }
+
+    #[test]
+    fn a_debug_log_keeps_graphics_crates_at_info() {
+        let subscriber = tracing_subscriber::registry().with(env_filter(Some(LogLevel::Debug)));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "cars::window", tracing::Level::DEBUG));
+            assert!(tracing::enabled!(target: "wgpu_hal::metal::device", tracing::Level::INFO));
+            assert!(!tracing::enabled!(target: "wgpu_hal::metal::device", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "naga::back::msl", tracing::Level::DEBUG));
+        });
+        let subscriber = tracing_subscriber::registry().with(env_filter(Some(LogLevel::Error)));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "wgpu_core::device", tracing::Level::WARN));
+        });
     }
 
     #[test]
