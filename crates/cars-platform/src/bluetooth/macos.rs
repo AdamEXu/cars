@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/platform/macos/MacPlatform.kt).
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::io;
@@ -584,31 +585,19 @@ fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Resu
     let device = unsafe { IOBluetoothDevice::deviceWithAddress(&raw) }
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no Bluetooth device {label}")))?;
     let delegate = RfcommDelegate::new(shared.clone());
-
-    // SAFETY: plain getter on a live device.
-    let opened_connection = if unsafe { device.isConnected() } {
-        false
-    } else {
-        tracing::info!("opening the baseband connection to {label}");
-        // SAFETY: synchronous IOBluetooth call on the worker thread.
-        let status = unsafe { device.openConnection() };
-        if status != K_IO_RETURN_SUCCESS {
-            return Err(status_error(
-                status,
-                &format!("baseband connection to {label}"),
-                io::ErrorKind::ConnectionRefused,
-            ));
-        }
-        true
-    };
+    let opened_connection = Cell::new(false);
 
     // SAFETY: plain getter on a live device.
     let listed_through_icloud = unsafe { device.classOfDevice() } == 0;
     let result = open_paired(
         listed_through_icloud,
-        || open_channel(&device, &label, service, &delegate),
+        || {
+            ensure_baseband(&device, &label, &opened_connection)
+                .and_then(|()| open_channel(&device, &label, service, &delegate, &opened_connection))
+        },
         || pair(&device, &label),
     );
+    let opened_connection = opened_connection.get();
     match result {
         Ok((channel, mtu)) => Ok(OpenLink {
             device,
@@ -628,11 +617,31 @@ fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Resu
     }
 }
 
+fn ensure_baseband(device: &IOBluetoothDevice, label: &str, opened: &Cell<bool>) -> io::Result<()> {
+    // SAFETY: plain getter on a live device.
+    if unsafe { device.isConnected() } {
+        return Ok(());
+    }
+    tracing::info!("opening the baseband connection to {label}");
+    // SAFETY: synchronous IOBluetooth call on the worker thread.
+    let status = unsafe { device.openConnection() };
+    if status != K_IO_RETURN_SUCCESS {
+        return Err(status_error(
+            status,
+            &format!("baseband connection to {label}"),
+            io::ErrorKind::ConnectionRefused,
+        ));
+    }
+    opened.set(true);
+    Ok(())
+}
+
 fn open_channel(
     device: &IOBluetoothDevice,
     label: &str,
     service: Uuid,
     delegate: &RfcommDelegate,
+    opened_connection: &Cell<bool>,
 ) -> io::Result<(Retained<IOBluetoothRFCOMMChannel>, usize)> {
     let bytes = service.as_bytes();
     // SAFETY: `bytes` points at 16 readable bytes.
@@ -646,7 +655,11 @@ fn open_channel(
         cached,
         |channel_id| open_rfcomm(device, label, channel_id, delegate),
         || {
-            query_sdp(device, label, delegate)?;
+            query_sdp_on_link(
+                label,
+                || ensure_baseband(device, label, opened_connection),
+                || query_sdp(device, label, delegate),
+            )?;
             service_channel(device, label, service, &uuid)
         },
     )
@@ -802,7 +815,36 @@ fn service_channel(
     Ok(channel_id)
 }
 
-fn query_sdp(device: &IOBluetoothDevice, label: &str, delegate: &RfcommDelegate) -> io::Result<()> {
+enum SdpOutcome {
+    Finished(io::Result<()>),
+    LinkDropped,
+}
+
+const SDP_ATTEMPTS: usize = 2;
+
+/// IOBluetooth never answers performSDPQuery: on a device without a baseband link, and a refused RFCOMM
+/// channel often takes the link down with it, so the link is brought back before each query.
+fn query_sdp_on_link(
+    label: &str,
+    mut ensure_link: impl FnMut() -> io::Result<()>,
+    mut query: impl FnMut() -> SdpOutcome,
+) -> io::Result<()> {
+    for _ in 0..SDP_ATTEMPTS {
+        ensure_link()?;
+        match query() {
+            SdpOutcome::Finished(result) => return result,
+            SdpOutcome::LinkDropped => {
+                tracing::warn!("the baseband connection to {label} dropped during the SDP query");
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!("the baseband connection to {label} kept dropping during the SDP query"),
+    ))
+}
+
+fn query_sdp(device: &IOBluetoothDevice, label: &str, delegate: &RfcommDelegate) -> SdpOutcome {
     tracing::info!("querying the SDP records of {label}");
     delegate.ivars().sdp_status.lock().take();
     // IOBluetooth answers sdpQueryComplete:status: on the main run loop whichever thread asked, so the query
@@ -817,25 +859,37 @@ fn query_sdp(device: &IOBluetoothDevice, label: &str, delegate: &RfcommDelegate)
             waitUntilDone: false
         ];
     }
-    let Some(status) = wait_for_status(&delegate.ivars().sdp_status, SDP_TIMEOUT) else {
-        // IOBluetooth may still call sdpQueryComplete:status: after this, so the delegate must outlive it.
-        std::mem::forget(delegate.retain());
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "SDP query on {label} did not finish in {} s (its answer arrives on the main run loop)",
-                SDP_TIMEOUT.as_secs()
-            ),
-        ));
+    let deadline = Instant::now() + SDP_TIMEOUT;
+    let status = loop {
+        if let Some(status) = *delegate.ivars().sdp_status.lock() {
+            break status;
+        }
+        // SAFETY: plain getter on a live device.
+        let dropped = !unsafe { device.isConnected() };
+        if dropped || Instant::now() >= deadline {
+            // IOBluetooth may still call sdpQueryComplete:status: after this, so the delegate must outlive it.
+            std::mem::forget(delegate.retain());
+            if dropped {
+                return SdpOutcome::LinkDropped;
+            }
+            return SdpOutcome::Finished(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "SDP query on {label} did not finish in {} s (its answer arrives on the main run loop)",
+                    SDP_TIMEOUT.as_secs()
+                ),
+            )));
+        }
+        run_loop_once(0.1);
     };
     if status != K_IO_RETURN_SUCCESS {
-        return Err(status_error(
+        return SdpOutcome::Finished(Err(status_error(
             status,
             &format!("SDP query on {label}"),
             io::ErrorKind::ConnectionRefused,
-        ));
+        )));
     }
-    Ok(())
+    SdpOutcome::Finished(Ok(()))
 }
 
 fn open_rfcomm(
@@ -1502,6 +1556,80 @@ mod tests {
             None,
             |_| -> io::Result<u8> { panic!("opened a channel without knowing it") },
             || Err(io::Error::new(io::ErrorKind::TimedOut, "SDP timed out")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_dropped_link_is_reopened_before_the_sdp_query() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let connected = Cell::new(false);
+        let result = query_sdp_on_link(
+            "phone",
+            || {
+                if !connected.get() {
+                    steps.borrow_mut().push("open");
+                    connected.set(true);
+                }
+                Ok(())
+            },
+            || {
+                steps
+                    .borrow_mut()
+                    .push(if connected.get() { "query" } else { "query unlinked" });
+                SdpOutcome::Finished(Ok(()))
+            },
+        );
+        result.unwrap();
+        assert_eq!(*steps.borrow(), ["open", "query"]);
+    }
+
+    #[test]
+    fn a_link_that_will_not_open_is_not_queried() {
+        let error =
+            query_sdp_on_link("phone", || Err(refused(0)), || panic!("queried SDP without a link")).unwrap_err();
+        assert_eq!(error.to_string(), "channel 0 refused");
+    }
+
+    #[test]
+    fn a_link_that_drops_during_the_query_is_reopened_once() {
+        let mut opens = 0;
+        let mut outcomes = vec![SdpOutcome::Finished(Ok(())), SdpOutcome::LinkDropped];
+        query_sdp_on_link(
+            "phone",
+            || {
+                opens += 1;
+                Ok(())
+            },
+            || outcomes.pop().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opens, 2);
+    }
+
+    #[test]
+    fn a_link_that_keeps_dropping_gives_up() {
+        let mut queries = 0;
+        let error = query_sdp_on_link(
+            "phone",
+            || Ok(()),
+            || {
+                queries += 1;
+                SdpOutcome::LinkDropped
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(queries, SDP_ATTEMPTS);
+    }
+
+    #[test]
+    fn the_sdp_query_error_is_returned_as_is() {
+        let error = query_sdp_on_link(
+            "phone",
+            || Ok(()),
+            || SdpOutcome::Finished(Err(io::Error::new(io::ErrorKind::TimedOut, "SDP timed out"))),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
