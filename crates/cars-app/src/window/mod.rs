@@ -458,8 +458,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(lift) = self.scroll.expire(Instant::now()) {
-            self.emit(InputEvent::Pointer(lift));
+        for contact in self.scroll.tick(Instant::now()) {
+            self.emit(InputEvent::Pointer(contact));
         }
         event_loop.set_control_flow(match self.scroll.deadline() {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
