@@ -118,6 +118,9 @@ impl PointerTracker {
     ) -> Option<PointerContact> {
         let last = self.held.get_mut(&source)?;
         let (x, y) = map_pointer(position, surface, picture, true)?;
+        if *last == (x, y) {
+            return None;
+        }
         *last = (x, y);
         Some(PointerContact {
             source,
@@ -307,6 +310,17 @@ mod tests {
             }
         );
         assert!(!tracker.is_held(MOUSE));
+    }
+
+    #[test]
+    fn a_click_that_does_not_move_is_a_press_and_a_release() {
+        let mut tracker = PointerTracker::default();
+        let surface = (1000, 480);
+        let picture = (800, 480);
+        tracker.press(MOUSE, (500.0, 240.0), surface, picture).unwrap();
+        assert_eq!(tracker.moved(MOUSE, (500.0, 240.0), surface, picture), None);
+        let up = tracker.release(MOUSE).unwrap();
+        assert_eq!((up.phase, up.x, up.y), (PointerPhase::Up, 0.5, 0.5));
     }
 
     #[test]
