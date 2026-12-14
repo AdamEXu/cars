@@ -49,6 +49,10 @@ impl<K: Eq + Hash> VoiceStreams<K> {
         });
     }
 
+    pub(crate) fn clear(&self) {
+        self.turn(&self.open.lock(), HashSet::clear);
+    }
+
     fn turn(&self, open: &RefCell<HashSet<K>>, change: impl FnOnce(&mut HashSet<K>)) {
         let was = !open.borrow().is_empty();
         change(&mut open.borrow_mut());
