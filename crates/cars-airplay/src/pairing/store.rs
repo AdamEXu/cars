@@ -38,4 +38,23 @@ impl PairingStore {
     pub fn clear(&self) {
         self.entries.lock().clear();
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_is_empty_until_a_controller_is_saved_and_again_once_cleared() {
+        let store = PairingStore::new(None);
+        assert!(store.is_empty());
+        store.save("controller", &[1; 32]);
+        assert!(!store.is_empty());
+        store.clear();
+        assert!(store.is_empty());
+    }
 }
