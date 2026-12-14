@@ -14,6 +14,7 @@ use super::messages::CarPlayDataMessages;
 pub enum DataLink {
     Bluetooth,
     Wifi,
+    Usb,
 }
 
 impl DataLink {
@@ -21,11 +22,12 @@ impl DataLink {
         match self {
             Self::Bluetooth => "bluetooth",
             Self::Wifi => "wifi",
+            Self::Usb => "usb",
         }
     }
 }
 
-/// What the wireless bring-up hands over from its iAP2 links besides the bring-up itself.
+/// What a bring-up hands over from its iAP2 links besides the bring-up itself.
 pub trait PhoneDataTap: Send + Sync {
     /// A frame the control loop did not handle itself, on that link's control thread.
     fn on_frame(&self, link: DataLink, frame: &Iap2Frame) {

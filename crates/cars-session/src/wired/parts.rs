@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use cars_airplay::{AirPlayMediaHandler, CarPlayMediaEngine, MediaSink};
-use cars_core::Diag;
+use cars_core::{Diag, DuplexStream};
 use cars_iap2::{
-    CsmSession, Iap2MfiAuthenticationClient, Iap2WiredControlClient, Iap2WiredControlResult, WiredControlArgs,
+    ArtworkSink, CsmSession, Iap2MfiAuthenticationClient, Iap2Session, Iap2WiredControlClient, Iap2WiredControlResult,
+    WiredControlArgs,
 };
 use cars_mfi::MfiAuthenticator;
 use cars_usb::direct::{DirectAttachOptions, attach_direct_using};
@@ -56,6 +57,10 @@ pub trait WiredParts: Send + Sync {
             is_cancelled,
         )?;
         Ok(paired.pair_record().clone())
+    }
+    /// The iAP2 session on the carkit stream; `on_artwork` hears every completed artwork transfer.
+    fn iap2(&self, carkit: Arc<dyn DuplexStream>, on_trace: Diag, on_artwork: ArtworkSink) -> Arc<dyn CsmSession> {
+        Iap2Session::open(carkit, "wired", on_trace, on_artwork)
     }
     /// The wired iAP2 control loop on the carkit session.
     fn control(

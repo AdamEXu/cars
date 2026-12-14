@@ -19,8 +19,8 @@ use cars_core::time::nano_time;
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_crypto::OsRandom;
 use cars_iap2::{
-    CsmSession, Iap2Session, Iap2WiredCarPlayEndpoint, Iap2WiredControlClient, Iap2WiredControlTerminal, StartAgain,
-    WiredControlArgs,
+    ArtworkSink, Iap2ArtworkTransfer, Iap2Frame, Iap2WiredCarPlayEndpoint, Iap2WiredControlClient,
+    Iap2WiredControlTerminal, StartAgain, WiredControlArgs,
 };
 use cars_mfi::MfiAuthenticator;
 use cars_plist::Dict;
@@ -37,6 +37,7 @@ use super::start_watchdog::{
 };
 use crate::carplay::config::CarPlayConfig;
 use crate::carplay::link::{CarPlayLinks, Keyframes, reporting_feedback};
+use crate::data::feed::{DataLink, PhoneDataTap};
 use crate::listener::{AcceptErrorHandler, AirPlayListener, SessionFactory};
 use crate::trace_redaction::redacting;
 use crate::{LinkStatus, PhoneConnection, PhoneLink, SessionConfig, SessionError, WiredParts};
@@ -190,12 +191,14 @@ struct State {
 /// The wired bring-up: attach, Lockdown pairing, carkit iAP2 and the AirPlay session, retried until stopped.
 ///
 /// Every bring-up owns one stack. The end of an AirPlay session that went active, or a failure, closes it
-/// and starts the next one exactly once; callbacks from a stack already replaced are ignored.
+/// and starts the next one exactly once; callbacks from a stack already replaced are ignored. The data the iPhone
+/// sends over iAP2 goes to `data` until its stack is retired.
 pub struct WiredBootstrap {
     this: Weak<Self>,
     config: SessionConfig,
     sink: Arc<dyn MediaSink>,
     listener: Arc<dyn AirPlaySessionListener>,
+    data: Arc<dyn PhoneDataTap>,
     retry_millis: u64,
     parts: Arc<dyn WiredParts>,
     host_ids: HostIds,
@@ -217,6 +220,7 @@ impl WiredBootstrap {
         config: SessionConfig,
         sink: Arc<dyn MediaSink>,
         listener: Arc<dyn AirPlaySessionListener>,
+        data: Arc<dyn PhoneDataTap>,
         retry_millis: u64,
         parts: Arc<dyn WiredParts>,
         host_ids: HostIds,
@@ -227,6 +231,7 @@ impl WiredBootstrap {
             config,
             sink,
             listener,
+            data,
             retry_millis,
             parts,
             host_ids,
@@ -293,7 +298,29 @@ impl WiredBootstrap {
             stack.close();
             self.links
                 .retired(|session| stack.active.lock().contains(&session.id()));
+            self.data.on_session_ended();
         }
+    }
+
+    /// A retired stack's carkit session may still deliver a frame or two; they must not refill the next session's data.
+    fn data_from(&self, stack: &Arc<WiredStack>) -> Arc<dyn Fn(&Iap2Frame) + Send + Sync> {
+        let stack = Arc::downgrade(stack);
+        let data = self.data.clone();
+        Arc::new(move |frame| {
+            if stack.upgrade().is_some_and(|stack| !stack.is_closed()) {
+                data.on_frame(DataLink::Usb, frame);
+            }
+        })
+    }
+
+    fn artwork_from(&self, stack: &Arc<WiredStack>) -> ArtworkSink {
+        let stack = Arc::downgrade(stack);
+        let data = self.data.clone();
+        Arc::new(move |transfer: Iap2ArtworkTransfer| {
+            if stack.upgrade().is_some_and(|stack| !stack.is_closed()) {
+                data.on_artwork(DataLink::Usb, &transfer);
+            }
+        })
     }
 
     fn restart_stack(&self, stack: &Arc<WiredStack>) {
@@ -454,9 +481,11 @@ impl WiredBootstrap {
             diag.clone(),
             connection_diagnostic(diag.clone(), attempt),
         ));
-        let csm = Iap2Session::open(traced, "wired", redacting(diag.clone()), Arc::new(|_| {}));
+        let csm = self
+            .parts
+            .iap2(traced, redacting(diag.clone()), self.artwork_from(stack));
         let csm_closer = csm.clone();
-        stack.own(Arc::new(CloseWith(move || CsmSession::close(csm_closer.as_ref()))))?;
+        stack.own(Arc::new(CloseWith(move || csm_closer.close())))?;
         self.log("wired iAP2 CSM channel opened");
 
         let mfi = self
@@ -548,7 +577,7 @@ impl WiredBootstrap {
             timeout_millis: Iap2WiredControlClient::NO_TIMEOUT_MILLIS,
             location_provider: None,
             vehicle_status_provider: None,
-            on_incoming: Arc::new(|_| {}),
+            on_incoming: self.data_from(stack),
             on_progress,
             start_session_again: start_again,
         };

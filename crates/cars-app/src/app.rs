@@ -579,6 +579,7 @@ fn wired_connection(
         session.clone(),
         sink.clone() as Arc<dyn MediaSink>,
         listener.clone(),
+        Arc::new(NoPhoneDataTap),
         cars_session::wired::bootstrap::RETRY_DELAY_MILLIS,
         parts,
         host_ids,
