@@ -11,7 +11,7 @@ use anyhow::{Context, bail, ensure};
 use cars_airplay::VideoCodec;
 use cars_media::{ScreenKind, VideoDecoder, VideoFrame, VideoOutput};
 
-use super::{WindowConfig, run_window};
+use super::{SystemFonts, WindowConfig, run_window};
 
 const FIXTURE_FRAMES: usize = 3;
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
@@ -23,10 +23,15 @@ pub fn default_fixture_dir() -> PathBuf {
 
 /// Shows the H.264 fixture in `h264_dir` in a loop, after a moment of placeholder, and logs every input
 /// event, so the window can be checked without a phone. Runs the event loop: call on the main thread.
-pub fn run_demo(config: WindowConfig, decoder: &mut dyn VideoDecoder, h264_dir: &Path) -> anyhow::Result<()> {
+pub fn run_demo(
+    config: WindowConfig,
+    fonts: &SystemFonts,
+    decoder: &mut dyn VideoDecoder,
+    h264_dir: &Path,
+) -> anyhow::Result<()> {
     let frames = decode_fixture(decoder, h264_dir)?;
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
-    let (output, run) = run_window(config, events_tx)?;
+    let (output, run) = run_window(config, fonts, events_tx)?;
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = thread::Builder::new().name("demo-frames".to_owned()).spawn({
         let stop = stop.clone();

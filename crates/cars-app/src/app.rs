@@ -42,7 +42,7 @@ use crate::input::touch_queue::TouchQueue;
 use crate::logging::{self, LogFile};
 use crate::stores;
 use crate::window::input::{InputEvent, PointerContact, PointerPhase};
-use crate::window::{self, WindowConfig, WindowOutput};
+use crate::window::{self, SystemFonts, WindowConfig, WindowOutput};
 
 const APP_NAME: &str = "cars";
 const CONNECTING: &str = "Connecting…";
@@ -65,13 +65,17 @@ pub(crate) fn main(cli: &Cli, log_file: Arc<LogFile>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Run => {
-            window::preload_fonts();
-            if cli.demo { run_demo() } else { run(cli, &log_file) }
+            let fonts = SystemFonts::preload();
+            if cli.demo {
+                run_demo(&fonts)
+            } else {
+                run(cli, &log_file, &fonts)
+            }
         }
     }
 }
 
-fn run_demo() -> anyhow::Result<()> {
+fn run_demo(fonts: &SystemFonts) -> anyhow::Result<()> {
     let factory = cars_media::video::screens::default_decoder_factory(Arc::new(|| true));
     let mut decoder = factory(cars_airplay::VideoCodec::H264, logging::diag())?;
     window::demo::run_demo(
@@ -79,6 +83,7 @@ fn run_demo() -> anyhow::Result<()> {
             title: format!("{APP_NAME} demo"),
             ..WindowConfig::default()
         },
+        fonts,
         decoder.as_mut(),
         &window::demo::default_fixture_dir(),
     )
@@ -86,7 +91,7 @@ fn run_demo() -> anyhow::Result<()> {
 
 /// The receiver: the settings, keys and pairings from the config folder, the MFi identity, the window on this (the
 /// main) thread and the connection on its own threads, until the window closes or Ctrl-C.
-fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
+fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()> {
     let config_path = cli.config_path()?;
     let config_dir = cli.config_dir()?;
     stores::create_private_dir(&config_dir)
@@ -121,6 +126,7 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
             height: config.screen.height,
             fullscreen: false,
         },
+        fonts,
         events_tx,
     )?;
     let microphone = config.audio.microphone.then(|| audio.microphone());

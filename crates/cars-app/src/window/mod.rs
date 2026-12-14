@@ -4,9 +4,11 @@
 #![allow(dead_code)]
 
 pub mod demo;
+mod fonts;
 pub mod input;
 pub mod renderer;
 
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,8 +20,9 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
+pub use fonts::SystemFonts;
 use input::{InputEvent, PointerSource, PointerTracker, WheelAccumulator};
 use renderer::Renderer;
 
@@ -47,6 +50,7 @@ impl Default for WindowConfig {
 enum UserEvent {
     Wake,
     Title(String),
+    FontsLoaded,
     Close,
 }
 
@@ -110,51 +114,21 @@ impl VideoOutput for WindowOutput {
     }
 }
 
-/// Loads the system fonts on a thread of their own. On macOS the first window's title bar otherwise loads them on the
-/// main thread, which can take seconds; started early, the loading overlaps the rest of start-up.
-pub fn preload_fonts() {
-    #[cfg(target_os = "macos")]
-    if let Err(error) = std::thread::Builder::new()
-        .name("fonts".to_owned())
-        .spawn(macos_fonts::load_system_font)
-    {
-        tracing::debug!("the fonts are not preloaded: {error}");
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod macos_fonts {
-    use std::ffi::c_void;
-
-    const UI_FONT_SYSTEM: u32 = 2;
-
-    #[link(name = "CoreText", kind = "framework")]
-    unsafe extern "C" {
-        fn CTFontCreateUIFontForLanguage(ui_type: u32, size: f64, language: *const c_void) -> *const c_void;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(object: *const c_void);
-    }
-
-    pub(super) fn load_system_font() {
-        unsafe {
-            let font = CTFontCreateUIFontForLanguage(UI_FONT_SYSTEM, 0.0, std::ptr::null());
-            if !font.is_null() {
-                CFRelease(font);
-            }
-        }
-    }
-}
-
 /// Builds the event loop on this thread, which must be the main one. Returns the window's output for the
 /// session's threads and the loop itself, to run on this thread; it returns once the window has closed.
 pub fn run_window(
     config: WindowConfig,
+    fonts: &SystemFonts,
     events_tx: Sender<InputEvent>,
 ) -> anyhow::Result<(WindowOutput, impl FnOnce() -> anyhow::Result<()>)> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    let plain_until_fonts = cfg!(target_os = "macos") && !fonts.is_loaded();
+    #[cfg(target_os = "macos")]
+    if plain_until_fonts {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Accessory);
+    }
+    let event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let shared = Arc::new(Shared {
         latest: Mutex::new(None),
@@ -162,9 +136,14 @@ pub fn run_window(
         wake_pending: AtomicBool::new(false),
         proxy: Mutex::new(event_loop.create_proxy()),
     });
+    if plain_until_fonts {
+        let shared = shared.clone();
+        fonts.when_loaded(move || shared.send(UserEvent::FontsLoaded));
+    }
     let output = WindowOutput { shared: shared.clone() };
+    let fonts = fonts.clone();
     let run = move || {
-        let mut app = App::new(config, events_tx, shared);
+        let mut app = App::new(config, events_tx, shared, fonts, plain_until_fonts);
         event_loop.run_app(&mut app)?;
         match app.error.take() {
             Some(error) => Err(error),
@@ -178,6 +157,8 @@ struct App {
     config: WindowConfig,
     events: Sender<InputEvent>,
     shared: Arc<Shared>,
+    fonts: SystemFonts,
+    accessory: bool,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     pointers: PointerTracker,
@@ -188,11 +169,19 @@ struct App {
 }
 
 impl App {
-    fn new(config: WindowConfig, events: Sender<InputEvent>, shared: Arc<Shared>) -> Self {
+    fn new(
+        config: WindowConfig,
+        events: Sender<InputEvent>,
+        shared: Arc<Shared>,
+        fonts: SystemFonts,
+        accessory: bool,
+    ) -> Self {
         Self {
             config,
             events,
             shared,
+            fonts,
+            accessory,
             window: None,
             renderer: None,
             pointers: PointerTracker::default(),
@@ -215,17 +204,27 @@ impl App {
                 let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
                 (size.width, size.height)
             });
-        let attributes = Window::default_attributes()
-            .with_title(self.config.title.clone())
-            .with_inner_size(fit_window((self.config.width, self.config.height), monitor))
-            .with_min_inner_size(LogicalSize::new(160, 96))
-            .with_resizable(true)
-            .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
+        let attributes = window_attributes(&self.config, monitor, self.fonts.is_loaded());
         let window = Arc::new(event_loop.create_window(attributes)?);
         self.renderer = Some(Renderer::new(window.clone())?);
         window.request_redraw();
         self.window = Some(window);
         Ok(())
+    }
+
+    fn fonts_loaded(&mut self) {
+        if let Some(window) = &self.window
+            && !window.is_decorated()
+        {
+            let size = window.inner_size();
+            window.set_decorations(true);
+            window.set_title(&self.config.title);
+            let _ = window.request_inner_size(size);
+        }
+        if mem::take(&mut self.accessory) {
+            #[cfg(target_os = "macos")]
+            macos_app::show_in_dock_and_menu_bar();
+        }
     }
 
     fn surface_and_picture(&self) -> Option<((u32, u32), (u32, u32))> {
@@ -303,10 +302,14 @@ impl ApplicationHandler<UserEvent> for App {
                 None => self.shared.wake_pending.store(false, Ordering::Release),
             },
             UserEvent::Title(title) => {
-                if let Some(window) = &self.window {
+                if let Some(window) = &self.window
+                    && window.is_decorated()
+                {
                     window.set_title(&title);
                 }
+                self.config.title = title;
             }
+            UserEvent::FontsLoaded => self.fonts_loaded(),
             UserEvent::Close => event_loop.exit(),
         }
     }
@@ -386,6 +389,40 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Until the fonts are loaded the window has no title bar and no title, since AppKit would load the fonts for either
+/// on the main thread before showing anything.
+fn window_attributes(config: &WindowConfig, monitor: Option<(f64, f64)>, fonts_loaded: bool) -> WindowAttributes {
+    Window::default_attributes()
+        .with_title(if fonts_loaded {
+            config.title.clone()
+        } else {
+            String::new()
+        })
+        .with_decorations(fonts_loaded)
+        .with_inner_size(fit_window((config.width, config.height), monitor))
+        .with_min_inner_size(LogicalSize::new(160, 96))
+        .with_resizable(true)
+        .with_fullscreen(config.fullscreen.then_some(Fullscreen::Borderless(None)))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_app {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    const ACTIVATION_POLICY_REGULAR: isize = 0;
+
+    /// Turns the accessory app the window opened as into a regular one, with its Dock icon and menu bar.
+    pub(super) fn show_in_dock_and_menu_bar() {
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if !app.is_null() {
+                let _: bool = msg_send![app, setActivationPolicy: ACTIVATION_POLICY_REGULAR];
+            }
+        }
+    }
+}
+
 const MONITOR_SHARE: f64 = 0.9;
 
 /// The picture's size, shrunk to keep its aspect ratio when it would not fit on the monitor beside the menu bar,
@@ -405,6 +442,21 @@ fn fit_window(picture: (u32, u32), monitor: Option<(f64, f64)>) -> LogicalSize<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_opens_without_title_or_title_bar_until_the_fonts_are_loaded() {
+        let config = WindowConfig {
+            title: "cars · 1280×720".to_owned(),
+            ..WindowConfig::default()
+        };
+        let plain = window_attributes(&config, None, false);
+        assert!(!plain.decorations);
+        assert!(plain.title.is_empty());
+        let full = window_attributes(&config, None, true);
+        assert!(full.decorations);
+        assert_eq!(full.title, config.title);
+        assert_eq!(plain.inner_size, full.inner_size);
+    }
 
     #[test]
     fn the_window_fits_the_monitor_at_the_pictures_aspect_ratio() {
