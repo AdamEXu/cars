@@ -1140,6 +1140,11 @@ void CWelsDecoder::ReleaseBufferedReadyPictureNoReorder(PWelsDecoderContext pCtx
   // BufferingReadyPicture() publication on the shared m_sPictInfoList /
   // m_sReoderingStatus queue state.
   if (m_iThreadCount >= 1) WelsMutexLock (&m_csDecoder);
+  // cars patch: FlushFrame passes no context; single-threaded, m_pPicBuff is NULL too, so without this the flushed
+  // picture keeps its reference count and leaks a DPB slot for good, as ReleaseBufferedReadyPictureReorder avoids.
+  if (pCtx == NULL && m_iThreadCount <= 1) {
+    pCtx = m_pDecThrCtx[0].pCtx;
+  }
   int32_t firstValidIdx = -1;
   uint32_t uiDecodingTimeStamp = 0;
   for (int32_t i = 0; i <= m_sReoderingStatus.iLargestBufferedPicIndex; ++i) {

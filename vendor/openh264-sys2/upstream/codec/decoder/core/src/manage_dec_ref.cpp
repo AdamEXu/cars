@@ -769,7 +769,9 @@ static int32_t MMCOProcess (PWelsDecoderContext pCtx, PRefPic pRefPic, uint32_t 
              pCtx->iFrameNumOfAuMarkedLtr);
 #endif
 
-    MarkAsLongTerm (pRefPic, iShortFrameNum, iLongTermFrameIdx, uiLongTermPicNum);
+    // cars patch: uiLongTermPicNum is only parsed for MMCO 2, so it is stale here. For frames LongTermPicNum equals
+    // LongTermFrameIdx (8.2.4.1), which the reordering of a later slice looks the picture up by.
+    MarkAsLongTerm (pRefPic, iShortFrameNum, iLongTermFrameIdx, (uint32_t) iLongTermFrameIdx);
     break;
   case MMCO_SET_MAX_LONG:
     pRefPic->iMaxLongTermFrameIdx = iMaxLongTermFrameIdx;
@@ -810,7 +812,8 @@ static int32_t MMCOProcess (PWelsDecoderContext pCtx, PRefPic pRefPic, uint32_t 
     WelsLog (& (pCtx->sLogCtx), WELS_LOG_INFO, "ex_mark_avc():::MMCO_LONG:::LTR marking....iFrameNum: %d",
              pCtx->iFrameNum);
 #endif
-    iRet = AddLongTermToList (pRefPic, pCtx->pDec, iLongTermFrameIdx, uiLongTermPicNum);
+    // cars patch: as for MMCO 3 above.
+    iRet = AddLongTermToList (pRefPic, pCtx->pDec, iLongTermFrameIdx, (uint32_t) iLongTermFrameIdx);
     break;
   default :
     break;

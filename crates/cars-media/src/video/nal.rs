@@ -58,6 +58,18 @@ pub(crate) mod fixtures {
         read(&format!("h264/frame{index}.h264"))
     }
 
+    /// Each NAL unit of an Annex B stream written with 4-byte start codes, start code included.
+    pub fn annex_b_units(stream: &[u8]) -> Vec<Vec<u8>> {
+        let starts: Vec<usize> = (0..stream.len().saturating_sub(3))
+            .filter(|&at| stream[at..at + 4] == START_CODE)
+            .chain([stream.len()])
+            .collect();
+        starts
+            .windows(2)
+            .map(|pair| stream[pair[0]..pair[1]].to_vec())
+            .collect()
+    }
+
     pub fn hevc_frame(index: usize) -> Vec<u8> {
         read(&format!("hevc/frame{index}.hevc"))
     }
