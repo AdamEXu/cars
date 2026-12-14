@@ -133,6 +133,7 @@ fn accept(listener: &Weak<AirPlayListener>, server: &dyn TcpListen) {
                 conn.shutdown();
                 return;
             }
+            state.sessions.retain(|session| !session.is_closed());
             let session = (owner.session_factory)(conn);
             state.sessions.push(session.clone());
             session

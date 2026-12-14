@@ -14,7 +14,7 @@ use cars_airplay::{
     AirPlayConfig, AirPlayDeviceInfo, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, AirPlayTcpAccepted,
     MediaSink, SessionHandle, SessionId,
 };
-use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn};
 use cars_core::time::nano_time;
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_crypto::OsRandom;
@@ -37,13 +37,11 @@ use super::start_watchdog::{
 };
 use crate::carplay::config::CarPlayConfig;
 use crate::carplay::link::{CarPlayLinks, Keyframes, reporting_feedback};
-use crate::network::port_selector::{FALLBACK_PORTS, bind_all};
+use crate::listener::{AcceptErrorHandler, AirPlayListener, SessionFactory};
 use crate::{LinkStatus, PhoneConnection, PhoneLink, SessionConfig, SessionError, WiredParts};
 
 type StatusListener = Arc<dyn Fn(LinkStatus) + Send + Sync>;
 type LinkListener = Arc<dyn Fn(Option<Arc<dyn PhoneLink>>) + Send + Sync>;
-type SessionFactory = Arc<dyn Fn(Box<dyn TcpConn>) -> Arc<AirPlaySession> + Send + Sync>;
-type ErrorSink = Arc<dyn Fn(std::io::Error) + Send + Sync>;
 
 /// How long a failed bring-up waits before the next one.
 pub const RETRY_DELAY_MILLIS: u64 = 5_000;
@@ -57,7 +55,6 @@ pub const START_SESSION_AGAIN_PROGRESS: &str =
 const START_SESSION_PROGRESS: &str = "iap2 tx=0x4301";
 const CONNECTION_DIAGNOSTIC_PREFIX: &str = "CONNECTION_DIAGNOSTIC";
 const CARKIT_SEND_CHUNK_BYTES: usize = 256;
-const ACCEPT_POLL_MILLIS: u64 = 100;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 const NO_SYSTEM_PAIR_RECORD: &str = "The system usbmuxd has no pair record for this iPhone, and cars cannot pair \
@@ -209,6 +206,8 @@ pub struct WiredBootstrap {
     woken: Condvar,
     threads: Arc<Threads>,
     attempts: AtomicU64,
+    #[cfg(test)]
+    listeners: Mutex<Vec<Weak<AirPlayListener>>>,
 }
 
 impl WiredBootstrap {
@@ -246,6 +245,8 @@ impl WiredBootstrap {
             woken: Condvar::new(),
             threads: Arc::new(Threads::default()),
             attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            listeners: Mutex::new(Vec::new()),
         })
     }
 
@@ -472,16 +473,13 @@ impl WiredBootstrap {
             Arc::new(move |session| links.heard(session)),
         );
         let address = ScopedAddress::new(IpAddr::V6(link.host_address), link.scope_id);
-        let airplay = WiredAirPlay::bind(link.net.as_ref(), address, air_play.port, &diag)?;
-        stack.own(airplay.clone())?;
-        let port = airplay.port;
         let sessions: Arc<dyn AirPlaySessionListener> = Arc::new(WiredSessions {
             bootstrap: self.this.clone(),
             stack: stack.clone(),
             listener: self.listener.clone(),
         });
-        let factory = self.session_factory(link.net.clone(), air_play.clone(), port, mfi.clone(), sessions, media);
-        let on_error = {
+        let factory = self.session_factory(link.net.clone(), air_play.clone(), mfi.clone(), sessions, media);
+        let on_error: AcceptErrorHandler = {
             let bootstrap = self.this.clone();
             let stack = stack.clone();
             Arc::new(move |error: std::io::Error| {
@@ -490,7 +488,11 @@ impl WiredBootstrap {
                 }
             })
         };
-        airplay.start(&self.threads, factory, on_error, &diag)?;
+        let airplay = AirPlayListener::new(link.net.clone(), vec![address], air_play.port, factory, on_error);
+        #[cfg(test)]
+        self.listeners.lock().push(Arc::downgrade(&airplay));
+        stack.own(airplay.clone())?;
+        let port = airplay.start()?;
         self.log(&format!("AirPlay listening on {address} port {port}"));
 
         let endpoint = Iap2WiredCarPlayEndpoint {
@@ -629,7 +631,6 @@ impl WiredBootstrap {
         &self,
         net: Arc<dyn NetStack>,
         air_play: AirPlayConfig,
-        port: u16,
         mfi: Arc<dyn MfiAuthenticator>,
         sessions: Arc<dyn AirPlaySessionListener>,
         media: Arc<dyn AirPlayMediaHandler>,
@@ -644,7 +645,9 @@ impl WiredBootstrap {
             };
             diag(&format!("airplay TCP accepted family={family}"));
             let mut config = air_play.clone();
-            config.port = conn.local_addr().map_or(port, |address| address.port());
+            if let Ok(local) = conn.local_addr() {
+                config.port = local.port();
+            }
             AirPlaySession::new(
                 conn,
                 net.clone(),
@@ -662,6 +665,12 @@ impl WiredBootstrap {
     #[cfg(test)]
     fn threads_finished(&self) -> bool {
         self.threads.all_finished()
+            && self
+                .listeners
+                .lock()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .all(|listener| listener.threads_finished())
     }
 }
 
@@ -839,124 +848,6 @@ impl AirPlaySessionListener for WiredSessions {
 
     fn on_debug_log(&self, message: &str) {
         self.listener.on_debug_log(message);
-    }
-}
-
-/// The AirPlay control listener on the USB network, as CarPlayVpnService.startAirPlayServer runs it: the
-/// link-local address with its scope, the configured port or the next free one. Closing it closes the
-/// sessions it accepted.
-struct WiredAirPlay {
-    port: u16,
-    servers: Mutex<Vec<Arc<dyn TcpListen>>>,
-    sessions: Mutex<Vec<Arc<AirPlaySession>>>,
-    closed: AtomicBool,
-}
-
-impl WiredAirPlay {
-    fn bind(net: &dyn NetStack, address: ScopedAddress, port: u16, diag: &Diag) -> std::io::Result<Arc<Self>> {
-        let notify = |busy: u16, bound: u16| {
-            diag(&format!("AirPlay port {busy} is in use; listening on {bound} instead"));
-            Ok(())
-        };
-        let servers: Vec<Arc<dyn TcpListen>> = bind_all(net, &[address], port, FALLBACK_PORTS, &notify)?
-            .into_iter()
-            .map(Arc::from)
-            .collect();
-        let bound = match servers.first().map(|server| server.local_addr()) {
-            Some(Ok(address)) => address.port(),
-            Some(Err(error)) => {
-                servers.iter().for_each(|server| server.close());
-                return Err(error);
-            }
-            None => {
-                return Err(std::io::Error::other("AirPlay listener bound no socket"));
-            }
-        };
-        Ok(Arc::new(Self {
-            port: bound,
-            servers: Mutex::new(servers),
-            sessions: Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-        }))
-    }
-
-    fn start(
-        self: &Arc<Self>,
-        threads: &Threads,
-        factory: SessionFactory,
-        on_error: ErrorSink,
-        diag: &Diag,
-    ) -> std::io::Result<()> {
-        let servers = self.servers.lock().clone();
-        for server in servers {
-            let family = match server.local_addr().map(|address| address.ip()) {
-                Ok(IpAddr::V4(_)) => "IPv4",
-                _ => "IPv6",
-            };
-            diag(&format!("airplay listener ready family={family} port={}", self.port));
-            let listener = self.clone();
-            let factory = factory.clone();
-            let on_error = on_error.clone();
-            threads.spawn("airplay-accept", move || {
-                listener.accept(server.as_ref(), &factory, &on_error)
-            })?;
-        }
-        Ok(())
-    }
-
-    fn accept(&self, server: &dyn TcpListen, factory: &SessionFactory, on_error: &ErrorSink) {
-        while !self.closed.load(Ordering::Acquire) {
-            let conn = match server.accept(ACCEPT_POLL_MILLIS) {
-                Ok(None) => continue,
-                Ok(Some(conn)) => conn,
-                Err(error) => {
-                    if !self.closed.load(Ordering::Acquire) {
-                        on_error(error);
-                    }
-                    return;
-                }
-            };
-            let tuned = conn
-                .set_nodelay(true)
-                .and_then(|()| conn.set_keepalive(true))
-                .and_then(|()| conn.set_linger_zero());
-            if let Err(error) = tuned {
-                conn.shutdown();
-                if !self.closed.load(Ordering::Acquire) {
-                    on_error(error);
-                }
-                return;
-            }
-            let session = {
-                let mut sessions = self.sessions.lock();
-                if self.closed.load(Ordering::Acquire) {
-                    conn.shutdown();
-                    return;
-                }
-                sessions.retain(|session| !session.is_closed());
-                let session = factory(conn);
-                sessions.push(session.clone());
-                session
-            };
-            session.start();
-        }
-    }
-}
-
-impl Closeable for WiredAirPlay {
-    fn close(&self) {
-        let accepted = {
-            let mut sessions = self.sessions.lock();
-            self.closed.store(true, Ordering::Release);
-            for server in self.servers.lock().drain(..) {
-                server.close();
-            }
-            std::mem::take(&mut *sessions)
-        };
-        // Outside the lock: a session's close reports its end, and that listener may close this one.
-        for session in accepted {
-            session.close();
-        }
     }
 }
 
