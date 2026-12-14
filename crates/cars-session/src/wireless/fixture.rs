@@ -400,7 +400,7 @@ impl WirelessParts for FakeParts {
         Ok(Box::new(CountedCloseable(self.advertisement_closes.clone())))
     }
 
-    fn connect_iphone(&self) -> Result<Arc<dyn DuplexStream>, SessionError> {
+    fn connect_iphone(&self, _now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError> {
         if let Some(gate) = &self.gate {
             gate.pass(Stage::ConnectIphone);
         }

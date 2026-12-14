@@ -462,7 +462,7 @@ impl WirelessBootstrap {
         if !stack.closed() {
             self.status(LinkStatus::CallingPhone);
         }
-        let rfcomm = parts.connect_iphone()?;
+        let rfcomm = parts.connect_iphone(&now)?;
         let closer = rfcomm.clone();
         let rfcomm_resource = stack.own(move || closer.close())?;
         let known = (self.carplay.iphone_known)();

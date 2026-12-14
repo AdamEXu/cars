@@ -502,6 +502,7 @@ dependencies = [
 name = "cars-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "block2 0.6.2",
  "cars-airplay",
