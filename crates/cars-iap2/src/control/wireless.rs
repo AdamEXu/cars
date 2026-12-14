@@ -128,6 +128,9 @@ pub struct WirelessControlArgs {
     pub location_provider: Option<Arc<dyn Iap2LocationProvider>>,
     pub vehicle_status_provider: Option<Arc<dyn VehicleStatusProvider>>,
     pub on_ready: Arc<dyn Fn() + Send + Sync>,
+    /// Runs before each CarPlayStartSession; an error ends the run without sending it.
+    pub before_start_session: Arc<dyn Fn() -> Result<(), Iap2Error> + Send + Sync>,
+    pub on_start_session_sent: Arc<dyn Fn(Iap2StartSessionSent) + Send + Sync>,
     /// Evaluated only in the authenticated control loop when its original deadline expires; the caller must
     /// prove that the current CarPlay session is usable before keeping it alive.
     pub keep_alive_after_deadline: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -293,7 +296,8 @@ impl Iap2WirelessControlClient {
                 CARPLAY_AVAILABILITY => {
                     on_progress("iap2 rx=0x4300 carplay-availability");
                     on_progress(&Self::car_play_availability_diagnostic(&incoming));
-                    send_start_session(&args.endpoint, send, |_| {})?;
+                    (args.before_start_session)()?;
+                    send_start_session(&args.endpoint, send, |sent| (args.on_start_session_sent)(sent))?;
                     stage = stage.max(Iap2WirelessControlStage::CarplayStartSent);
                     car_play_start_sessions_sent += 1;
                     on_progress("iap2 tx=0x4301 carplay-start-session");
@@ -487,6 +491,8 @@ mod tests {
             location_provider: None,
             vehicle_status_provider: None,
             on_ready: Arc::new(|| {}),
+            before_start_session: Arc::new(|| Ok(())),
+            on_start_session_sent: Arc::new(|_| {}),
             keep_alive_after_deadline: Arc::new(|| false),
             on_incoming: Arc::new(|_| {}),
             on_progress: progress.diag(),
@@ -888,6 +894,52 @@ mod tests {
 
         assert_eq!(result.stage, Iap2WirelessControlStage::CarplayStartSent);
         assert_eq!(result.wifi_configurations_sent, 1);
+    }
+
+    #[test]
+    fn each_start_session_is_checked_before_it_goes_out_and_reported_after() {
+        let mut script = bring_up_script();
+        script.extend([empty(0x4300), empty(0x4300)]);
+        let session = DrainThenClosed::new(script);
+        let progress = Arc::new(Progress::default());
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut args = args(&progress);
+        let checked = Arc::clone(&order);
+        args.before_start_session = Arc::new(move || {
+            checked.lock().push("check");
+            Ok(())
+        });
+        let reported = Arc::clone(&order);
+        args.on_start_session_sent = Arc::new(move |sent| {
+            assert!(sent.sent_at_nanos > 0);
+            reported.lock().push("sent");
+        });
+
+        let result = client(session.clone()).run(args).unwrap();
+
+        assert_eq!(result.car_play_start_sessions_sent, 2);
+        assert_eq!(*order.lock(), ["check", "sent", "check", "sent"]);
+    }
+
+    #[test]
+    fn a_failed_check_ends_the_run_without_a_start_session() {
+        let mut script = bring_up_script();
+        script.push(empty(0x4300));
+        let session = DrainThenClosed::new(script);
+        let progress = Arc::new(Progress::default());
+        let sent = Arc::new(AtomicUsize::new(0));
+        let mut args = args(&progress);
+        args.before_start_session = Arc::new(|| Err(Iap2Error::IllegalState("Network is closed".into())));
+        let counted = Arc::clone(&sent);
+        args.on_start_session_sent = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let result = client(session.clone()).run(args);
+
+        assert!(matches!(result, Err(Iap2Error::IllegalState(message)) if message == "Network is closed"));
+        assert!(!session.inner.sent_ids().contains(&0x4301));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
 
     #[test]

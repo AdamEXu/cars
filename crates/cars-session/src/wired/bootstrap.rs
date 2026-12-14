@@ -463,7 +463,7 @@ impl WiredBootstrap {
             .parts
             .mfi()
             .ok_or_else(|| UsbError::DeviceUnavailable("MFi coprocessor client is unavailable".into()))?;
-        let air_play = CarPlayConfig::air_play(&self.config);
+        let air_play = CarPlayConfig::air_play(&self.config)?;
         let links = self.links.clone();
         let media = reporting_feedback(
             self.parts.media(self.sink.clone(), air_play.microphone),

@@ -5,7 +5,8 @@ use cars_airplay::{AirPlayConfig, AirPlayIdentity};
 use cars_crypto::sha256;
 use cars_iap2::Iap2IdentificationConfig;
 
-use crate::SessionConfig;
+use crate::carplay::experiments::{bootstrap_route_guidance, car_play_availability, source_version};
+use crate::{SessionConfig, SessionError};
 
 /// What the iPhone is told of the receiver and its screens, from the app's settings ([SessionConfig]).
 pub struct CarPlayConfig;
@@ -19,26 +20,49 @@ impl CarPlayConfig {
         Iap2IdentificationConfig::new(name, "cars", "cars", &format!("CARS-{serial}"), "0.1.0", "1.0", 3)
     }
 
+    /// [Self::identification] keyed to `radio`, with the route guidance and CarPlay availability switches.
+    pub fn wireless_identification(name: &str, radio: &str) -> Result<Iap2IdentificationConfig, SessionError> {
+        let mut config = Self::identification(name, radio);
+        config.bootstrap_route_guidance = bootstrap_route_guidance()?;
+        config.car_play_availability_enabled = car_play_availability()?;
+        Ok(config)
+    }
+
     /// The AirPlay port the receiver listens on first, which the firewall rule lets in.
     pub const PORT: u16 = 7000;
 
-    /// DiPlay's production value (CarPlayHostActivity.airPlayConfig).
+    /// DiPlay's production value (CarPlayHostActivity.airPlayConfig), unless the environment overrides it
+    /// ([`crate::carplay::experiments::SOURCE_VERSION_VARIABLE`]).
     pub const SOURCE_VERSION: &'static str = "950.7.1";
 
     /// DiPlay's production values with `config`'s; btMac is replaced by the radio's. The CarPlay home screen shows
     /// the car's label and icon where a car shows its maker's; no icon leaves the button out of /info, as a car
     /// without one does.
-    pub fn air_play(config: &SessionConfig) -> AirPlayConfig {
-        Self::build(config, cars_media::video::screens::supports_hevc())
+    pub fn air_play(config: &SessionConfig) -> Result<AirPlayConfig, SessionError> {
+        Ok(Self::build(
+            config,
+            cars_media::video::screens::supports_hevc(),
+            &source_version()?,
+        ))
     }
 
     /// [Self::air_play] for the next connection: what the iPhone learns of its screens, which it asks at each
     /// connection, as `now` has it; the name as the app started with it (`config`), as the radio keeps it.
-    pub fn air_play_now(config: &SessionConfig, now: &SessionConfig) -> AirPlayConfig {
-        AirPlayConfig {
+    pub fn air_play_now(config: &SessionConfig, now: &SessionConfig) -> Result<AirPlayConfig, SessionError> {
+        Ok(AirPlayConfig {
             device_name: config.device_name.clone(),
-            ..Self::air_play(now)
-        }
+            ..Self::air_play(now)?
+        })
+    }
+
+    /// The AirPlay version and the identification's switches, for the start-up log.
+    pub fn summary() -> Result<String, SessionError> {
+        Ok(format!(
+            "airplay sourceVersion={} bootstrapRouteGuidance={} carPlayAvailability={}",
+            source_version()?,
+            bootstrap_route_guidance()?,
+            car_play_availability()?
+        ))
     }
 
     /// DiPlayBootstrap.deviceId: a locally administered MAC derived from the AirPlay public key.
@@ -54,7 +78,7 @@ impl CarPlayConfig {
             .join(":")
     }
 
-    fn build(config: &SessionConfig, hevc_supported: bool) -> AirPlayConfig {
+    fn build(config: &SessionConfig, hevc_supported: bool, source_version: &str) -> AirPlayConfig {
         let device_id = Self::device_id(&config.identity);
         AirPlayConfig {
             keyboard_input: false,
@@ -73,7 +97,7 @@ impl CarPlayConfig {
                 &config.device_name,
                 &device_id,
                 &device_id,
-                Self::SOURCE_VERSION,
+                source_version,
                 config.screen.to_air_play(),
             )
         }
@@ -143,6 +167,14 @@ mod tests {
     }
 
     #[test]
+    fn the_wireless_identification_takes_the_switches() {
+        let wireless = CarPlayConfig::wireless_identification("cars", "10:5A:95:75:B2:AA").unwrap();
+        assert_eq!(wireless.serial_number, "CARS-105A9575B2AA");
+        assert_eq!(wireless.bootstrap_route_guidance, bootstrap_route_guidance().unwrap());
+        assert_eq!(wireless.car_play_availability_enabled, car_play_availability().unwrap());
+    }
+
+    #[test]
     fn the_device_id_is_a_locally_administered_mac_of_the_public_key() {
         let id = CarPlayConfig::device_id(&identity([1; 32]));
         let digest = sha256(&[&[1u8; 32]]);
@@ -166,7 +198,7 @@ mod tests {
             ..session_config()
         };
 
-        let air_play = CarPlayConfig::air_play(&config);
+        let air_play = CarPlayConfig::air_play(&config).unwrap();
 
         let id = CarPlayConfig::device_id(&config.identity);
         assert_eq!(air_play.device_name, "cars");
@@ -174,7 +206,7 @@ mod tests {
             (air_play.device_id.as_str(), air_play.bt_mac.as_str()),
             (id.as_str(), id.as_str())
         );
-        assert_eq!(air_play.source_version, CarPlayConfig::SOURCE_VERSION);
+        assert_eq!(air_play.source_version, source_version().unwrap());
         assert_eq!(air_play.port, 7000);
         assert!(air_play.microphone && air_play.microphone_opus);
         assert!(air_play.right_hand_drive && air_play.main_buffered_audio);
@@ -186,14 +218,21 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_is_told_the_source_version_it_is_given() {
+        let air_play = CarPlayConfig::build(&session_config(), false, "320.17");
+        assert_eq!(air_play.source_version, "320.17");
+    }
+
+    #[test]
     fn hevc_is_offered_only_when_asked_for_and_decodable() {
         let asked = SessionConfig {
             hevc: true,
             ..session_config()
         };
-        assert!(CarPlayConfig::build(&asked, true).hevc);
-        assert!(!CarPlayConfig::build(&asked, false).hevc);
-        assert!(!CarPlayConfig::build(&session_config(), true).hevc);
+        let version = CarPlayConfig::SOURCE_VERSION;
+        assert!(CarPlayConfig::build(&asked, true, version).hevc);
+        assert!(!CarPlayConfig::build(&asked, false, version).hevc);
+        assert!(!CarPlayConfig::build(&session_config(), true, version).hevc);
     }
 
     #[test]
@@ -205,7 +244,7 @@ mod tests {
             ..session_config()
         };
 
-        let air_play = CarPlayConfig::air_play_now(&started, &now);
+        let air_play = CarPlayConfig::air_play_now(&started, &now).unwrap();
 
         assert_eq!(air_play.device_name, "cars");
         assert!(!air_play.main_buffered_audio);
@@ -224,7 +263,7 @@ mod tests {
             ..session_config()
         };
 
-        let air_play = CarPlayConfig::air_play(&config);
+        let air_play = CarPlayConfig::air_play(&config).unwrap();
 
         assert_eq!(air_play.oem_label, "Car");
         assert_eq!(air_play.icons, vec![icon]);

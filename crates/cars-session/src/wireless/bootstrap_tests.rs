@@ -150,29 +150,73 @@ fn the_bring_up_reports_its_progress() {
     assert_eq!(harness.status(), Some(LinkStatus::Joining { known_phone: false }));
 }
 
-// The settings are one reading per bootstrap here; each bring-up still advertises what the mapping makes of them.
+fn changing_settings() -> (Arc<Mutex<SessionConfig>>, ReadConfig) {
+    let settings = Arc::new(Mutex::new(session_config(30_000)));
+    let reading = settings.clone();
+    (settings, Arc::new(move || Ok(reading.lock().clone())))
+}
+
 // Not ported: "a game's display taken after the reading reaches the app as the iPhone connects" (AltScreen and game
 // displays are left out of this port).
 #[test]
-fn each_bring_up_advertises_the_screens_the_settings_have() {
-    let harness = Harness::new();
+fn each_bring_up_advertises_the_screens_the_settings_have_as_it_starts() {
+    let (settings, read_config) = changing_settings();
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(read_config),
+        ..HarnessOptions::default()
+    });
     let first: AirPlayConfig = harness.advertised.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(first.main.width_pixels, 1280);
     assert_eq!(first.bt_mac, RADIO);
     assert_ne!(first.port, 0);
 
+    settings.lock().screen.width = 1920;
+    settings.lock().screen.height = 1080;
     harness.restart();
 
     let next = harness.advertised.recv_timeout(TIMEOUT).unwrap();
-    assert_eq!((next.main.width_pixels, next.main.height_pixels), (1280, 720));
+    assert_eq!((next.main.width_pixels, next.main.height_pixels), (1920, 1080));
 }
 
 #[test]
 fn a_bring_up_takes_the_network_from_its_reading_of_the_settings() {
-    let harness = Harness::new();
-    let parts = harness.first_parts();
-    await_true(|| !parts.networks.lock().is_empty());
-    assert_eq!(*parts.networks.lock(), vec!["Home".to_owned()]);
+    let (settings, read_config) = changing_settings();
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(read_config),
+        ..HarnessOptions::default()
+    });
+    let first = harness.first_parts();
+    await_true(|| !first.networks.lock().is_empty());
+    assert_eq!(*first.networks.lock(), vec!["Home".to_owned()]);
+
+    if let Some(wifi) = settings.lock().wifi.as_mut() {
+        wifi.ssid = "Office".to_owned();
+    }
+    harness.restart();
+
+    await_true(|| harness.parts.lock().len() == 2);
+    let next = harness.last_parts();
+    await_true(|| !next.networks.lock().is_empty());
+    assert_eq!(*next.networks.lock(), vec!["Office".to_owned()]);
+}
+
+#[test]
+fn settings_that_cannot_be_read_fail_the_bring_up_with_the_reason() {
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(Arc::new(|| {
+            Err(SessionError::InvalidArgument("screen.width must be even".to_owned()))
+        })),
+        ..HarnessOptions::default()
+    });
+
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::Failed {
+            message: "screen.width must be even".to_owned(),
+            retry_millis: RETRY_DELAY_MILLIS,
+        })
+    );
 }
 
 fn failing_bootstrap(
@@ -410,6 +454,58 @@ fn the_end_of_an_active_session_clears_the_data() {
     assert_eq!(tap.ends.load(Ordering::SeqCst), 1);
 }
 
+// An iPhone that takes CarPlayStartSession but never opens AirPlay held the bring-up for the whole join timeout.
+#[test]
+fn no_airplay_connection_after_the_start_session_fails_the_bring_up() {
+    let harness = Harness::with(HarnessOptions {
+        start_session: true,
+        first_tcp_millis: Some(200),
+        retry_millis: RETRY,
+        ..HarnessOptions::default()
+    });
+    let started = Instant::now();
+
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+    assert_eq!(harness.status(), Some(LinkStatus::CallingPhone));
+    assert_eq!(harness.status(), Some(LinkStatus::Joining { known_phone: false }));
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::Failed {
+            message: "No AirPlay TCP after CarPlay StartSession".to_owned(),
+            retry_millis: RETRY,
+        })
+    );
+    assert!(started.elapsed() < Duration::from_millis(30_000 / 2));
+    assert!(harness.first_parts().link.closes.load(Ordering::SeqCst) >= 1);
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+
+    harness.bootstrap.close();
+    await_true(|| harness.bootstrap.threads_finished());
+}
+
+#[test]
+fn a_closed_stack_stops_its_first_connection_limit() {
+    let harness = Harness::with(HarnessOptions {
+        start_session: true,
+        first_tcp_millis: Some(5_000),
+        retry_millis: RETRY,
+        ..HarnessOptions::default()
+    });
+    let parts = harness.last_parts();
+    await_true(|| !parts.runs.lock().is_empty());
+
+    harness.bootstrap.stop();
+
+    let deadline = Instant::now() + Duration::from_millis(2_000);
+    while !harness.bootstrap.threads_finished() {
+        assert!(Instant::now() < deadline, "the limit's timer outlived its stack");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while let Ok(status) = harness.statuses.try_recv() {
+        assert!(!matches!(status, LinkStatus::Failed { .. }), "{status:?}");
+    }
+}
+
 /// Stops a bring-up held at `stage`, lets the stage go on, and checks that nothing of it is left.
 fn stop_at(stage: Stage) {
     let (gate, handle) = gate(stage);
@@ -547,7 +643,7 @@ fn the_carplay_mapping_knows_a_paired_iphone_and_keeps_the_name_it_started_with(
         car_label: "Car".to_owned(),
         ..session_config(30_000)
     };
-    let air_play = (carplay.air_play)(&now);
+    let air_play = (carplay.air_play)(&now).unwrap();
     assert_eq!(air_play.device_name, started.device_name);
     assert_eq!(air_play.oem_label, "Car");
     assert_eq!(air_play.port, CarPlayConfig::PORT);

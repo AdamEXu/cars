@@ -4,5 +4,6 @@
 pub mod config;
 pub mod control;
 pub mod display;
+pub mod experiments;
 pub mod link;
 pub mod sessions;
