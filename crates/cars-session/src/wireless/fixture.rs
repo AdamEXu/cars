@@ -14,8 +14,8 @@ use cars_airplay::{
 use cars_core::net::ScopedAddress;
 use cars_core::{Closeable, DuplexStream};
 use cars_iap2::{
-    CsmSession, Iap2Frame, Iap2IdentificationConfig, Iap2WirelessControlClient, Iap2WirelessControlResult,
-    Iap2WirelessSecurity, WirelessControlArgs,
+    CsmSession, Iap2Frame, Iap2IdentificationConfig, Iap2StartSessionSent, Iap2WirelessControlClient,
+    Iap2WirelessControlResult, Iap2WirelessSecurity, WirelessControlArgs,
 };
 use cars_mfi::MfiAuthenticator;
 use cars_plist::Dict;
@@ -335,6 +335,8 @@ pub struct FakeParts {
     pub network_closes: Arc<AtomicUsize>,
     pub advertisement_closes: Arc<AtomicUsize>,
     pub connected: AtomicBool,
+    /// The Bluetooth run sends CarPlayStartSession as the iPhone asks for it.
+    pub start_session: bool,
 }
 
 impl FakeParts {
@@ -417,6 +419,12 @@ impl WirelessParts for FakeParts {
         let tunnel = args.timeout_millis == Iap2WirelessControlClient::NO_TIMEOUT_MILLIS;
         if !tunnel {
             self.bootstrap_timeouts.lock().push(args.timeout_millis);
+            if self.start_session {
+                (args.before_start_session)()?;
+                (args.on_start_session_sent)(Iap2StartSessionSent {
+                    sent_at_nanos: cars_core::time::nano_time(),
+                });
+            }
         }
         if let Ok(frame) = Iap2Frame::new(POWER_UPDATE, Vec::new()) {
             (args.on_incoming)(&frame);
@@ -446,6 +454,8 @@ pub struct HarnessOptions {
     pub gate: Option<Arc<Gate>>,
     pub retry_millis: u64,
     pub read_config: Option<ReadConfig>,
+    pub start_session: bool,
+    pub first_tcp_millis: Option<u64>,
 }
 
 impl Default for HarnessOptions {
@@ -460,6 +470,8 @@ impl Default for HarnessOptions {
             gate: None,
             retry_millis: super::RETRY_DELAY_MILLIS,
             read_config: None,
+            start_session: false,
+            first_tcp_millis: None,
         }
     }
 }
@@ -496,6 +508,7 @@ impl Harness {
         });
         let made = (stacks.clone(), parts.clone(), previous_port_free.clone(), previous_port);
         let gate = options.gate.clone();
+        let start_session = options.start_session;
         let bootstrap = WirelessBootstrap::new(
             session_config(options.join_timeout_millis),
             options.sink.clone(),
@@ -532,6 +545,7 @@ impl Harness {
                     network_closes: Arc::new(AtomicUsize::new(0)),
                     advertisement_closes: Arc::new(AtomicUsize::new(0)),
                     connected: AtomicBool::new(false),
+                    start_session,
                 });
                 parts.lock().push(made.clone());
                 Ok(made as Arc<dyn WirelessParts>)
@@ -541,6 +555,9 @@ impl Harness {
             let _ = status_tx.send(status);
         }));
         bootstrap.set_on_link(options.on_link.clone());
+        if let Some(millis) = options.first_tcp_millis {
+            bootstrap.set_first_tcp_millis(millis);
+        }
         if let Some(read_config) = options.read_config.clone() {
             bootstrap.set_read_config(read_config);
         }

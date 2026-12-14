@@ -3,22 +3,24 @@
 
 use std::cell::RefCell;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cars_airplay::{
-    AirPlayConfig, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, IapTunnelHandler, MediaSink,
-    SessionHandle,
+    AirPlayConfig, AirPlayListenerIdentity, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener,
+    IapTunnelHandler, MediaSink, SessionHandle,
 };
 use cars_core::net::{NetStack, OsNetStack};
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_crypto::OsRandom;
 use cars_iap2::{
     ArtworkSink, CsmSession, Iap2ArtworkTransfer, Iap2Error, Iap2Frame, Iap2IdentificationConfig, Iap2LocationProvider,
-    Iap2Session, Iap2WirelessCarPlayEndpoint, Iap2WirelessControlClient, Iap2WirelessIdentification,
-    Iap2WirelessLinkRole, WirelessControlArgs,
+    Iap2Session, Iap2StartSessionSent, Iap2WirelessCarPlayEndpoint, Iap2WirelessControlClient,
+    Iap2WirelessIdentification, Iap2WirelessLinkRole, WirelessControlArgs,
 };
+use crossbeam_channel::RecvTimeoutError;
 use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 
 use super::endpoint::{build_endpoint, desktop_identification};
@@ -30,6 +32,7 @@ use crate::data::feed::{DataLink, PhoneDataTap};
 use crate::listener::{AirPlayListener, SessionFactory};
 use crate::network::address_policy::HotspotAddressPolicy;
 use crate::trace_redaction::redacting;
+use crate::wired::start_watchdog::{FirstTcpWatchdog, Schedule, TimerAction};
 use crate::{LinkStatus, PhoneConnection, PhoneLink, SessionConfig, SessionError, WirelessHotspotManager};
 
 const NETWORK_TIMEOUT_MILLIS: u64 = 10_000;
@@ -122,6 +125,8 @@ pub struct WirelessBootstrap {
     ducks: Arc<AudioDuckCommands>,
     links: Arc<CarPlayLinks>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    bring_ups: AtomicU32,
+    first_tcp_millis: AtomicU64,
     #[cfg(test)]
     listeners: Mutex<Vec<Arc<AirPlayListener>>>,
 }
@@ -173,6 +178,8 @@ impl WirelessBootstrap {
                 ducks: Arc::new(AudioDuckCommands::new(None, log)),
                 links,
                 threads: Mutex::new(Vec::new()),
+                bring_ups: AtomicU32::new(0),
+                first_tcp_millis: AtomicU64::new(FirstTcpWatchdog::TIMEOUT_MILLIS),
                 #[cfg(test)]
                 listeners: Mutex::new(Vec::new()),
             }
@@ -214,6 +221,62 @@ impl WirelessBootstrap {
         threads.retain(|thread| !thread.is_finished());
         threads.push(handle);
         Ok(())
+    }
+
+    fn timer_schedule(&self) -> Schedule {
+        let bootstrap = self.this.clone();
+        Arc::new(move |delay_millis: u64, action: TimerAction| {
+            let (cancel, cancelled) = crossbeam_channel::bounded::<()>(1);
+            if let Some(bootstrap) = bootstrap.upgrade() {
+                let spawned = bootstrap.spawn("wireless-first-tcp", move || {
+                    if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(Duration::from_millis(delay_millis))
+                    {
+                        action();
+                    }
+                });
+                if let Err(error) = spawned {
+                    bootstrap.log(&format!("wireless first TCP timer did not start: {error}"));
+                }
+            }
+            Box::new(move || {
+                let _ = cancel.try_send(());
+            })
+        })
+    }
+
+    /// CarPlayController.runWireless's FirstTcpWatchdog: a bring-up whose iPhone accepted StartSession but never
+    /// opened an AirPlay connection fails, so the retry asks again.
+    fn first_tcp_watchdog(&self, stack: &Arc<BringUpStack>) -> Arc<FirstTcpWatchdog> {
+        let generation = self.bring_ups.fetch_add(1, Ordering::Relaxed) + 1;
+        let listener = AirPlayListenerIdentity::new(generation);
+        let bootstrap = self.this.clone();
+        let timed_out = Arc::downgrade(stack);
+        let diag = self.diag();
+        FirstTcpWatchdog::with_options(
+            listener,
+            self.timer_schedule(),
+            Arc::new(move || {
+                if let (Some(bootstrap), Some(stack)) = (bootstrap.upgrade(), timed_out.upgrade()) {
+                    bootstrap.failed(
+                        &stack,
+                        &SessionError::TimedOut("No AirPlay TCP after CarPlay StartSession".to_owned()),
+                    );
+                }
+            }),
+            Arc::new(cars_core::time::nano_time),
+            self.first_tcp_millis.load(Ordering::Relaxed),
+            Arc::new(move |message: &str| {
+                diag(&format!(
+                    "wireless startup generation={generation} listener={} {message}",
+                    listener.id
+                ));
+            }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_first_tcp_millis(&self, millis: u64) {
+        self.first_tcp_millis.store(millis, Ordering::Relaxed);
     }
 
     fn wake(&self) {
@@ -365,6 +428,8 @@ impl WirelessBootstrap {
         let mut session_config = air_play;
         session_config.bt_mac = radio.clone();
         let sessions: Arc<dyn AirPlaySessionListener> = Arc::new(self.sessions(stack));
+        let first_tcp = self.first_tcp_watchdog(stack);
+        stack.set_first_tcp(first_tcp.clone());
         network.validate_ready()?;
 
         let mut bind = vec![host];
@@ -373,8 +438,13 @@ impl WirelessBootstrap {
             OsNetStack::shared(),
             bind,
             session_config.port,
-            self.session_factory(&session_config, parts.mfi(), sessions, media.clone()),
+            self.session_factory(&session_config, parts.mfi(), sessions.clone(), media.clone()),
             self.accept_failure(stack),
+        );
+        let accepted = sessions.clone();
+        air_play_listener.watch_accepts(
+            first_tcp.listener,
+            Arc::new(move |event| accepted.on_tcp_accepted(event)),
         );
         #[cfg(test)]
         self.listeners.lock().push(air_play_listener.clone());
@@ -438,6 +508,7 @@ impl WirelessBootstrap {
             if known { "known" } else { "new" }
         ));
         let alive = stack.clone();
+        let ready = network.clone();
         let result = parts.control(
             bootstrap,
             WirelessControlArgs {
@@ -447,8 +518,14 @@ impl WirelessBootstrap {
                 location_provider: None,
                 vehicle_status_provider: None,
                 on_ready: Arc::new(|| {}),
-                before_start_session: Arc::new(|| Ok(())),
-                on_start_session_sent: Arc::new(|_| {}),
+                before_start_session: Arc::new(move || {
+                    ready
+                        .validate_ready()
+                        .map_err(|error| Iap2Error::IllegalState(error.to_string()))
+                }),
+                on_start_session_sent: Arc::new(move |sent: Iap2StartSessionSent| {
+                    first_tcp.start_session_sent(sent.sent_at_nanos)
+                }),
                 // keepBluetoothControlAlive: until a handoff, Bluetooth is the only iAP2 channel.
                 keep_alive_after_deadline: Arc::new(move || alive.rendered() && alive.has_active()),
                 on_incoming: self.data_from(stack, DataLink::Bluetooth),

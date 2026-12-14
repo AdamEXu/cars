@@ -454,6 +454,58 @@ fn the_end_of_an_active_session_clears_the_data() {
     assert_eq!(tap.ends.load(Ordering::SeqCst), 1);
 }
 
+// An iPhone that takes CarPlayStartSession but never opens AirPlay held the bring-up for the whole join timeout.
+#[test]
+fn no_airplay_connection_after_the_start_session_fails_the_bring_up() {
+    let harness = Harness::with(HarnessOptions {
+        start_session: true,
+        first_tcp_millis: Some(200),
+        retry_millis: RETRY,
+        ..HarnessOptions::default()
+    });
+    let started = Instant::now();
+
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+    assert_eq!(harness.status(), Some(LinkStatus::CallingPhone));
+    assert_eq!(harness.status(), Some(LinkStatus::Joining { known_phone: false }));
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::Failed {
+            message: "No AirPlay TCP after CarPlay StartSession".to_owned(),
+            retry_millis: RETRY,
+        })
+    );
+    assert!(started.elapsed() < Duration::from_millis(30_000 / 2));
+    assert!(harness.first_parts().link.closes.load(Ordering::SeqCst) >= 1);
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+
+    harness.bootstrap.close();
+    await_true(|| harness.bootstrap.threads_finished());
+}
+
+#[test]
+fn a_closed_stack_stops_its_first_connection_limit() {
+    let harness = Harness::with(HarnessOptions {
+        start_session: true,
+        first_tcp_millis: Some(5_000),
+        retry_millis: RETRY,
+        ..HarnessOptions::default()
+    });
+    let parts = harness.last_parts();
+    await_true(|| !parts.runs.lock().is_empty());
+
+    harness.bootstrap.stop();
+
+    let deadline = Instant::now() + Duration::from_millis(2_000);
+    while !harness.bootstrap.threads_finished() {
+        assert!(Instant::now() < deadline, "the limit's timer outlived its stack");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while let Ok(status) = harness.statuses.try_recv() {
+        assert!(!matches!(status, LinkStatus::Failed { .. }), "{status:?}");
+    }
+}
+
 /// Stops a bring-up held at `stage`, lets the stage go on, and checks that nothing of it is left.
 fn stop_at(stage: Stage) {
     let (gate, handle) = gate(stage);

@@ -4,9 +4,9 @@
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 
-use cars_airplay::{AirPlaySession, SessionHandle};
+use cars_airplay::{AirPlayListenerIdentity, AirPlaySession, AirPlayTcpAccepted, SessionHandle};
 use cars_core::Closeable;
-use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen, is_internal_air_play_peer};
 use parking_lot::Mutex;
 
 use crate::SessionError;
@@ -16,6 +16,7 @@ const ACCEPT_POLL_MILLIS: u64 = 100;
 
 pub type SessionFactory = Arc<dyn Fn(Box<dyn TcpConn>) -> Arc<AirPlaySession> + Send + Sync>;
 pub type AcceptErrorHandler = Arc<dyn Fn(std::io::Error) + Send + Sync>;
+pub type AcceptReport = Arc<dyn Fn(&AirPlayTcpAccepted) + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -23,6 +24,7 @@ struct State {
     sessions: Vec<Arc<AirPlaySession>>,
     closed: bool,
     threads: Vec<JoinHandle<()>>,
+    accepts: Option<(AirPlayListenerIdentity, AcceptReport)>,
 }
 
 /// The AirPlay control listener, ported from CarPlayVpnService.startAirPlayServer/acceptLoop: one socket per address
@@ -96,6 +98,11 @@ impl AirPlayListener {
         Ok(port)
     }
 
+    /// Each connection accepted from now on goes to `report` as `listener`'s, before its session starts.
+    pub fn watch_accepts(&self, listener: AirPlayListenerIdentity, report: AcceptReport) {
+        self.state.lock().accepts = Some((listener, report));
+    }
+
     fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
@@ -114,9 +121,9 @@ fn accept(listener: &Weak<AirPlayListener>, server: &dyn TcpListen) {
         if owner.is_closed() {
             return;
         }
-        let conn = match server.accept(ACCEPT_POLL_MILLIS) {
+        let (conn, accepted_at_nanos) = match server.accept(ACCEPT_POLL_MILLIS) {
             Ok(None) => continue,
-            Ok(Some(conn)) => conn,
+            Ok(Some(conn)) => (conn, cars_core::time::nano_time()),
             Err(error) => {
                 if !owner.is_closed() {
                     (owner.on_error)(error);
@@ -127,6 +134,18 @@ fn accept(listener: &Weak<AirPlayListener>, server: &dyn TcpListen) {
         let _ = conn.set_nodelay(true);
         let _ = conn.set_keepalive(true);
         let _ = conn.set_linger_zero();
+        let accepts = owner.state.lock().accepts.clone();
+        if let Some((listener, report)) = accepts {
+            let internal = match (conn.peer_addr(), conn.local_addr()) {
+                (Ok(peer), Ok(local)) => is_internal_air_play_peer(peer.ip(), local.ip()),
+                _ => true,
+            };
+            report(&AirPlayTcpAccepted {
+                listener,
+                internal,
+                accepted_at_nanos,
+            });
+        }
         let session = {
             let mut state = owner.state.lock();
             if state.closed {
@@ -258,6 +277,37 @@ mod tests {
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut buffer = [0u8; 16];
         assert!(matches!(stream.read(&mut buffer), Ok(0) | Err(_)));
+    }
+
+    #[test]
+    fn each_accept_is_reported_as_the_watched_listeners_before_its_session() {
+        let net = OsNetStack::shared();
+        let listener = AirPlayListener::new(net.clone(), vec![loopback()], 0, factory(net), Arc::new(|_| {}));
+        let identity = AirPlayListenerIdentity::new(3);
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let recorded = reported.clone();
+        let watched = Arc::downgrade(&listener);
+        listener.watch_accepts(
+            identity,
+            Arc::new(move |event| {
+                let sessions = watched
+                    .upgrade()
+                    .map_or(0, |listener| listener.state.lock().sessions.len());
+                recorded.lock().push((*event, sessions));
+            }),
+        );
+        let port = listener.start().unwrap();
+        let before = cars_core::time::nano_time();
+
+        let _stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+
+        await_true(|| !reported.lock().is_empty());
+        let (event, sessions) = reported.lock()[0];
+        assert_eq!(event.listener, identity);
+        assert!(event.internal);
+        assert!(event.accepted_at_nanos >= before);
+        assert_eq!(sessions, 0);
+        listener.close();
     }
 
     #[test]

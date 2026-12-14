@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 
 use crate::carplay::link::CarPlayLinks;
 use crate::commands::{AudioDuckCommands, describe_command};
+use crate::wired::start_watchdog::FirstTcpWatchdog;
 use crate::{SessionError, WirelessParts};
 
 pub type NewParts = Arc<dyn Fn() -> Result<Arc<dyn WirelessParts>, SessionError> + Send + Sync>;
@@ -52,6 +53,7 @@ pub struct BringUpStack {
     tunnel_ready: AtomicBool,
     handoff_requested: AtomicBool,
     handed_off: AtomicBool,
+    first_tcp: OnceLock<Arc<FirstTcpWatchdog>>,
 }
 
 impl BringUpStack {
@@ -70,6 +72,7 @@ impl BringUpStack {
             tunnel_ready: AtomicBool::new(false),
             handoff_requested: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
+            first_tcp: OnceLock::new(),
         })
     }
 
@@ -158,6 +161,21 @@ impl BringUpStack {
         }
     }
 
+    /// The time limit for this bring-up's first AirPlay connection, ended with the stack.
+    pub fn set_first_tcp(&self, watchdog: Arc<FirstTcpWatchdog>) {
+        let kept = {
+            let resources = self.resources.lock();
+            !resources.closed && self.first_tcp.set(watchdog.clone()).is_ok()
+        };
+        if !kept {
+            watchdog.terminate();
+        }
+    }
+
+    pub fn first_tcp(&self) -> Option<&Arc<FirstTcpWatchdog>> {
+        self.first_tcp.get()
+    }
+
     /// The Bluetooth bootstrap's iAP2 session, which a completed handoff closes.
     pub fn set_bootstrap(&self, resource: ResourceId) {
         *self.bootstrap.lock() = Some(resource);
@@ -204,6 +222,9 @@ impl BringUpStack {
             self.closed.store(true, Ordering::Release);
             std::mem::take(&mut resources.owned)
         };
+        if let Some(watchdog) = self.first_tcp() {
+            watchdog.terminate();
+        }
         for owned in owned.into_iter().rev() {
             (owned.close)();
         }
@@ -269,12 +290,18 @@ fn is_bluetooth_handoff_command(command_type: &str) -> bool {
 
 impl AirPlaySessionListener for BringUpSessions {
     fn on_tcp_accepted(&self, event: &AirPlayTcpAccepted) {
+        if let Some(watchdog) = self.stack.first_tcp() {
+            watchdog.accepted(event);
+        }
         self.listener.on_tcp_accepted(event);
     }
 
     fn on_session_active(&self, session: &Arc<AirPlaySession>) {
         if self.stack.closed() {
             return;
+        }
+        if let Some(watchdog) = self.stack.first_tcp() {
+            watchdog.session_established();
         }
         self.stack.add_active(session.id());
         self.stack.joined.store(true, Ordering::Release);
@@ -308,6 +335,9 @@ impl AirPlaySessionListener for BringUpSessions {
     }
 
     fn on_transport_error(&self, message: &str) {
+        if let Some(watchdog) = self.stack.first_tcp() {
+            watchdog.terminate();
+        }
         self.listener.on_transport_error(message);
     }
 
@@ -364,7 +394,10 @@ impl AirPlaySessionListener for BringUpSessions {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use cars_airplay::AirPlayListenerIdentity;
+
     use super::*;
+    use crate::wired::start_watchdog::{CancelTimer, Schedule, TimerAction};
 
     fn stack() -> Arc<BringUpStack> {
         BringUpStack::new(Arc::new(|| Err(SessionError::IllegalState("no parts".to_owned()))))
@@ -455,6 +488,82 @@ mod tests {
         stack.on_tunnel_ready(&cars_core::no_diag());
         assert!(!stack.tunnel_ready());
         assert!(!stack.joined());
+    }
+
+    struct NoListener;
+    impl AirPlaySessionListener for NoListener {}
+
+    fn watchdog(cancels: &Arc<AtomicUsize>) -> Arc<FirstTcpWatchdog> {
+        let cancels = cancels.clone();
+        let schedule: Schedule = Arc::new(move |_delay, _action: TimerAction| -> CancelTimer {
+            let cancels = cancels.clone();
+            Box::new(move || {
+                cancels.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        FirstTcpWatchdog::new(AirPlayListenerIdentity::new(1), schedule, Arc::new(|| {}))
+    }
+
+    fn sessions(stack: &Arc<BringUpStack>) -> BringUpSessions {
+        let log = cars_core::no_diag();
+        BringUpSessions::new(
+            stack.clone(),
+            Arc::new(NoListener),
+            Arc::new(AudioDuckCommands::new(None, log.clone())),
+            Arc::new(CarPlayLinks::new(Arc::new(|_| {}), Arc::new(|_| {}))),
+            Arc::new(|| true),
+            Arc::new(|| {}),
+            log,
+        )
+    }
+
+    #[test]
+    fn closing_the_stack_ends_its_first_connection_limit() {
+        let stack = stack();
+        let limit = watchdog(&Arc::new(AtomicUsize::new(0)));
+        stack.set_first_tcp(limit.clone());
+        assert!(!limit.is_terminated());
+
+        stack.close();
+
+        assert!(limit.is_terminated());
+        let late = watchdog(&Arc::new(AtomicUsize::new(0)));
+        stack.set_first_tcp(late.clone());
+        assert!(late.is_terminated());
+    }
+
+    #[test]
+    fn an_iphone_connection_lifts_the_limit_and_a_transport_error_ends_it() {
+        let stack = stack();
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let limit = watchdog(&cancels);
+        stack.set_first_tcp(limit.clone());
+        let sessions = sessions(&stack);
+        limit.start_session_sent(cars_core::time::nano_time());
+
+        sessions.on_tcp_accepted(&AirPlayTcpAccepted {
+            listener: AirPlayListenerIdentity::new(1),
+            internal: false,
+            accepted_at_nanos: 1,
+        });
+        assert_eq!(cancels.load(Ordering::SeqCst), 0);
+        sessions.on_tcp_accepted(&AirPlayTcpAccepted {
+            listener: limit.listener,
+            internal: true,
+            accepted_at_nanos: 1,
+        });
+        assert_eq!(cancels.load(Ordering::SeqCst), 0);
+        sessions.on_tcp_accepted(&AirPlayTcpAccepted {
+            listener: limit.listener,
+            internal: false,
+            accepted_at_nanos: 1,
+        });
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        assert!(!limit.is_terminated());
+
+        sessions.on_transport_error("reset");
+
+        assert!(limit.is_terminated());
     }
 
     #[test]
