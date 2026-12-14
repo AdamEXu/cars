@@ -20,6 +20,7 @@ use cars_iap2::{
     Iap2Session, Iap2StartSessionSent, Iap2WirelessCarPlayEndpoint, Iap2WirelessControlClient,
     Iap2WirelessIdentification, Iap2WirelessLinkRole, WirelessControlArgs,
 };
+use cars_platform::OnPairingPrompt;
 use crossbeam_channel::RecvTimeoutError;
 use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 
@@ -462,7 +463,7 @@ impl WirelessBootstrap {
         if !stack.closed() {
             self.status(LinkStatus::CallingPhone);
         }
-        let rfcomm = parts.connect_iphone(&now)?;
+        let rfcomm = parts.connect_iphone(&now, self.pairing_prompts(stack))?;
         let closer = rfcomm.clone();
         let rfcomm_resource = stack.own(move || closer.close())?;
         let known = (self.carplay.iphone_known)();
@@ -598,6 +599,19 @@ impl WirelessBootstrap {
                 media.clone(),
                 Arc::new(OsRandom),
             )
+        })
+    }
+
+    /// A stack stopped meanwhile says nothing more, as with its other statuses.
+    fn pairing_prompts(&self, stack: &Arc<BringUpStack>) -> OnPairingPrompt {
+        let bootstrap = self.this.clone();
+        let stack = Arc::downgrade(stack);
+        Arc::new(move |prompt| {
+            if let (Some(bootstrap), Some(stack)) = (bootstrap.upgrade(), stack.upgrade())
+                && !stack.closed()
+            {
+                bootstrap.status(LinkStatus::BluetoothPairing(prompt));
+            }
         })
     }
 

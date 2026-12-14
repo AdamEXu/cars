@@ -12,7 +12,7 @@ use cars_iap2::{
 use cars_mfi::MfiAuthenticator;
 use cars_platform::bluetooth::duplex::to_duplex_stream;
 use cars_platform::bluetooth::select::iphone_candidates;
-use cars_platform::{Bluetooth, Mdns, PcNetwork};
+use cars_platform::{Bluetooth, Mdns, OnPairingPrompt, PcNetwork};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
@@ -40,8 +40,13 @@ pub trait WirelessParts: Send + Sync {
         identity: &AirPlayIdentity,
         addresses: &[ScopedAddress],
     ) -> Result<Box<dyn Closeable>, SessionError>;
-    /// The iPhone this bring-up's reading of the settings (`now`) names, or else the paired one that answers.
-    fn connect_iphone(&self, now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError>;
+    /// The iPhone this bring-up's reading of the settings (`now`) names, or else the paired one that answers;
+    /// `on_prompt` hears what the user is to do on it should the PC have to pair with it first.
+    fn connect_iphone(
+        &self,
+        now: &SessionConfig,
+        on_prompt: OnPairingPrompt,
+    ) -> Result<Arc<dyn DuplexStream>, SessionError>;
     fn control(
         &self,
         session: Arc<dyn CsmSession>,
@@ -59,6 +64,7 @@ pub fn open_iphone_link(
     configured_address: Option<&str>,
     last: &LastIphone,
     log: &Diag,
+    on_prompt: &OnPairingPrompt,
 ) -> Result<Arc<dyn DuplexStream>, SessionError> {
     let mut candidates = iphone_candidates(&bluetooth.paired_devices()?, configured_address)
         .map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
@@ -68,7 +74,7 @@ pub fn open_iphone_link(
     let mut failures = Vec::new();
     for iphone in &candidates {
         log(&format!("RFCOMM connecting to {} {}", iphone.name, iphone.address));
-        match bluetooth.connect_rfcomm(&iphone.address, IAP2_IPHONE_UUID) {
+        match bluetooth.connect_rfcomm(&iphone.address, IAP2_IPHONE_UUID, on_prompt.clone()) {
             Ok(link) => {
                 *last.lock() = Some(iphone.address.clone());
                 return Ok(to_duplex_stream(link, log.clone())?);
@@ -181,12 +187,17 @@ impl WirelessParts for DesktopParts {
         Ok(Box::new(bonjour))
     }
 
-    fn connect_iphone(&self, now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError> {
+    fn connect_iphone(
+        &self,
+        now: &SessionConfig,
+        on_prompt: OnPairingPrompt,
+    ) -> Result<Arc<dyn DuplexStream>, SessionError> {
         open_iphone_link(
             self.bluetooth.as_ref(),
             now.iphone_bluetooth_address.as_deref(),
             &self.last_iphone,
             &self.log,
+            &on_prompt,
         )
     }
 
@@ -224,7 +235,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use cars_airplay::PairingStore;
-    use cars_platform::{MdnsEvent, MdnsService, NicSnapshot, PairedDevice, RfcommLink};
+    use cars_platform::{MdnsEvent, MdnsService, NicSnapshot, PairedDevice, PairingPrompt, RfcommLink};
     use parking_lot::{Condvar, Mutex};
 
     use super::*;
@@ -285,6 +296,11 @@ mod tests {
         link: Arc<FakeRfcommLink>,
         connected: Mutex<Vec<(String, Uuid)>>,
         out_of_range: Vec<String>,
+        prompts: Vec<PairingPrompt>,
+    }
+
+    fn no_prompts() -> OnPairingPrompt {
+        Arc::new(|_| {})
     }
 
     impl Bluetooth for FakeBluetooth {
@@ -296,8 +312,16 @@ mod tests {
             Ok(self.paired.clone())
         }
 
-        fn connect_rfcomm(&self, address: &str, service: Uuid) -> std::io::Result<Box<dyn RfcommLink>> {
+        fn connect_rfcomm(
+            &self,
+            address: &str,
+            service: Uuid,
+            on_prompt: OnPairingPrompt,
+        ) -> std::io::Result<Box<dyn RfcommLink>> {
             self.connected.lock().push((address.to_owned(), service));
+            for prompt in &self.prompts {
+                on_prompt(*prompt);
+            }
             if self.out_of_range.iter().any(|away| away == address) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -349,6 +373,7 @@ mod tests {
             link: Arc::new(FakeRfcommLink::default()),
             connected: Mutex::new(Vec::new()),
             out_of_range: Vec::new(),
+            prompts: Vec::new(),
         }
     }
 
@@ -388,12 +413,44 @@ mod tests {
     #[test]
     fn the_iphone_link_opens_the_iap2_service_on_the_paired_phone() {
         let bluetooth = bluetooth();
-        open_iphone_link(&bluetooth, None, &LastIphone::default(), &cars_core::no_diag())
-            .unwrap()
-            .close();
+        open_iphone_link(
+            &bluetooth,
+            None,
+            &LastIphone::default(),
+            &cars_core::no_diag(),
+            &no_prompts(),
+        )
+        .unwrap()
+        .close();
         assert_eq!(
             *bluetooth.connected.lock(),
             vec![("AA:BB:CC:DD:EE:01".to_owned(), IAP2_IPHONE_UUID)]
+        );
+    }
+
+    #[test]
+    fn the_pairing_prompts_of_the_call_reach_the_bring_up() {
+        let bluetooth = FakeBluetooth {
+            prompts: vec![PairingPrompt::Unlock, PairingPrompt::ConfirmCode(892_734)],
+            ..bluetooth()
+        };
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let on_prompt: OnPairingPrompt = {
+            let heard = heard.clone();
+            Arc::new(move |prompt| heard.lock().push(prompt))
+        };
+        open_iphone_link(
+            &bluetooth,
+            None,
+            &LastIphone::default(),
+            &cars_core::no_diag(),
+            &on_prompt,
+        )
+        .unwrap()
+        .close();
+        assert_eq!(
+            *heard.lock(),
+            [PairingPrompt::Unlock, PairingPrompt::ConfirmCode(892_734)]
         );
     }
 
@@ -405,6 +462,7 @@ mod tests {
             Some("aa:bb:cc:dd:ee:02"),
             &LastIphone::default(),
             &cars_core::no_diag(),
+            &no_prompts(),
         )
         .unwrap()
         .close();
@@ -439,13 +497,13 @@ mod tests {
     fn with_several_paired_iphones_the_one_in_range_is_called_and_remembered() {
         let bluetooth = two_iphones_of_one_name(&["AA:BB:CC:DD:EE:02"]);
         let last = LastIphone::default();
-        open_iphone_link(&bluetooth, None, &last, &cars_core::no_diag())
+        open_iphone_link(&bluetooth, None, &last, &cars_core::no_diag(), &no_prompts())
             .unwrap()
             .close();
         assert_eq!(called(&bluetooth), ["AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:01"]);
         assert_eq!(last.lock().as_deref(), Some("AA:BB:CC:DD:EE:01"));
 
-        open_iphone_link(&bluetooth, None, &last, &cars_core::no_diag())
+        open_iphone_link(&bluetooth, None, &last, &cars_core::no_diag(), &no_prompts())
             .unwrap()
             .close();
         assert_eq!(called(&bluetooth), ["AA:BB:CC:DD:EE:01"]);
@@ -454,9 +512,15 @@ mod tests {
     #[test]
     fn when_no_paired_iphone_answers_the_error_lists_them_and_names_the_setting() {
         let bluetooth = two_iphones_of_one_name(&["AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:01"]);
-        let error = open_iphone_link(&bluetooth, None, &LastIphone::default(), &cars_core::no_diag())
-            .err()
-            .unwrap();
+        let error = open_iphone_link(
+            &bluetooth,
+            None,
+            &LastIphone::default(),
+            &cars_core::no_diag(),
+            &no_prompts(),
+        )
+        .err()
+        .unwrap();
         assert_eq!(
             error.to_string(),
             "None of the paired phones answered over Bluetooth (Jane's iPhone AA:BB:CC:DD:EE:02: baseband connection \
@@ -478,7 +542,7 @@ mod tests {
         );
         let mut now = config();
         now.iphone_bluetooth_address = Some("aa:bb:cc:dd:ee:01".to_owned());
-        parts.connect_iphone(&now).unwrap().close();
+        parts.connect_iphone(&now, no_prompts()).unwrap().close();
         assert_eq!(parts.last_iphone.lock().as_deref(), Some("AA:BB:CC:DD:EE:01"));
     }
 
@@ -486,7 +550,14 @@ mod tests {
     fn the_iphone_stream_carries_the_links_bytes_and_closes_it() {
         let bluetooth = bluetooth();
         let link = bluetooth.link.clone();
-        let stream = open_iphone_link(&bluetooth, None, &LastIphone::default(), &cars_core::no_diag()).unwrap();
+        let stream = open_iphone_link(
+            &bluetooth,
+            None,
+            &LastIphone::default(),
+            &cars_core::no_diag(),
+            &no_prompts(),
+        )
+        .unwrap();
         stream.send(&[1, 2, 3]).unwrap();
         assert_eq!(*link.output.lock(), vec![1, 2, 3]);
         link.receive(&[4, 5]);

@@ -15,7 +15,7 @@ use futures_core::Stream as _;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-use super::{Bluetooth, PairedDevice, RfcommLink};
+use super::{Bluetooth, OnPairingPrompt, PairedDevice, RfcommLink};
 
 const CONNECT_TIMEOUT_MILLIS: u64 = 30_000;
 const SDP_TIMEOUT_MILLIS: u64 = 10_000;
@@ -156,7 +156,12 @@ impl Bluetooth for BluezBluetooth {
         })
     }
 
-    fn connect_rfcomm(&self, address: &str, service: Uuid) -> io::Result<Box<dyn RfcommLink>> {
+    fn connect_rfcomm(
+        &self,
+        address: &str,
+        service: Uuid,
+        _on_prompt: OnPairingPrompt,
+    ) -> io::Result<Box<dyn RfcommLink>> {
         let (link, route) = self.connect_rfcomm_with_route(address, service)?;
         tracing::info!("RFCOMM to {service} on {address} connected via {route:?}");
         Ok(link)

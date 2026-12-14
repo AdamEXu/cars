@@ -17,6 +17,7 @@ use std::sync::Arc;
 use cars_airplay::{AirPlayIcon, AirPlayIdentity, PairingStore};
 use cars_iap2::Iap2WirelessSecurity;
 
+pub use cars_platform::PairingPrompt;
 pub use network::hotspot::{WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager};
 pub use phone::{
     CallKey, KnobInput, LinkStatus, MediaKey, PhoneConnection, PhoneControl, PhoneLink, ScreenSpec, TouchPoint,

@@ -23,7 +23,7 @@ use objc2_io_bluetooth::{
 use parking_lot::{Condvar, Mutex};
 use uuid::Uuid;
 
-use super::{Bluetooth, PairedDevice, RfcommLink};
+use super::{Bluetooth, OnPairingPrompt, PairedDevice, PairingPrompt, RfcommLink};
 
 type IOReturn = std::ffi::c_int;
 
@@ -59,7 +59,12 @@ impl Bluetooth for MacBluetooth {
         self.worker.call(QUERY_TIMEOUT, Command::PairedDevices)
     }
 
-    fn connect_rfcomm(&self, address: &str, service: Uuid) -> io::Result<Box<dyn RfcommLink>> {
+    fn connect_rfcomm(
+        &self,
+        address: &str,
+        service: Uuid,
+        on_prompt: OnPairingPrompt,
+    ) -> io::Result<Box<dyn RfcommLink>> {
         let parsed = parse_address(address)?;
         check_access(authorization())?;
         let shared = Arc::new(LinkShared::new());
@@ -68,6 +73,7 @@ impl Bluetooth for MacBluetooth {
             address: parsed,
             service,
             shared: link_shared,
+            on_prompt,
             reply,
         })?;
         Ok(Box::new(MacRfcommLink {
@@ -190,6 +196,7 @@ enum Command {
         address: [u8; 6],
         service: Uuid,
         shared: Arc<LinkShared>,
+        on_prompt: OnPairingPrompt,
         reply: Sender<io::Result<u64>>,
     },
     Write {
@@ -493,9 +500,10 @@ fn handle(command: Command, links: &mut HashMap<u64, OpenLink>, next_id: &mut u6
             address,
             service,
             shared,
+            on_prompt,
             reply,
         } => {
-            let result = connect(address, service, shared).map(|link| {
+            let result = connect(address, service, shared, on_prompt).map(|link| {
                 let id = *next_id;
                 *next_id = next_id.wrapping_add(1);
                 links.insert(id, link);
@@ -578,7 +586,12 @@ fn device_address(device: &IOBluetoothDevice) -> Option<[u8; 6]> {
     parse_address(&text?.to_string()).ok()
 }
 
-fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Result<OpenLink> {
+fn connect(
+    address: [u8; 6],
+    service: Uuid,
+    shared: Arc<LinkShared>,
+    on_prompt: OnPairingPrompt,
+) -> io::Result<OpenLink> {
     let label = format_address(&address);
     let raw = BluetoothDeviceAddress { data: address };
     // SAFETY: `raw` lives across the call.
@@ -595,7 +608,7 @@ fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Resu
             ensure_baseband(&device, &label, &opened_connection)
                 .and_then(|()| open_channel(&device, &label, service, &delegate, &opened_connection))
         },
-        || pair(&device, &label),
+        || pair(&device, &label, &on_prompt),
     );
     let opened_connection = opened_connection.get();
     match result {
@@ -729,8 +742,9 @@ fn unpaired_error(refused: &io::Error, pair_error: io::Error) -> io::Error {
     )
 }
 
-fn pair(device: &IOBluetoothDevice, label: &str) -> io::Result<()> {
-    let delegate = PairingDelegate::new(label.to_string());
+fn pair(device: &IOBluetoothDevice, label: &str, on_prompt: &OnPairingPrompt) -> io::Result<()> {
+    on_prompt(PairingPrompt::Unlock);
+    let delegate = PairingDelegate::new(label.to_string(), on_prompt.clone());
     // Started on the main thread like the SDP query, whose answer IOBluetooth delivers on the main run loop.
     // SAFETY: the delegate implements startPairing:, and performSelectorOnMainThread retains it and the device until
     // it has run.
@@ -1073,6 +1087,7 @@ impl RfcommDelegate {
 
 struct PairingIvars {
     label: String,
+    on_prompt: OnPairingPrompt,
     pairing: Mutex<Option<Retained<IOBluetoothDevicePair>>>,
     outcome: Mutex<Option<IOReturn>>,
     asked_iphone: AtomicBool,
@@ -1099,6 +1114,7 @@ define_class!(
                 "Bluetooth pairing with {}: tap Pair on the iPhone if it shows the code {numeric_value:06}",
                 self.ivars().label
             );
+            (self.ivars().on_prompt)(PairingPrompt::ConfirmCode(numeric_value));
             if let Some(sender) = sender {
                 // SAFETY: the sender is the IOBluetoothDevicePair that asked, which answers replyUserConfirmation:.
                 let _: () = unsafe { msg_send![sender, replyUserConfirmation: true] };
@@ -1112,6 +1128,7 @@ define_class!(
                 "Bluetooth pairing with {}: type {passkey:06} on the iPhone",
                 self.ivars().label
             );
+            (self.ivars().on_prompt)(PairingPrompt::EnterCode(passkey));
         }
 
         #[unsafe(method(devicePairingFinished:error:))]
@@ -1165,9 +1182,10 @@ define_class!(
 );
 
 impl PairingDelegate {
-    fn new(label: String) -> Retained<Self> {
+    fn new(label: String, on_prompt: OnPairingPrompt) -> Retained<Self> {
         let this = Self::alloc().set_ivars(PairingIvars {
             label,
+            on_prompt,
             pairing: Mutex::new(None),
             outcome: Mutex::new(None),
             asked_iphone: AtomicBool::new(false),
@@ -1831,8 +1849,13 @@ mod tests {
     );
 
     #[test]
-    fn the_pairing_delegate_confirms_the_numeric_comparison_on_the_mac() {
-        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
+    fn the_pairing_delegate_confirms_the_numeric_comparison_on_the_mac_and_passes_the_codes_on() {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let heard = prompts.clone();
+        let delegate = PairingDelegate::new(
+            "AA:BB:CC:DD:EE:FF".into(),
+            Arc::new(move |prompt| heard.lock().push(prompt)),
+        );
         let sender = FakeDevicePair::alloc().set_ivars(Mutex::new(None));
         // SAFETY: NSObject's init on a freshly allocated instance.
         let sender: Retained<FakeDevicePair> = unsafe { msg_send![super(sender), init] };
@@ -1848,6 +1871,18 @@ mod tests {
         };
         assert_eq!(*sender.ivars().lock(), Some(true));
         assert!(delegate.ivars().asked_iphone.load(Ordering::Acquire));
+        // SAFETY: the selector takes an object and a UInt32, as sent.
+        let _: () = unsafe {
+            msg_send![
+                &*delegate,
+                devicePairingUserPasskeyNotification: Option::<&AnyObject>::None,
+                passkey: 4_321_u32
+            ]
+        };
+        assert_eq!(
+            *prompts.lock(),
+            [PairingPrompt::ConfirmCode(123_456), PairingPrompt::EnterCode(4_321)]
+        );
     }
 
     #[test]
@@ -1903,7 +1938,7 @@ mod tests {
 
     #[test]
     fn the_pairing_delegate_reports_how_pairing_finished() {
-        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
+        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into(), Arc::new(|_| {}));
         assert_eq!(wait_for_status(&delegate.ivars().outcome, Duration::ZERO), None);
         // SAFETY: the selector takes an object and an IOReturn, as sent.
         let _: () = unsafe {
@@ -1945,7 +1980,7 @@ mod tests {
         let bluetooth = MacBluetooth {
             worker: Worker::start().unwrap(),
         };
-        let Err(error) = bluetooth.connect_rfcomm("not-an-address", IAP2_UUID) else {
+        let Err(error) = bluetooth.connect_rfcomm("not-an-address", IAP2_UUID, Arc::new(|_| {})) else {
             panic!("a malformed address was accepted");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -2008,10 +2043,11 @@ mod tests {
                 .expect("no paired device named iPhone"),
         };
         println!("connecting to {address} service {IAP2_UUID}");
-        let link = match bluetooth.connect_rfcomm(&address, IAP2_UUID) {
-            Ok(link) => link,
-            Err(error) => panic!("connect_rfcomm failed ({:?}): {error}", error.kind()),
-        };
+        let link =
+            match bluetooth.connect_rfcomm(&address, IAP2_UUID, Arc::new(|prompt| println!("pairing: {prompt:?}"))) {
+                Ok(link) => link,
+                Err(error) => panic!("connect_rfcomm failed ({:?}): {error}", error.kind()),
+            };
         let link: Arc<dyn RfcommLink> = Arc::from(link);
         let detect = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
         link.write_all(&detect).unwrap();

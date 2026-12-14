@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use cars_core::Closeable;
 
-pub use bluetooth::{Bluetooth, PairedDevice, RfcommLink};
+pub use bluetooth::{Bluetooth, OnPairingPrompt, PairedDevice, PairingPrompt, RfcommLink};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MdnsService {

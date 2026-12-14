@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use cars_airplay::{AirPlayConfig, AudioStreamId, MediaSink};
 use cars_core::DuplexStream;
 use cars_iap2::{Iap2ArtworkTransfer, Iap2Frame, Iap2LocationProvider};
+use cars_platform::PairingPrompt;
 use cars_plist::{Dict, Value, bplist, dict};
 use parking_lot::Mutex;
 
@@ -147,6 +148,27 @@ fn the_bring_up_reports_its_progress() {
 
     assert_eq!(harness.status(), Some(LinkStatus::Starting));
     assert_eq!(harness.status(), Some(LinkStatus::CallingPhone));
+    assert_eq!(harness.status(), Some(LinkStatus::Joining { known_phone: false }));
+}
+
+#[test]
+fn the_bring_up_passes_on_what_pairing_asks_of_the_user() {
+    let harness = Harness::with(HarnessOptions {
+        pairing_prompts: vec![PairingPrompt::Unlock, PairingPrompt::ConfirmCode(892_734)],
+        ..HarnessOptions::default()
+    });
+    harness.next_port();
+
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+    assert_eq!(harness.status(), Some(LinkStatus::CallingPhone));
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::BluetoothPairing(PairingPrompt::Unlock))
+    );
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(892_734)))
+    );
     assert_eq!(harness.status(), Some(LinkStatus::Joining { known_phone: false }));
 }
 

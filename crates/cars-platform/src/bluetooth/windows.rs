@@ -19,7 +19,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::core::GUID;
 
-use super::{Bluetooth, PairedDevice, RfcommLink};
+use super::{Bluetooth, OnPairingPrompt, PairedDevice, RfcommLink};
 
 const RADIO_PARAMS_SIZE: u32 = size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32;
 const RADIO_INFO_SIZE: u32 = size_of::<BLUETOOTH_RADIO_INFO>() as u32;
@@ -104,7 +104,12 @@ impl Bluetooth for WindowsBluetooth {
         Ok(devices)
     }
 
-    fn connect_rfcomm(&self, address: &str, service: uuid::Uuid) -> io::Result<Box<dyn RfcommLink>> {
+    fn connect_rfcomm(
+        &self,
+        address: &str,
+        service: uuid::Uuid,
+        _on_prompt: OnPairingPrompt,
+    ) -> io::Result<Box<dyn RfcommLink>> {
         let bt_addr = parse_address(address)?;
         start_winsock()?;
         // SAFETY: Winsock is started; socket takes no pointers.
