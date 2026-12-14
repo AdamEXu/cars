@@ -6,6 +6,7 @@ mod cli;
 mod config;
 #[allow(dead_code)]
 mod input;
+mod instance;
 mod logging;
 mod screenshot;
 mod stores;

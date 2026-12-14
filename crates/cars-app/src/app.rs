@@ -39,6 +39,7 @@ use crate::cli::{self, Cli, Command, DeviceSources, ScreenOverrides};
 use crate::config::{AudioConfig, Config, NightMode, Transport};
 use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyControls, Knob, KnobOwners, Modifiers};
 use crate::input::touch_queue::TouchQueue;
+use crate::instance::{Acquired, InstanceLock};
 use crate::logging::{self, LogFile};
 use crate::screenshot;
 use crate::stores;
@@ -52,6 +53,7 @@ const NOT_CONNECTED: &str = "Not connected";
 const IPHONE_JOIN_MILLIS: u64 = 30_000;
 const CLOSE_BUDGET: Duration = Duration::from_secs(3);
 const INTERRUPTED_EXIT: i32 = 130;
+const PREVIOUS_RUN_WAIT: Duration = Duration::from_secs(10);
 const SENDER_FLUSH: Duration = Duration::from_secs(1);
 const THEME_POLL: Duration = Duration::from_secs(5);
 const CABLE_POLL: Duration = Duration::from_secs(2);
@@ -103,6 +105,7 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     }
     tracing::info!("cars {}", env!("CARGO_PKG_VERSION"));
     tracing::info!("settings and keys: {}", config_dir.display());
+    let _instance = claim_instance(&instance_lock_dir(&config_dir)?, PREVIOUS_RUN_WAIT)?;
     let mut config = Config::load_or_create(&config_path)?;
     config.transport = cli.transport_or(config.transport);
     let screen_overrides = cli.screen_overrides();
@@ -257,6 +260,30 @@ impl Interrupts {
         }
         *leaving = Leaving::WindowClosed;
         true
+    }
+}
+
+/// The default config folder even under `--config`: the iPhone a run takes is the machine's, not the folder's.
+fn instance_lock_dir(config_dir: &Path) -> anyhow::Result<PathBuf> {
+    let dir = crate::config::default_config_dir().unwrap_or_else(|| config_dir.to_owned());
+    stores::create_private_dir(&dir).with_context(|| format!("{} could not be created", dir.display()))?;
+    Ok(dir)
+}
+
+fn claim_instance(dir: &Path, wait: Duration) -> anyhow::Result<InstanceLock> {
+    let acquired = InstanceLock::acquire(dir, wait, || {
+        tracing::info!(
+            "another cars is running or still closing; waiting up to {} s for it",
+            wait.as_secs()
+        );
+    })
+    .with_context(|| format!("{} could not be locked", dir.join(crate::instance::LOCK_FILE).display()))?;
+    match acquired {
+        Acquired::Held(lock) => Ok(lock),
+        Acquired::Busy(path) => anyhow::bail!(
+            "cars is already running (it holds {}); close it before starting another",
+            path.display()
+        ),
     }
 }
 
@@ -2782,5 +2809,23 @@ mod tests {
             Some(TransportPlan::Wireless)
         );
         assert_eq!(plan(Transport::Wireless, &without_wifi, true), None);
+    }
+
+    #[test]
+    fn a_second_run_is_refused_while_another_holds_the_instance_lock() {
+        let dir = TempDir::new();
+        let _running = claim_instance(dir.path(), Duration::ZERO).unwrap();
+        let error = claim_instance(dir.path(), Duration::from_millis(250))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already running"), "{error}");
+        assert!(error.contains(crate::instance::LOCK_FILE), "{error}");
+    }
+
+    #[test]
+    fn a_run_takes_the_instance_lock_once_the_previous_one_has_ended() {
+        let dir = TempDir::new();
+        drop(claim_instance(dir.path(), Duration::ZERO).unwrap());
+        claim_instance(dir.path(), Duration::ZERO).unwrap();
     }
 }
