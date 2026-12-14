@@ -193,23 +193,34 @@ impl AirPlaySession {
         };
         let write_key = hkdf_sha512(&shared, EVENTS_SALT, EVENTS_WRITE_KEY_INFO, 32);
         let read_key = hkdf_sha512(&shared, EVENTS_SALT, EVENTS_READ_KEY_INFO, 32);
-        let sent = {
+        let flushed = {
             let guard = self.event.lock();
             if self.closed.load(Ordering::Acquire) {
                 None
             } else {
-                {
+                let night = {
                     let mut state = guard.borrow_mut();
                     state.socket = Some(socket.clone());
                     state.cipher = Some(ControlCipher::new(read_key, write_key));
-                }
-                Some(self.send_pending_night_mode_locked(&guard))
+                    state.pending_night_mode
+                };
+                Some((night, self.send_pending_night_mode_locked(&guard)))
             }
         };
-        let Some(sent) = sent else {
+        let Some((night, sent)) = flushed else {
             socket.shutdown();
             return Ok(());
         };
+        if let Some(night) = night {
+            self.debug_log(
+                &format!(
+                    "airplay queued night mode {} sent={} as the event channel opened",
+                    if night { "dark" } else { "light" },
+                    sent == EventSend::Sent
+                ),
+                true,
+            );
+        }
         self.finish_event_send(sent);
         if self.closed.load(Ordering::Acquire) {
             return Ok(());

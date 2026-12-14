@@ -1168,6 +1168,40 @@ mod loopback {
     }
 
     #[test]
+    fn a_night_mode_set_before_the_event_channel_opens_is_sent_and_logged_once_it_does() {
+        let mut fixture = paired();
+        let response = setup_session(&mut fixture, true);
+        assert!(!fixture.session.set_night_mode(true));
+        assert!(!fixture.session.set_night_mode(false));
+
+        let mut event = event_wire(&fixture, port(&response, "eventPort"));
+        let command = event.receive();
+        assert_eq!(command.path, "/command");
+        let body = bplist::decode(&command.body).unwrap();
+        assert_eq!(body.get("type").and_then(Value::as_str), Some("setNightMode"));
+        assert_eq!(
+            body.get("params")
+                .and_then(|params| params.get("nightMode"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(wait_until(2_000, || fixture.recorder.logged(
+            "airplay queued night mode light sent=true as the event channel opened"
+        )));
+
+        assert!(fixture.session.set_night_mode(true));
+        let body = bplist::decode(&event.receive().body).unwrap();
+        assert_eq!(
+            body.get("params")
+                .and_then(|params| params.get("nightMode"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        fixture.session.close();
+        assert!(wait_until(500, || fixture.session.threads_finished()));
+    }
+
+    #[test]
     fn a_repeated_session_setup_leaves_the_existing_event_channel_open() {
         let mut fixture = paired();
         let first = setup_session(&mut fixture, true);
