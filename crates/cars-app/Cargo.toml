@@ -33,6 +33,9 @@ tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+
 [dev-dependencies]
 cars-testkit.workspace = true
 
