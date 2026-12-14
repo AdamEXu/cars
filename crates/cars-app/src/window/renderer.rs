@@ -11,7 +11,7 @@ use anyhow::{Context as _, anyhow, bail};
 use cars_media::{ColorSpace, PixelFormat, VideoFrame};
 use winit::window::Window;
 
-use super::input::letterbox;
+use super::input::{content_area, letterbox};
 
 const MODE_I420: u32 = 0;
 const MODE_NV12: u32 = 1;
@@ -336,8 +336,9 @@ impl Renderer {
         Ok(())
     }
 
-    /// Draws one frame: the picture, or the placeholder at `placeholder`'s shape, letterboxed on black.
-    pub fn render(&mut self, placeholder: (u32, u32)) {
+    /// Draws one frame: the picture, or the placeholder at `placeholder`'s shape, letterboxed on black below the
+    /// surface's top `top` pixels.
+    pub fn render(&mut self, placeholder: (u32, u32), top: u32) {
         if !self.configured {
             return;
         }
@@ -389,12 +390,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some(rect) = letterbox(self.surface_size(), picture) {
+            let content = content_area(self.surface_size(), top);
+            if let Some(rect) = letterbox(content.size, picture) {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.set_viewport(
                     rect.x as f32,
-                    rect.y as f32,
+                    (rect.y + content.top) as f32,
                     rect.width as f32,
                     rect.height as f32,
                     0.0,

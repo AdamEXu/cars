@@ -18,14 +18,16 @@ use cars_media::{ScreenKind, VideoFrame, VideoOutput};
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 pub use fonts::SystemFonts;
-use input::{InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator};
+use input::{
+    ContentArea, InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator, content_area,
+};
 use media_keys::MediaKeys;
 use renderer::Renderer;
 
@@ -181,6 +183,7 @@ struct App {
     shared: Arc<Shared>,
     fonts: SystemFonts,
     accessory: bool,
+    band: f64,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     media_keys: Option<MediaKeys>,
@@ -207,6 +210,7 @@ impl App {
             shared,
             fonts,
             accessory,
+            band: 0.0,
             window: None,
             renderer: None,
             media_keys: None,
@@ -230,7 +234,9 @@ impl App {
                 let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
                 (size.width, size.height)
             });
-        let attributes = window_attributes(&self.config, monitor, self.fonts.is_loaded());
+        let plain = !self.fonts.is_loaded();
+        self.band = if plain { title_bar_height() } else { 0.0 };
+        let attributes = window_attributes(&self.config, monitor, plain.then_some(self.band));
         let window = Arc::new(event_loop.create_window(attributes)?);
         self.renderer = Some(Renderer::new(window.clone())?);
         window.request_redraw();
@@ -240,13 +246,25 @@ impl App {
     }
 
     fn fonts_loaded(&mut self) {
+        let band = self.band_pixels();
         if let Some(window) = &self.window
             && !window.is_decorated()
         {
-            let size = window.inner_size();
+            let frame = window
+                .fullscreen()
+                .is_none()
+                .then(|| (window.outer_position(), window.inner_size()));
             window.set_decorations(true);
             window.set_title(&self.config.title);
-            let _ = window.request_inner_size(size);
+            // AppKit keeps the content size when the title bar is added and grows the frame upwards; giving the band
+            // back puts the frame where it was, with the title bar over the band and the picture unmoved.
+            if let Some((position, size)) = frame {
+                let _ = window.request_inner_size(PhysicalSize::new(size.width, size.height.saturating_sub(band)));
+                if let Ok(position) = position {
+                    window.set_outer_position(position);
+                }
+            }
+            window.request_redraw();
         }
         if mem::take(&mut self.accessory) {
             #[cfg(target_os = "macos")]
@@ -254,16 +272,33 @@ impl App {
         }
     }
 
-    fn surface_and_picture(&self) -> Option<((u32, u32), (u32, u32))> {
+    /// The band left blank above the picture, in surface pixels, where the title bar will be once the fonts load.
+    fn band_pixels(&self) -> u32 {
+        match &self.window {
+            Some(window) if !window.is_decorated() && window.fullscreen().is_none() => {
+                (self.band * window.scale_factor()).round() as u32
+            }
+            _ => 0,
+        }
+    }
+
+    fn content_and_picture(&self) -> Option<(ContentArea, (u32, u32))> {
         let renderer = self.renderer.as_ref()?;
         let picture = renderer
             .picture_size()
             .unwrap_or((self.config.width, self.config.height));
-        Some((renderer.surface_size(), picture))
+        Some((content_area(renderer.surface_size(), self.band_pixels()), picture))
+    }
+
+    fn drag_window(&self) {
+        if let Some(window) = &self.window {
+            let _ = window.drag_window();
+        }
     }
 
     fn redraw(&mut self) {
         self.shared.wake_pending.store(false, Ordering::Release);
+        let top = self.band_pixels();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -286,7 +321,7 @@ impl App {
                 }
             }
         }
-        renderer.render((self.config.width, self.config.height));
+        renderer.render((self.config.width, self.config.height), top);
     }
 
     fn toggle_fullscreen(&self) {
@@ -300,16 +335,16 @@ impl App {
     }
 
     fn pointer(&mut self, source: PointerSource, phase: TouchPhase, position: PhysicalPosition<f64>) {
-        let Some((surface, picture)) = self.surface_and_picture() else {
+        let Some((area, picture)) = self.content_and_picture() else {
             return;
         };
         if phase == TouchPhase::Started {
             self.lift_scroll();
         }
-        let at = (position.x, position.y);
+        let at = area.local((position.x, position.y));
         let contact = match phase {
-            TouchPhase::Started => self.pointers.press(source, at, surface, picture),
-            TouchPhase::Moved => self.pointers.moved(source, at, surface, picture),
+            TouchPhase::Started => self.pointers.press(source, at, area.size, picture),
+            TouchPhase::Moved => self.pointers.moved(source, at, area.size, picture),
             TouchPhase::Ended | TouchPhase::Cancelled => self.pointers.release(source),
         };
         if let Some(contact) = contact {
@@ -341,7 +376,7 @@ impl App {
 
     /// The touch channel carries one contact, so a scroll never starts under a held click or touch.
     fn scroll(&mut self, delta: MouseScrollDelta) {
-        let (Some(cursor), Some((surface, picture))) = (self.cursor, self.surface_and_picture()) else {
+        let (Some(cursor), Some((area, picture))) = (self.cursor, self.content_and_picture()) else {
             return;
         };
         if self.pointers.any_held() {
@@ -351,10 +386,13 @@ impl App {
             MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines(f64::from(x), f64::from(y)),
             MouseScrollDelta::PixelDelta(position) => ScrollDelta::Pixels(position.x, position.y),
         };
-        for contact in self
-            .scroll
-            .scroll(delta, (cursor.x, cursor.y), surface, picture, Instant::now())
-        {
+        for contact in self.scroll.scroll(
+            delta,
+            area.local((cursor.x, cursor.y)),
+            area.size,
+            picture,
+            Instant::now(),
+        ) {
             self.emit(InputEvent::Pointer(contact));
         }
     }
@@ -424,7 +462,14 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match (state, self.cursor) {
                 (ElementState::Pressed, Some(position)) => {
-                    self.pointer(PointerSource::Mouse, TouchPhase::Started, position);
+                    let in_band = self
+                        .content_and_picture()
+                        .is_some_and(|(area, _)| area.in_band((position.x, position.y)));
+                    if in_band {
+                        self.drag_window();
+                    } else {
+                        self.pointer(PointerSource::Mouse, TouchPhase::Started, position);
+                    }
                 }
                 (ElementState::Pressed, None) => {}
                 (ElementState::Released, position) => {
@@ -474,28 +519,53 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Until the fonts are loaded the window has no title bar and no title, since AppKit would load the fonts for either
-/// on the main thread before showing anything.
-fn window_attributes(config: &WindowConfig, monitor: Option<(f64, f64)>, fonts_loaded: bool) -> WindowAttributes {
+/// With a `band`, the fonts are still loading: the window has no title bar and no title, since AppKit would load the
+/// fonts for either on the main thread before showing anything, and is taller by the band where the title bar goes
+/// once they load. Adding the title bar keeps the window's frame, so nothing on screen moves.
+fn window_attributes(config: &WindowConfig, monitor: Option<(f64, f64)>, band: Option<f64>) -> WindowAttributes {
+    let mut size = fit_window((config.width, config.height), monitor);
+    size.height += band.unwrap_or(0.0);
     Window::default_attributes()
-        .with_title(if fonts_loaded {
+        .with_title(if band.is_none() {
             config.title.clone()
         } else {
             String::new()
         })
-        .with_decorations(fonts_loaded)
-        .with_inner_size(fit_window((config.width, config.height), monitor))
+        .with_decorations(band.is_none())
+        .with_inner_size(size)
         .with_min_inner_size(LogicalSize::new(160, 96))
         .with_resizable(true)
         .with_fullscreen(config.fullscreen.then_some(Fullscreen::Borderless(None)))
+}
+
+/// The title bar's height in points, which AppKit gives without loading any font.
+fn title_bar_height() -> f64 {
+    #[cfg(target_os = "macos")]
+    return macos_app::title_bar_height();
+    #[cfg(not(target_os = "macos"))]
+    0.0
 }
 
 #[cfg(target_os = "macos")]
 mod macos_app {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     const ACTIVATION_POLICY_REGULAR: isize = 0;
+    const STYLE_TITLED_CLOSABLE_MINIATURIZABLE_RESIZABLE: usize = 1 | 2 | 4 | 8;
+
+    pub(super) fn title_bar_height() -> f64 {
+        let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 480.0));
+        let frame: NSRect = unsafe {
+            msg_send![
+                class!(NSWindow),
+                frameRectForContentRect: content,
+                styleMask: STYLE_TITLED_CLOSABLE_MINIATURIZABLE_RESIZABLE
+            ]
+        };
+        (frame.size.height - content.size.height).max(0.0)
+    }
 
     pub(super) fn show_in_dock_and_menu_bar() {
         unsafe {
@@ -533,13 +603,32 @@ mod tests {
             title: "cars · 1280×720".to_owned(),
             ..WindowConfig::default()
         };
-        let plain = window_attributes(&config, None, false);
+        let plain = window_attributes(&config, None, Some(32.0));
         assert!(!plain.decorations);
         assert!(plain.title.is_empty());
-        let full = window_attributes(&config, None, true);
+        let full = window_attributes(&config, None, None);
         assert!(full.decorations);
         assert_eq!(full.title, config.title);
-        assert_eq!(plain.inner_size, full.inner_size);
+    }
+
+    #[test]
+    fn the_plain_window_leaves_room_above_the_picture_for_the_title_bar() {
+        let config = WindowConfig {
+            width: 1280,
+            height: 720,
+            ..WindowConfig::default()
+        };
+        let plain = window_attributes(&config, None, Some(32.0));
+        let full = window_attributes(&config, None, None);
+        assert_eq!(plain.inner_size, Some(LogicalSize::new(1280.0, 752.0).into()));
+        assert_eq!(full.inner_size, Some(LogicalSize::new(1280.0, 720.0).into()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn appkit_gives_the_title_bar_height() {
+        let height = title_bar_height();
+        assert!((20.0..=60.0).contains(&height), "{height}");
     }
 
     #[test]

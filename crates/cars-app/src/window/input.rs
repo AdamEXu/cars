@@ -52,6 +52,32 @@ pub struct PictureRect {
     pub height: u32,
 }
 
+/// The part of the surface the picture is fitted into: all of it but a band of `top` pixels across its top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentArea {
+    pub top: u32,
+    pub size: (u32, u32),
+}
+
+impl ContentArea {
+    pub fn in_band(&self, position: (f64, f64)) -> bool {
+        position.1 < f64::from(self.top)
+    }
+
+    /// A surface pixel position in the area's own coordinates.
+    pub fn local(&self, position: (f64, f64)) -> (f64, f64) {
+        (position.0, position.1 - f64::from(self.top))
+    }
+}
+
+pub fn content_area(surface: (u32, u32), top: u32) -> ContentArea {
+    let top = top.min(surface.1);
+    ContentArea {
+        top,
+        size: (surface.0, surface.1 - top),
+    }
+}
+
 /// Fits a `picture` sized picture inside a `surface` sized area at its own aspect ratio, centred. The
 /// renderer and the pointer mapping share it, so the integer rounding of both agrees.
 pub fn letterbox(surface: (u32, u32), picture: (u32, u32)) -> Option<PictureRect> {
@@ -387,6 +413,44 @@ mod tests {
         assert_eq!(map_pointer((400.0, 100.0), tall, picture, false), None);
         assert_eq!(map_pointer((400.0, 700.0), tall, picture, false), None);
         assert_eq!(map_pointer((400.0, 400.0), tall, picture, false), Some((0.5, 0.5)));
+    }
+
+    #[test]
+    fn the_picture_fills_the_area_below_the_band() {
+        let picture = (1280, 720);
+        let area = content_area((2560, 1504), 64);
+        assert_eq!(area.size, (2560, 1440));
+        assert_eq!(
+            letterbox(area.size, picture),
+            Some(PictureRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert!(area.in_band((100.0, 63.5)));
+        assert!(!area.in_band((100.0, 64.0)));
+        assert_eq!(
+            map_pointer(area.local((0.0, 64.0)), area.size, picture, false),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            map_pointer(area.local((1280.0, 784.0)), area.size, picture, false),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(map_pointer(area.local((1280.0, 10.0)), area.size, picture, false), None);
+        assert_eq!(
+            map_pointer(area.local((1280.0, 10.0)), area.size, picture, true),
+            Some((0.5, 0.0))
+        );
+        assert_eq!(
+            content_area((100, 40), 64),
+            ContentArea {
+                top: 40,
+                size: (100, 0)
+            }
+        );
     }
 
     #[test]
