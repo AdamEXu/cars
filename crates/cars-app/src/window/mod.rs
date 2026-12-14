@@ -110,6 +110,44 @@ impl VideoOutput for WindowOutput {
     }
 }
 
+/// Loads the system fonts on a thread of their own. On macOS the first window's title bar otherwise loads them on the
+/// main thread, which can take seconds; started early, the loading overlaps the rest of start-up.
+pub fn preload_fonts() {
+    #[cfg(target_os = "macos")]
+    if let Err(error) = std::thread::Builder::new()
+        .name("fonts".to_owned())
+        .spawn(macos_fonts::load_system_font)
+    {
+        tracing::debug!("the fonts are not preloaded: {error}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_fonts {
+    use std::ffi::c_void;
+
+    const UI_FONT_SYSTEM: u32 = 2;
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontCreateUIFontForLanguage(ui_type: u32, size: f64, language: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: *const c_void);
+    }
+
+    pub(super) fn load_system_font() {
+        unsafe {
+            let font = CTFontCreateUIFontForLanguage(UI_FONT_SYSTEM, 0.0, std::ptr::null());
+            if !font.is_null() {
+                CFRelease(font);
+            }
+        }
+    }
+}
+
 /// Builds the event loop on this thread, which must be the main one. Returns the window's output for the
 /// session's threads and the loop itself, to run on this thread; it returns once the window has closed.
 pub fn run_window(

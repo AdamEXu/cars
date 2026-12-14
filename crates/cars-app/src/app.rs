@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 
 use crate::cli::{self, Cli, Command, DeviceSources};
-use crate::config::{Config, NightMode, Transport};
+use crate::config::{AudioConfig, Config, NightMode, Transport};
 use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyControls, Knob, KnobOwners, Modifiers};
 use crate::input::touch_queue::TouchQueue;
 use crate::logging::{self, LogFile};
@@ -64,8 +64,10 @@ pub(crate) fn main(cli: &Cli, log_file: Arc<LogFile>) -> anyhow::Result<()> {
             cli::list_devices(&mut out, &AppDevices)?;
             Ok(())
         }
-        Command::Run if cli.demo => run_demo(),
-        Command::Run => run(cli, &log_file),
+        Command::Run => {
+            window::preload_fonts();
+            if cli.demo { run_demo() } else { run(cli, &log_file) }
+        }
     }
 }
 
@@ -98,6 +100,7 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
     config.transport = cli.transport_or(config.transport);
     tracing::info!("{}", config.summary());
     tracing::info!("{}", CarPlayConfig::summary()?);
+    let audio = OpeningAudio::start(config.audio.clone())?;
 
     let mfi = load_mfi(&config, &config_dir)?;
     let identity = stores::load_identity(&config_dir)?;
@@ -118,9 +121,9 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
         },
         events_tx,
     )?;
-    let (lines, microphone) = open_audio(&config);
+    let microphone = config.audio.microphone.then(|| audio.microphone());
     let volume = Arc::new(Volume::new(Volume::MAX, false));
-    let sink = media_sink(Arc::new(window.clone()), lines, microphone, volume.clone())?;
+    let sink = media_sink(Arc::new(window.clone()), audio, microphone, volume.clone())?;
     let listener: Arc<dyn AirPlaySessionListener> = Arc::new(AppSessions);
     let read_config = settings_reader(&config_path, &session);
     let connection = plan.connection(&session, read_config, &sink, &listener, &mfi, &usb, &config_dir)?;
@@ -268,10 +271,24 @@ fn load_ch341_mfi() -> anyhow::Result<Arc<dyn MfiAuthenticator>> {
     Ok(Arc::new(MfiAuthenticationClient::new(transport, chip.address_7bit)?))
 }
 
+struct OpenedAudio {
+    lines: Arc<dyn PcmLineFactory>,
+    microphone: Option<MicrophoneOpener>,
+}
+
+impl OpenedAudio {
+    fn silent() -> Self {
+        Self {
+            lines: Arc::new(NullLines),
+            microphone: None,
+        }
+    }
+}
+
 /// The default or configured output device, or silence when there is none: a PC without sound still shows CarPlay.
-fn open_audio(config: &Config) -> (Arc<dyn PcmLineFactory>, Option<MicrophoneOpener>) {
+fn open_audio(audio: &AudioConfig) -> OpenedAudio {
     let mut warn = |message: &str| tracing::warn!("{message}");
-    let output = AudioDevices::output(config.audio.output.as_deref(), &mut warn);
+    let output = AudioDevices::output(audio.output.as_deref(), &mut warn);
     let lines: Arc<dyn PcmLineFactory> = match CpalMixer::open_device(output.as_deref()) {
         Ok(mixer) => Arc::new(mixer),
         Err(error) => {
@@ -279,11 +296,59 @@ fn open_audio(config: &Config) -> (Arc<dyn PcmLineFactory>, Option<MicrophoneOpe
             Arc::new(NullLines)
         }
     };
-    let microphone = config.audio.microphone.then(|| {
-        let input = AudioDevices::input(config.audio.input.as_deref(), &mut warn);
+    let microphone = audio.microphone.then(|| {
+        let input = AudioDevices::input(audio.input.as_deref(), &mut warn);
         microphone_opener(Arc::new(CpalMicrophone::new(input)))
     });
-    (lines, microphone)
+    OpenedAudio { lines, microphone }
+}
+
+/// The audio devices, opened on their own thread so the window need not wait for them: CoreAudio can take seconds,
+/// and nothing plays before an iPhone connects. The first line or microphone asked for waits for the opening.
+struct OpeningAudio {
+    opening: Mutex<Option<JoinHandle<OpenedAudio>>>,
+    opened: OnceLock<OpenedAudio>,
+}
+
+impl OpeningAudio {
+    fn start(audio: AudioConfig) -> std::io::Result<Arc<Self>> {
+        Self::spawn(move || open_audio(&audio))
+    }
+
+    fn spawn(open: impl FnOnce() -> OpenedAudio + Send + 'static) -> std::io::Result<Arc<Self>> {
+        let opening = std::thread::Builder::new().name("audio-open".to_owned()).spawn(open)?;
+        Ok(Arc::new(Self {
+            opening: Mutex::new(Some(opening)),
+            opened: OnceLock::new(),
+        }))
+    }
+
+    fn opened(&self) -> &OpenedAudio {
+        self.opened.get_or_init(|| {
+            let opened = self.opening.lock().take().and_then(|opening| opening.join().ok());
+            opened.unwrap_or_else(|| {
+                tracing::warn!("no sound: opening the audio devices failed");
+                OpenedAudio::silent()
+            })
+        })
+    }
+
+    fn microphone(self: &Arc<Self>) -> MicrophoneOpener {
+        let audio = self.clone();
+        Arc::new(move |config, uplink, log| {
+            audio
+                .opened()
+                .microphone
+                .as_ref()
+                .and_then(|open| open(config, uplink, log))
+        })
+    }
+}
+
+impl PcmLineFactory for OpeningAudio {
+    fn open(&self, sample_rate: u32, channels: u16, buffer_millis: u32) -> Result<Arc<dyn PcmLine>, MediaError> {
+        self.opened().lines.open(sample_rate, channels, buffer_millis)
+    }
 }
 
 pub(crate) fn media_sink(
@@ -2298,6 +2363,39 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(error.contains("incomplete, unreadable, or invalid"), "{error}");
+    }
+
+    #[test]
+    fn audio_opens_without_holding_up_the_caller_and_the_first_line_waits_for_it() {
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        let opened = Arc::new(AtomicBool::new(false));
+        let audio = OpeningAudio::spawn({
+            let opened = opened.clone();
+            move || {
+                let _ = released.recv();
+                opened.store(true, Ordering::SeqCst);
+                OpenedAudio::silent()
+            }
+        })
+        .unwrap();
+        assert!(!opened.load(Ordering::SeqCst));
+        let microphone = audio.microphone();
+        release.send(()).unwrap();
+        let line = audio.open(48_000, 2, 100).unwrap();
+        assert!(opened.load(Ordering::SeqCst));
+        line.write(&[0; 8]);
+        assert_eq!(line.played_frames(), 4);
+        let config = cars_airplay::MicrophoneConfig::new("telephony", 16_000, 1, 96, 20, vec![0; 32]);
+        let uplink = cars_airplay::MicrophoneUplink::new(OsNetStack::shared(), loopback(), 7000);
+        assert!(microphone(&config, &uplink, &logging::diag()).is_none());
+    }
+
+    #[test]
+    fn audio_that_fails_to_open_stays_silent() {
+        let audio = OpeningAudio::spawn(|| panic!("no audio devices")).unwrap();
+        let line = audio.open(44_100, 1, 100).unwrap();
+        line.write(&[0; 3]);
+        assert_eq!(line.played_frames(), 3);
     }
 
     #[test]
