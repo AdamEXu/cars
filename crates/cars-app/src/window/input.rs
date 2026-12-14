@@ -20,6 +20,7 @@ pub enum InputEvent {
     Wheel { steps: i32 },
     Focus(bool),
     CloseRequested,
+    ClusterClosed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

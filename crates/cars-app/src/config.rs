@@ -20,8 +20,9 @@ pub(crate) const FPS_RANGE: std::ops::RangeInclusive<u32> = 30..=60;
 const DEFAULT_WIDTH_MM: u32 = 200;
 const MAX_DEVICE_NAME_BYTES: usize = 63;
 const MAX_SSID_BYTES: usize = 32;
-const SECTIONS: [&str; 6] = ["screen", "wifi", "bluetooth", "mfi", "audio", "video"];
-const KEYS: [&str; 22] = [
+const DEFAULT_CLUSTER_WIDTH_MM: u32 = 292;
+const SECTIONS: [&str; 7] = ["screen", "cluster", "wifi", "bluetooth", "mfi", "audio", "video"];
+const KEYS: [&str; 27] = [
     "device_name",
     "transport",
     "screen.width",
@@ -31,6 +32,11 @@ const KEYS: [&str; 22] = [
     "screen.physical_height_mm",
     "screen.right_hand_drive",
     "screen.night_mode",
+    "cluster.enabled",
+    "cluster.width",
+    "cluster.height",
+    "cluster.physical_width_mm",
+    "cluster.physical_height_mm",
     "wifi.ssid",
     "wifi.passphrase",
     "wifi.security",
@@ -184,6 +190,45 @@ impl ScreenConfig {
     }
 }
 
+/// The instrument cluster screen (Apple's AltScreen) the iPhone draws for behind the steering wheel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClusterConfig {
+    pub(crate) enabled: bool,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) physical_width_mm: Option<u32>,
+    pub(crate) physical_height_mm: Option<u32>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width: 1440,
+            height: 540,
+            physical_width_mm: None,
+            physical_height_mm: None,
+        }
+    }
+}
+
+impl ClusterConfig {
+    /// A side left out follows the other through the picture's aspect ratio; with neither given, the cluster is
+    /// 292 mm wide, as Audi's 12.3-inch panel.
+    pub(crate) fn physical_mm(&self) -> (u32, u32) {
+        let (width, height) = (f64::from(self.width.max(1)), f64::from(self.height.max(1)));
+        let scaled = |mm: u32, to: f64, from: f64| ((f64::from(mm) * to / from).round() as u32).max(1);
+        match (self.physical_width_mm, self.physical_height_mm) {
+            (Some(width_mm), Some(height_mm)) => (width_mm, height_mm),
+            (None, Some(height_mm)) => (scaled(height_mm, width, height), height_mm),
+            (width_mm, None) => {
+                let width_mm = width_mm.unwrap_or(DEFAULT_CLUSTER_WIDTH_MM);
+                (width_mm, scaled(width_mm, height, width))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct WifiConfig {
     /// None while wifi.ssid is blank: no wireless CarPlay.
@@ -251,6 +296,7 @@ pub(crate) struct Config {
     pub(crate) device_name: String,
     pub(crate) transport: Transport,
     pub(crate) screen: ScreenConfig,
+    pub(crate) cluster: ClusterConfig,
     pub(crate) wifi: WifiConfig,
     pub(crate) bluetooth: BluetoothConfig,
     pub(crate) mfi: MfiConfig,
@@ -264,6 +310,7 @@ impl Default for Config {
             device_name: DEFAULT_DEVICE_NAME.to_owned(),
             transport: Transport::Auto,
             screen: ScreenConfig::default(),
+            cluster: ClusterConfig::default(),
             wifi: WifiConfig::default(),
             bluetooth: BluetoothConfig::default(),
             mfi: MfiConfig::default(),
@@ -331,6 +378,18 @@ impl Config {
         screen.insert("night_mode".into(), choice(self.screen.night_mode));
         root.insert("screen".into(), Value::Table(screen));
 
+        let mut cluster = Table::new();
+        cluster.insert("enabled".into(), Value::Boolean(self.cluster.enabled));
+        cluster.insert("width".into(), int(self.cluster.width));
+        cluster.insert("height".into(), int(self.cluster.height));
+        if let Some(width_mm) = self.cluster.physical_width_mm {
+            cluster.insert("physical_width_mm".into(), int(width_mm));
+        }
+        if let Some(height_mm) = self.cluster.physical_height_mm {
+            cluster.insert("physical_height_mm".into(), int(height_mm));
+        }
+        root.insert("cluster".into(), Value::Table(cluster));
+
         let mut wifi = Table::new();
         wifi.insert("ssid".into(), optional(&self.wifi.ssid));
         wifi.insert("passphrase".into(), Value::String(self.wifi.passphrase.clone()));
@@ -396,8 +455,17 @@ impl Config {
 
     pub(crate) fn summary(&self) -> String {
         let (width_mm, height_mm) = self.screen.physical_mm();
+        let cluster = if self.cluster.enabled {
+            let (width_mm, height_mm) = self.cluster.physical_mm();
+            format!(
+                "{}x{} px, {width_mm}x{height_mm} mm",
+                self.cluster.width, self.cluster.height
+            )
+        } else {
+            "off".to_owned()
+        };
         format!(
-            "device \"{}\", transport {}, display {}x{} px, {}x{} mm, {} fps",
+            "device \"{}\", transport {}, display {}x{} px, {}x{} mm, {} fps, cluster {cluster}",
             self.device_name,
             self.transport.key(),
             self.screen.width,
@@ -503,6 +571,14 @@ impl<'a> Reader<'a> {
             .unwrap_or(defaults.screen.right_hand_drive);
         let night_mode = self.choice("screen.night_mode").unwrap_or(defaults.screen.night_mode);
 
+        let cluster = ClusterConfig {
+            enabled: self.boolean("cluster.enabled").unwrap_or(defaults.cluster.enabled),
+            width: self.even("cluster.width").unwrap_or(defaults.cluster.width),
+            height: self.even("cluster.height").unwrap_or(defaults.cluster.height),
+            physical_width_mm: self.positive("cluster.physical_width_mm"),
+            physical_height_mm: self.positive("cluster.physical_height_mm"),
+        };
+
         let ssid = self.text("wifi.ssid", false).filter(|ssid| !ssid.trim().is_empty());
         let passphrase = self.text("wifi.passphrase", true).unwrap_or_default();
         let security = self.choice("wifi.security").unwrap_or(defaults.wifi.security);
@@ -560,6 +636,7 @@ impl<'a> Reader<'a> {
                 right_hand_drive,
                 night_mode,
             },
+            cluster,
             wifi: WifiConfig {
                 ssid,
                 passphrase,
@@ -710,6 +787,19 @@ pub(crate) const DEFAULT_CONFIG_TEXT: &str = r#"# cars settings. Every setting i
 # phone leaves it to the iPhone.
 #night_mode = "system"
 
+[cluster]
+# The instrument cluster screen behind the steering wheel (Apple's AltScreen):
+# the iPhone draws a map with turn-by-turn guidance for it, shown in a second
+# window. cars --cluster=off or --cluster-size 1280x480 overrides these for one run.
+#enabled = true
+# Its picture in pixels, even numbers.
+#width = 1440
+#height = 540
+# Its physical size in millimetres; without either it is 292 mm wide, and with
+# one the other follows the picture's aspect ratio. For example:
+# physical_width_mm = 292
+# physical_height_mm = 110
+
 [wifi]
 # The network the iPhone joins for wireless CarPlay; blank turns wireless off.
 #ssid = ""
@@ -789,11 +879,10 @@ mod tests {
         let table: Table = text.parse().unwrap();
         let reader = Reader::new(&table);
         for key in KEYS {
-            if key.starts_with("screen.physical_") {
-                assert!(
-                    DEFAULT_CONFIG_TEXT.contains(&format!("# {}", &key["screen.".len()..])),
-                    "{key}"
-                );
+            if let Some((_, name)) = key.split_once('.')
+                && name.starts_with("physical_")
+            {
+                assert!(DEFAULT_CONFIG_TEXT.contains(&format!("# {name}")), "{key}");
                 continue;
             }
             assert!(reader.values.contains_key(key), "{key}");
@@ -813,6 +902,13 @@ mod tests {
                 physical_height_mm: Some(116),
                 right_hand_drive: true,
                 night_mode: NightMode::Phone,
+            },
+            cluster: ClusterConfig {
+                enabled: false,
+                width: 1280,
+                height: 480,
+                physical_width_mm: Some(250),
+                physical_height_mm: Some(94),
             },
             wifi: WifiConfig {
                 ssid: Some("Car \"Hotspot\"".into()),
@@ -1027,6 +1123,30 @@ mod tests {
             mm("[screen]\nphysical_width_mm = 150\nphysical_height_mm = 90"),
             (150, 90)
         );
+    }
+
+    #[test]
+    fn the_cluster_is_on_at_1440_by_540_and_292_mm_wide_unless_set() {
+        let cluster = |text: &str| Config::parse(text).unwrap().cluster;
+        assert_eq!(cluster(""), ClusterConfig::default());
+        assert!(cluster("").enabled);
+        assert_eq!(cluster("").physical_mm(), (292, 110));
+        assert!(!cluster("[cluster]\nenabled = false").enabled);
+        let small = cluster("[cluster]\nwidth = 1280\nheight = 480");
+        assert_eq!(
+            (small.width, small.height, small.physical_mm()),
+            (1280, 480, (292, 110))
+        );
+        assert_eq!(cluster("[cluster]\nphysical_height_mm = 100").physical_mm(), (267, 100));
+        assert_eq!(
+            problems("[cluster]\nwidth = 1441"),
+            ["cluster.width must be a positive even number, not 1441"]
+        );
+        assert_eq!(
+            problems("[cluster]\nphysical_width_mm = 0"),
+            ["cluster.physical_width_mm must be a positive whole number, not 0"]
+        );
+        assert!(Config::default().summary().ends_with("cluster 1440x540 px, 292x110 mm"));
     }
 
     #[test]

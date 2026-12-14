@@ -22,21 +22,21 @@ use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticationClient, MfiAuthenticator};
 use cars_session::carplay::config::CarPlayConfig;
 use cars_session::data::feed::NoPhoneDataTap;
-use cars_session::phone::{Dock, Insets, TouchMode};
+use cars_session::phone::{AltscreenCards, AltscreenContent, Dock, Insets, ScreenArea, TouchMode};
 use cars_session::wired::bootstrap::HostIds;
 use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
 use cars_session::wireless::bootstrap::{ReadConfig, WirelessCarPlay};
 use cars_session::wireless::parts::{DesktopParts, LastIphone};
 use cars_session::{
-    KnobInput, LinkStatus, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig, SessionError, TouchPoint,
-    WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
+    ClusterSpec, KnobInput, LinkStatus, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig, SessionError,
+    TouchPoint, WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
 };
 use cars_usb::UsbHost;
 use parking_lot::{Condvar, Mutex, RwLock};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 
-use crate::cli::{self, Cli, Command, DeviceSources, ScreenOverrides};
-use crate::config::{AudioConfig, Config, NightMode, Transport};
+use crate::cli::{self, Cli, ClusterOverrides, Command, DeviceSources, ScreenOverrides};
+use crate::config::{AudioConfig, ClusterConfig, Config, NightMode, Transport};
 use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyControls, Knob, KnobOwners, Modifiers};
 use crate::input::touch_queue::TouchQueue;
 use crate::instance::{Acquired, InstanceLock};
@@ -110,6 +110,8 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     config.transport = cli.transport_or(config.transport);
     let screen_overrides = cli.screen_overrides();
     screen_overrides.apply(&mut config.screen);
+    let cluster_overrides = cli.cluster_overrides();
+    cluster_overrides.apply(&mut config.cluster);
     tracing::info!("{}", config.summary());
     tracing::info!("{}", CarPlayConfig::summary()?);
     let audio = OpeningAudio::start(config.audio.clone())?;
@@ -134,6 +136,12 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
             wheel: controls.wheel,
             wheel_invert: controls.wheel_invert,
         },
+        config.cluster.enabled.then(|| WindowConfig {
+            title: cluster_window_title(&config.cluster),
+            width: config.cluster.width,
+            height: config.cluster.height,
+            ..WindowConfig::default()
+        }),
         fonts,
         events_tx,
     )?;
@@ -141,7 +149,7 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     let volume = Arc::new(Volume::new(Volume::MAX, false));
     let sink = media_sink(Arc::new(window.clone()), audio, microphone, volume.clone())?;
     let listener: Arc<dyn AirPlaySessionListener> = Arc::new(AppSessions);
-    let read_config = settings_reader(&config_path, &session, screen_overrides);
+    let read_config = settings_reader(&config_path, &session, screen_overrides, cluster_overrides);
     let connection = plan.connection(&session, read_config, &sink, &listener, &mfi, &usb, &config_dir)?;
     let core = AppCore::start(CoreParts {
         window: Arc::new(window.clone()),
@@ -305,6 +313,7 @@ pub(crate) fn session_config(config: &Config, identity: AirPlayIdentity, pairing
             touch: TouchMode::Swipe,
             draw_outside_safe: false,
         },
+        cluster: config.cluster.enabled.then(|| cluster_spec(&config.cluster)),
         identity,
         pairings,
         wifi: config.wifi.ssid.as_ref().map(|ssid| cars_session::WifiConfig {
@@ -321,6 +330,32 @@ pub(crate) fn session_config(config: &Config, identity: AirPlayIdentity, pairing
         right_hand_drive: config.screen.right_hand_drive,
         join_timeout_millis: IPHONE_JOIN_MILLIS,
     }
+}
+
+/// The cluster as ChairPlay's AltScreen starts it: the map with the turn card and the ETA at the top, over the
+/// whole frame, which nothing in a window covers.
+fn cluster_spec(cluster: &ClusterConfig) -> ClusterSpec {
+    let (width, height) = (dimension(cluster.width), dimension(cluster.height));
+    let (width_mm, height_mm) = cluster.physical_mm();
+    ClusterSpec {
+        width,
+        height,
+        physical_mm: Some((dimension(width_mm), dimension(height_mm))),
+        safe: Insets::default(),
+        areas: vec![ScreenArea {
+            width,
+            height,
+            x: 0,
+            y: 0,
+            safe: None,
+        }],
+        content: AltscreenContent::MapCard,
+        cards: AltscreenCards::Top,
+    }
+}
+
+fn cluster_window_title(cluster: &ClusterConfig) -> String {
+    format!("{APP_NAME} · cluster · {}×{}", cluster.width, cluster.height)
 }
 
 fn dimension(value: u32) -> i32 {
@@ -729,7 +764,12 @@ fn wireless_connection(
 }
 
 /// The settings file as it is now, with this start's identity and pairings.
-fn settings_reader(config_path: &Path, started: &SessionConfig, screen_overrides: ScreenOverrides) -> ReadConfig {
+fn settings_reader(
+    config_path: &Path,
+    started: &SessionConfig,
+    screen_overrides: ScreenOverrides,
+    cluster_overrides: ClusterOverrides,
+) -> ReadConfig {
     let path = config_path.to_owned();
     let identity = started.identity.clone();
     let pairings = started.pairings.clone();
@@ -737,6 +777,7 @@ fn settings_reader(config_path: &Path, started: &SessionConfig, screen_overrides
         let mut config =
             Config::load_or_create(&path).map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
         screen_overrides.apply(&mut config.screen);
+        cluster_overrides.apply(&mut config.cluster);
         Ok(session_config(&config, identity.clone(), pairings.clone()))
     })
 }
@@ -1263,6 +1304,7 @@ pub(crate) struct AppCore {
     input: Mutex<InputState>,
     knobs: Mutex<KnobState>,
     sender: InputSender,
+    cluster_closed: AtomicBool,
     closed: Mutex<bool>,
     closing: Condvar,
     theme_watch: Mutex<Option<JoinHandle<()>>>,
@@ -1301,6 +1343,7 @@ impl AppCore {
             }),
             knobs: Mutex::new(KnobState::default()),
             sender: InputSender::start(),
+            cluster_closed: AtomicBool::new(false),
             closed: Mutex::new(false),
             closing: Condvar::new(),
             theme_watch: Mutex::new(None),
@@ -1314,6 +1357,14 @@ impl AppCore {
                 core.status(&status);
             }
         }));
+        let this = core.this.clone();
+        core.sink.screens().set_on_cluster_stream(Some(Arc::new(move || {
+            if let Some(core) = this.upgrade()
+                && core.cluster_closed.load(Ordering::Acquire)
+            {
+                core.stop_cluster_ui();
+            }
+        })));
         let this = core.this.clone();
         core.connection.set_on_link(Arc::new(move |link| {
             if let Some(core) = this.upgrade() {
@@ -1462,8 +1513,24 @@ impl AppCore {
                 self.input.lock().mods = Modifiers::NONE;
                 self.send(Some(Control::Knob(Knob::new(KnobInput::default(), false))));
             }
+            InputEvent::ClusterClosed => {
+                self.cluster_closed.store(true, Ordering::Release);
+                self.stop_cluster_ui();
+            }
             InputEvent::Focus(true) | InputEvent::CloseRequested => {}
         }
+    }
+
+    /// With its window closed, the iPhone is told nobody sees its cluster view, so it stops drawing it; the stream
+    /// and the session go on.
+    fn stop_cluster_ui(&self) {
+        let this = self.this.clone();
+        self.sender.execute(move || {
+            if let Some(link) = this.upgrade().and_then(|core| core.active()) {
+                let stopped = link.cluster_ui(false);
+                tracing::info!("cluster window closed; the iPhone's cluster view stopped={stopped}");
+            }
+        });
     }
 
     /// Only the send needs a session: the window keeps tracking the contact without one.
@@ -2131,16 +2198,28 @@ mod tests {
         let identity = stores::load_identity(dir.path()).unwrap();
         let pairings = stores::load_pairings(dir.path()).unwrap();
         let started = session_config(&Config::load_or_create(&config_path).unwrap(), identity, pairings);
-        let read = settings_reader(&config_path, &started, ScreenOverrides::default());
+        let read = settings_reader(
+            &config_path,
+            &started,
+            ScreenOverrides::default(),
+            ClusterOverrides::default(),
+        );
         assert_eq!(read().unwrap().wifi.unwrap().ssid, "Home");
+        assert!(read().unwrap().cluster.is_some());
         let overridden = ScreenOverrides {
             size: Some((720, 1920)),
             fps: Some(30),
             physical_mm: None,
         };
-        let screen = settings_reader(&config_path, &started, overridden)().unwrap().screen;
+        let cluster_off = ClusterOverrides {
+            enabled: Some(false),
+            size: None,
+        };
+        let now = settings_reader(&config_path, &started, overridden, cluster_off)().unwrap();
+        let screen = now.screen;
         assert_eq!((screen.width, screen.height, screen.fps), (720, 1920, 30));
         assert_eq!(screen.physical_mm, (113, 300));
+        assert!(now.cluster.is_none());
 
         std::fs::write(
             &config_path,
@@ -2325,6 +2404,7 @@ mod tests {
     struct FakeLink {
         control: Arc<FakeControl>,
         night: Mutex<Vec<bool>>,
+        cluster_ui: Mutex<Vec<bool>>,
     }
 
     impl PhoneLink for FakeLink {
@@ -2341,6 +2421,11 @@ mod tests {
 
         fn heard_nanos(&self) -> u64 {
             0
+        }
+
+        fn cluster_ui(&self, shown: bool) -> bool {
+            self.cluster_ui.lock().push(shown);
+            true
         }
     }
 
@@ -2656,6 +2741,58 @@ mod tests {
             ["media PlayPause", "media Next", "media Previous"]
         );
         assert!(core.close_within(CLOSE_BUDGET));
+    }
+
+    #[test]
+    fn a_closed_cluster_window_stops_the_iphones_cluster_view_now_and_on_each_new_stream() {
+        let (core, connection, _window) = fake_core(NightMode::Phone, false);
+        let link = Arc::new(FakeLink::default());
+        connection.link(Some(link.clone()));
+        core.input(InputEvent::ClusterClosed);
+        assert!(core.sender.flush(TIMEOUT));
+        assert_eq!(*link.cluster_ui.lock(), [false]);
+
+        let fixture = window::demo::default_fixture_dir();
+        let avcc = std::fs::read(fixture.join("avcC.bin")).unwrap();
+        let frame = std::fs::read(fixture.join("frame0.h264")).unwrap();
+        core.sink.on_screen_stream_active(111, true);
+        core.sink.on_video_codec(111, cars_airplay::VideoCodec::H264);
+        core.sink.on_video_config(111, &avcc);
+        core.sink.on_video_frame(111, frame, 0, 0);
+        await_true("the new cluster stream to be told", || {
+            core.sender.flush(TIMEOUT) && link.cluster_ui.lock().len() == 2
+        });
+        assert_eq!(*link.cluster_ui.lock(), [false, false]);
+        assert!(link.control.sent.lock().is_empty());
+        assert!(core.close_within(CLOSE_BUDGET));
+    }
+
+    #[test]
+    fn the_cluster_is_offered_as_set_and_its_window_names_its_size() {
+        let dir = TempDir::new();
+        let identity = stores::load_identity(dir.path()).unwrap();
+        let pairings = stores::load_pairings(dir.path()).unwrap();
+        let mut config = Config::default();
+        let cluster = session_config(&config, identity.clone(), pairings.clone())
+            .cluster
+            .unwrap();
+        assert_eq!((cluster.width, cluster.height), (1440, 540));
+        assert_eq!(cluster.physical_mm, Some((292, 110)));
+        assert_eq!(cluster.content, AltscreenContent::MapCard);
+        assert_eq!(cluster.cards, AltscreenCards::Top);
+        assert_eq!(
+            cluster.areas,
+            [ScreenArea {
+                width: 1440,
+                height: 540,
+                x: 0,
+                y: 0,
+                safe: None
+            }]
+        );
+        assert_eq!(cluster_window_title(&config.cluster), "cars · cluster · 1440×540");
+        config.cluster.enabled = false;
+        assert!(session_config(&config, identity, pairings).cluster.is_none());
     }
 
     #[test]

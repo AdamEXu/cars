@@ -67,6 +67,10 @@ impl PhoneLink for CarPlayLink {
     fn heard_nanos(&self) -> u64 {
         self.heard_nanos.load(Ordering::Acquire)
     }
+
+    fn cluster_ui(&self, shown: bool) -> bool {
+        self.session.set_cluster_ui_shown(shown)
+    }
 }
 
 type Report = Arc<dyn Fn(Option<Arc<dyn PhoneLink>>) + Send + Sync>;

@@ -63,6 +63,7 @@ impl Default for WindowConfig {
 #[derive(Debug)]
 enum UserEvent {
     Wake,
+    WakeCluster,
     Title(String),
     FontsLoaded,
     ToggleFullscreen,
@@ -75,7 +76,26 @@ struct Shared {
     notice: Mutex<Option<String>>,
     clear: AtomicBool,
     wake_pending: AtomicBool,
+    cluster: Option<ClusterPicture>,
     proxy: Mutex<EventLoopProxy<UserEvent>>,
+}
+
+struct ClusterPicture {
+    latest: Mutex<Option<VideoFrame>>,
+    clear: AtomicBool,
+    wake_pending: AtomicBool,
+    open: AtomicBool,
+}
+
+impl ClusterPicture {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            clear: AtomicBool::new(false),
+            wake_pending: AtomicBool::new(false),
+            open: AtomicBool::new(true),
+        }
+    }
 }
 
 impl Shared {
@@ -88,9 +108,36 @@ impl Shared {
             self.send(UserEvent::Wake);
         }
     }
+
+    fn open_cluster(&self) -> Option<&ClusterPicture> {
+        self.cluster
+            .as_ref()
+            .filter(|picture| picture.open.load(Ordering::Acquire))
+    }
+
+    fn wake_cluster(&self, picture: &ClusterPicture) {
+        if !picture.wake_pending.swap(true, Ordering::AcqRel) {
+            self.send(UserEvent::WakeCluster);
+        }
+    }
+
+    fn present_cluster(&self, frame: VideoFrame) {
+        if let Some(picture) = self.open_cluster() {
+            *picture.latest.lock() = Some(frame);
+            self.wake_cluster(picture);
+        }
+    }
+
+    fn clear_cluster(&self) {
+        if let Some(picture) = self.open_cluster() {
+            picture.latest.lock().take();
+            picture.clear.store(true, Ordering::Release);
+            self.wake_cluster(picture);
+        }
+    }
 }
 
-/// The window as any thread sees it. Frames replace each other until the event loop draws: the newest
+/// The windows as any thread sees them. Frames replace each other until the event loop draws: the newest
 /// wins and nothing queues, so latency stays one frame.
 #[derive(Clone)]
 pub struct WindowOutput {
@@ -111,7 +158,7 @@ impl WindowOutput {
         self.shared.shown.lock().clone()
     }
 
-    /// Closes the window; the event loop then returns.
+    /// Closes the windows; the event loop then returns.
     pub fn close(&self) {
         self.shared.send(UserEvent::Close);
     }
@@ -137,24 +184,31 @@ impl WindowOutput {
 
 impl VideoOutput for WindowOutput {
     fn present(&self, screen: ScreenKind, frame: VideoFrame) {
-        if screen != ScreenKind::Main {
-            return;
+        match screen {
+            ScreenKind::Main => {
+                *self.shared.latest.lock() = Some(frame);
+                self.shared.wake();
+            }
+            ScreenKind::Cluster => self.shared.present_cluster(frame),
         }
-        *self.shared.latest.lock() = Some(frame);
-        self.shared.wake();
     }
 
     fn active(&self, screen: ScreenKind, active: bool) {
-        if screen == ScreenKind::Main && !active {
-            self.clear_picture();
+        match (screen, active) {
+            (ScreenKind::Main, false) => self.clear_picture(),
+            (ScreenKind::Cluster, false) => self.shared.clear_cluster(),
+            (_, true) => {}
         }
     }
 }
 
 /// Builds the event loop on this thread, which must be the main one. Returns the window's output for the
-/// session's threads and the loop itself, to run on this thread; it returns once the window has closed.
+/// session's threads and the loop itself, to run on this thread; it returns once the main window has closed. With
+/// `cluster`, a second window shows the instrument cluster's picture; it takes no pointer input, and closing it leaves
+/// the main window and the loop running.
 pub fn run_window(
     config: WindowConfig,
+    cluster: Option<WindowConfig>,
     fonts: &SystemFonts,
     events_tx: Sender<InputEvent>,
 ) -> anyhow::Result<(WindowOutput, impl FnOnce() -> anyhow::Result<()>)> {
@@ -173,6 +227,7 @@ pub fn run_window(
         notice: Mutex::new(None),
         clear: AtomicBool::new(false),
         wake_pending: AtomicBool::new(false),
+        cluster: cluster.as_ref().map(|_| ClusterPicture::new()),
         proxy: Mutex::new(event_loop.create_proxy()),
     });
     if plain_until_fonts {
@@ -182,7 +237,7 @@ pub fn run_window(
     let output = WindowOutput { shared: shared.clone() };
     let fonts = fonts.clone();
     let run = move || {
-        let mut app = App::new(config, events_tx, shared, fonts, plain_until_fonts);
+        let mut app = App::new(config, cluster, events_tx, shared, fonts, plain_until_fonts);
         event_loop.run_app(&mut app)?;
         match app.error.take() {
             Some(error) => Err(error),
@@ -192,8 +247,69 @@ pub fn run_window(
     Ok((output, run))
 }
 
+struct ClusterWindow {
+    title: String,
+    placeholder: (u32, u32),
+    window: Arc<Window>,
+    renderer: Renderer,
+    upload_failed: bool,
+}
+
+impl ClusterWindow {
+    fn open(event_loop: &ActiveEventLoop, config: &WindowConfig, below: Option<&Window>) -> anyhow::Result<Self> {
+        let mut attributes = window_attributes(config, monitor_size(event_loop), None);
+        if let Some(above) = below
+            && let Ok(position) = above.outer_position()
+        {
+            let height = above.outer_size().height;
+            let y = position.y.saturating_add(i32::try_from(height).unwrap_or(i32::MAX));
+            attributes = attributes.with_position(PhysicalPosition::new(position.x, y));
+        }
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        let renderer = Renderer::new(window.clone())?;
+        window.request_redraw();
+        Ok(Self {
+            title: config.title.clone(),
+            placeholder: (config.width, config.height),
+            window,
+            renderer,
+            upload_failed: false,
+        })
+    }
+
+    fn redraw(&mut self, picture: &ClusterPicture) {
+        picture.wake_pending.store(false, Ordering::Release);
+        if picture.clear.swap(false, Ordering::AcqRel) {
+            self.renderer.clear_picture();
+        }
+        let fresh = picture.latest.lock().take();
+        if let Some(frame) = fresh {
+            match self.renderer.upload(&frame) {
+                Ok(()) => self.upload_failed = false,
+                Err(error) => {
+                    if !self.upload_failed {
+                        tracing::warn!("{} dropped a frame: {error:#}", self.title);
+                    }
+                    self.upload_failed = true;
+                }
+            }
+        }
+        self.renderer.render(self.placeholder, 0);
+    }
+
+    fn toggle_fullscreen(&self) {
+        let next = match self.window.fullscreen() {
+            Some(_) => None,
+            None => Some(Fullscreen::Borderless(None)),
+        };
+        self.window.set_fullscreen(next);
+    }
+}
+
 struct App {
     config: WindowConfig,
+    cluster_config: Option<WindowConfig>,
+    cluster: Option<ClusterWindow>,
     events: Sender<InputEvent>,
     shared: Arc<Shared>,
     fonts: SystemFonts,
@@ -215,6 +331,7 @@ struct App {
 impl App {
     fn new(
         config: WindowConfig,
+        cluster: Option<WindowConfig>,
         events: Sender<InputEvent>,
         shared: Arc<Shared>,
         fonts: SystemFonts,
@@ -223,6 +340,8 @@ impl App {
         Self {
             scroll: ScrollDrag::new(config.wheel_invert),
             config,
+            cluster_config: cluster,
+            cluster: None,
             events,
             shared,
             fonts,
@@ -246,13 +365,7 @@ impl App {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
-        let monitor = event_loop
-            .primary_monitor()
-            .or_else(|| event_loop.available_monitors().next())
-            .map(|monitor| {
-                let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
-                (size.width, size.height)
-            });
+        let monitor = monitor_size(event_loop);
         let plain = !self.fonts.is_loaded();
         self.band = if plain { title_bar_height() } else { 0.0 };
         let attributes = window_attributes(&self.config, monitor, plain.then_some(self.band));
@@ -261,10 +374,80 @@ impl App {
         window.request_redraw();
         self.window = Some(window);
         self.media_keys = Some(MediaKeys::claim(self.events.clone()));
+        if !plain {
+            self.open_cluster(event_loop);
+        }
         Ok(())
     }
 
-    fn fonts_loaded(&mut self) {
+    /// Opened once the fonts are loaded, since its title bar would otherwise load them on this thread.
+    fn open_cluster(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(config) = self.cluster_config.take() else {
+            return;
+        };
+        match ClusterWindow::open(event_loop, &config, self.window.as_deref()) {
+            Ok(cluster) => self.cluster = Some(cluster),
+            Err(error) => {
+                tracing::warn!("the cluster window did not open: {error:#}");
+                self.close_cluster();
+            }
+        }
+    }
+
+    fn close_cluster(&mut self) {
+        self.cluster = None;
+        if let Some(picture) = &self.shared.cluster
+            && picture.open.swap(false, Ordering::AcqRel)
+        {
+            picture.latest.lock().take();
+            self.emit(InputEvent::ClusterClosed);
+        }
+    }
+
+    fn redraw_cluster(&mut self) {
+        let shared = self.shared.clone();
+        if let (Some(cluster), Some(picture)) = (self.cluster.as_mut(), shared.cluster.as_ref()) {
+            cluster.redraw(picture);
+        }
+    }
+
+    fn cluster_window_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.close_cluster(),
+            WindowEvent::RedrawRequested => self.redraw_cluster(),
+            WindowEvent::Resized(size) => {
+                if let Some(cluster) = self.cluster.as_mut() {
+                    cluster.renderer.resize(size.width, size.height);
+                    cluster.window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => self.emit(InputEvent::Focus(focused)),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let pressed = event.state == ElementState::Pressed;
+                if event.logical_key == Key::Named(NamedKey::F11) {
+                    if pressed
+                        && !event.repeat
+                        && let Some(cluster) = &self.cluster
+                    {
+                        cluster.toggle_fullscreen();
+                    }
+                    return;
+                }
+                self.emit(InputEvent::Key {
+                    key: event.logical_key,
+                    pressed,
+                    repeat: event.repeat,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn fonts_loaded(&mut self, event_loop: &ActiveEventLoop) {
         let band = self.band_pixels();
         if let Some(window) = &self.window
             && !window.is_decorated()
@@ -288,6 +471,9 @@ impl App {
         if mem::take(&mut self.accessory) {
             #[cfg(target_os = "macos")]
             macos_app::show_in_dock_and_menu_bar();
+        }
+        if self.window.is_some() {
+            self.open_cluster(event_loop);
         }
     }
 
@@ -468,6 +654,11 @@ impl ApplicationHandler<UserEvent> for App {
                 Some(window) => window.request_redraw(),
                 None => self.shared.wake_pending.store(false, Ordering::Release),
             },
+            UserEvent::WakeCluster => match (&self.cluster, &self.shared.cluster) {
+                (Some(cluster), _) => cluster.window.request_redraw(),
+                (None, Some(picture)) => picture.wake_pending.store(false, Ordering::Release),
+                (None, None) => {}
+            },
             UserEvent::Title(title) => {
                 if let Some(window) = &self.window
                     && window.is_decorated()
@@ -476,13 +667,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.config.title = title;
             }
-            UserEvent::FontsLoaded => self.fonts_loaded(),
+            UserEvent::FontsLoaded => self.fonts_loaded(event_loop),
             UserEvent::ToggleFullscreen => self.toggle_fullscreen(),
             UserEvent::Close => event_loop.exit(),
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.cluster.as_ref().is_some_and(|cluster| cluster.window.id() == id) {
+            self.cluster_window_event(event);
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.emit(InputEvent::CloseRequested);
@@ -566,6 +761,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.cluster = None;
         self.media_keys = None;
         self.renderer = None;
         self.window = None;
@@ -631,6 +827,16 @@ mod macos_app {
 }
 
 const MONITOR_SHARE: f64 = 0.9;
+
+fn monitor_size(event_loop: &ActiveEventLoop) -> Option<(f64, f64)> {
+    event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next())
+        .map(|monitor| {
+            let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+            (size.width, size.height)
+        })
+}
 
 /// The picture's size, shrunk to keep its aspect ratio when it would not fit on the monitor beside the menu bar,
 /// title bar and dock.

@@ -31,7 +31,7 @@ pub fn run_demo(
 ) -> anyhow::Result<()> {
     let frames = decode_fixture(decoder, h264_dir)?;
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
-    let (output, run) = run_window(config, fonts, events_tx)?;
+    let (output, run) = run_window(config, None, fonts, events_tx)?;
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = thread::Builder::new().name("demo-frames".to_owned()).spawn({
         let stop = stop.clone();

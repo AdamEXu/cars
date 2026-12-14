@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/carplay/CarPlayDisplay.kt).
 
+use cars_airplay::display::cluster::{CarPlayClusterDisplay, Content};
 use cars_airplay::{AirPlayDisplayConfig, AirPlayInfoPlist, AirPlayInsets, AirPlayViewArea};
 
-use crate::phone::{Dock, Insets, ScreenArea, ScreenSpec, TouchMode};
+use crate::phone::{AltscreenCards, AltscreenContent, ClusterSpec, Dock, Insets, ScreenArea, ScreenSpec, TouchMode};
+
+/// The Audi Virtual Cockpit's 12.3-inch panel; DiPlay's cluster display reports the same 292 mm.
+const ALTSCREEN_WIDTH_MM: i32 = 292;
 
 const FEATURE_KNOB: i32 = 0x02;
 const FEATURE_TAP_TOUCH: i32 = 0x04;
@@ -79,6 +83,65 @@ impl ScreenArea {
             }),
             ..AirPlayViewArea::new(self.width, self.height)
         }
+    }
+}
+
+impl ClusterSpec {
+    /// The AltScreen as /info declares it: DiPlay's cluster display at the size set rather than rounded to
+    /// multiples of 8, with the view areas, and the insets as its safe area (none for all zero, as nothing covers a
+    /// window on a PC).
+    pub fn to_air_play(&self) -> AirPlayDisplayConfig {
+        let (width_mm, height_mm) = self.physical_mm.unwrap_or_else(|| {
+            let height_mm = f64::from(ALTSCREEN_WIDTH_MM) * f64::from(self.height) / f64::from(self.width.max(1));
+            (ALTSCREEN_WIDTH_MM, height_mm.round() as i32)
+        });
+        AirPlayDisplayConfig {
+            width_pixels: self.width,
+            height_pixels: self.height,
+            width_physical_mm: Some(width_mm),
+            height_physical_mm: Some(height_mm),
+            safe_area: self.safe.to_air_play(),
+            initial_url: Some(altscreen_url(self.content, self.cards)),
+            view_areas: Some(self.areas.iter().map(ScreenArea::to_air_play).collect()),
+            ..CarPlayClusterDisplay::config_with(
+                self.width,
+                self.height,
+                100,
+                0,
+                0,
+                cluster_content(self.content),
+                None,
+                None,
+                CarPlayClusterDisplay::SAFE_AREA_PERCENT,
+            )
+        }
+    }
+}
+
+/// The cluster content of the iPhone's altScreenURLs that the view shows; the HUD's data comes with the turn card.
+fn cluster_content(content: AltscreenContent) -> Content {
+    match content {
+        AltscreenContent::Hud | AltscreenContent::Card => Content::TurnCard,
+        AltscreenContent::Map => Content::Map,
+        AltscreenContent::MapCard => Content::Instruments,
+    }
+}
+
+fn cards_query(cards: AltscreenCards) -> &'static str {
+    match cards {
+        AltscreenCards::Auto => "",
+        AltscreenCards::Left => "showETA=yes&maneuverLayout=leftAligned",
+        AltscreenCards::Right => "showETA=yes&maneuverLayout=rightAligned",
+        AltscreenCards::Top => "showETA=yes&maneuverLayout=topAligned",
+    }
+}
+
+/// The cluster URL the iPhone is asked for: `content` with the `cards` layout.
+pub fn altscreen_url(content: AltscreenContent, cards: AltscreenCards) -> String {
+    let url = cluster_content(content).url();
+    match cards_query(cards) {
+        "" => url.to_owned(),
+        query => format!("{url}?{query}"),
     }
 }
 
@@ -267,6 +330,113 @@ mod tests {
         );
     }
 
-    // Not ported: "the AltScreen goes out at its size, with its areas, margins and view" and "each view asks for its
-    // cluster URL, with the cards placed as set" (the AltScreen and cluster are left out of this port).
+    #[test]
+    fn the_alt_screen_goes_out_at_its_size_with_its_areas_margins_and_view() {
+        let areas = vec![
+            ScreenArea {
+                width: 1020,
+                height: 382,
+                x: 0,
+                y: 0,
+                safe: None,
+            },
+            ScreenArea {
+                width: 640,
+                height: 382,
+                x: 380,
+                y: 0,
+                safe: None,
+            },
+        ];
+        let cluster = ClusterSpec {
+            width: 1020,
+            height: 382,
+            physical_mm: None,
+            safe: Insets {
+                top: 20,
+                right: 400,
+                ..Insets::default()
+            },
+            areas: areas.clone(),
+            content: AltscreenContent::MapCard,
+            cards: AltscreenCards::Left,
+        }
+        .to_air_play();
+
+        assert_eq!((cluster.width_pixels, cluster.height_pixels), (1020, 382));
+        assert_eq!(
+            (cluster.width_physical_mm, cluster.height_physical_mm),
+            (Some(292), Some(109))
+        );
+        assert_eq!(cluster.fps, 30);
+        assert_eq!((cluster.features, cluster.primary_input_device), (Some(0), 0));
+        assert_eq!(
+            cluster.safe_area,
+            Some(AirPlayInsets {
+                top: 20,
+                right: 400,
+                ..AirPlayInsets::default()
+            })
+        );
+        assert_eq!(
+            cluster.view_areas,
+            Some(areas.iter().map(ScreenArea::to_air_play).collect())
+        );
+        assert_eq!(
+            cluster.initial_url.as_deref(),
+            Some("maps:/car/instrumentcluster?showETA=yes&maneuverLayout=leftAligned")
+        );
+        let plain = ClusterSpec {
+            width: 1440,
+            height: 540,
+            physical_mm: Some((300, 112)),
+            safe: Insets::default(),
+            areas,
+            content: AltscreenContent::Map,
+            cards: AltscreenCards::Top,
+        }
+        .to_air_play();
+        assert_eq!(plain.safe_area, None);
+        assert_eq!(
+            (plain.width_physical_mm, plain.height_physical_mm),
+            (Some(300), Some(112))
+        );
+    }
+
+    #[test]
+    fn each_view_asks_for_its_cluster_url_with_the_cards_placed_as_set() {
+        let urls: Vec<(AltscreenContent, String)> = [
+            AltscreenContent::Hud,
+            AltscreenContent::Map,
+            AltscreenContent::MapCard,
+            AltscreenContent::Card,
+        ]
+        .into_iter()
+        .map(|content| (content, altscreen_url(content, AltscreenCards::Auto)))
+        .collect();
+
+        assert_eq!(
+            urls,
+            vec![
+                (
+                    AltscreenContent::Hud,
+                    "maps:/car/instrumentcluster/instructioncard".to_owned()
+                ),
+                (AltscreenContent::Map, "maps:/car/instrumentcluster/map".to_owned()),
+                (AltscreenContent::MapCard, "maps:/car/instrumentcluster".to_owned()),
+                (
+                    AltscreenContent::Card,
+                    "maps:/car/instrumentcluster/instructioncard".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            altscreen_url(AltscreenContent::MapCard, AltscreenCards::Right),
+            "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned"
+        );
+        assert_eq!(
+            altscreen_url(AltscreenContent::Map, AltscreenCards::Top),
+            "maps:/car/instrumentcluster/map?showETA=yes&maneuverLayout=topAligned"
+        );
+    }
 }

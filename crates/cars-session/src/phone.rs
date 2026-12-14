@@ -76,6 +76,11 @@ pub trait PhoneLink: Send + Sync {
     fn keyframe(&self, screen: ScreenKind);
     /// The nano_time of the phone's last sign of life on this link, its start the first.
     fn heard_nanos(&self) -> u64;
+    /// Asks the phone to draw its cluster view (`shown`) or to stop drawing it; true when the command went out.
+    fn cluster_ui(&self, shown: bool) -> bool {
+        let _ = shown;
+        false
+    }
 }
 
 /// The connection to the phone, whatever its protocol: it brings the link up, reports how far it got, and
@@ -158,6 +163,8 @@ pub struct ScreenArea {
 pub struct ClusterSpec {
     pub width: i32,
     pub height: i32,
+    /// Width and height in millimetres; None is Audi's 292 mm wide panel, its height following the aspect ratio.
+    pub physical_mm: Option<(i32, i32)>,
     pub safe: Insets,
     pub areas: Vec<ScreenArea>,
     pub content: AltscreenContent,

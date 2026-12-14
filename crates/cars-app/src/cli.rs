@@ -10,7 +10,7 @@ use cars_platform::bluetooth::select::is_phone;
 use cars_usb::UsbDeviceInfo;
 use clap::{Parser, Subcommand};
 
-use crate::config::{self, ScreenConfig, Transport};
+use crate::config::{self, ClusterConfig, ScreenConfig, Transport};
 use crate::logging::LogLevel;
 
 pub(crate) const APPLE_VENDOR_ID: u16 = 0x05ac;
@@ -38,6 +38,16 @@ pub(crate) struct Cli {
     /// 1280 pixels.
     #[arg(long, value_name = "WxH", value_parser = parse_millimetres, global = true)]
     pub(crate) physical_size: Option<(u32, u32)>,
+
+    /// Offer the iPhone the instrument cluster screen and show it in a second window, over the config file's
+    /// [cluster] enabled; --cluster=off leaves it out.
+    #[arg(long, value_name = "on|off", num_args = 0..=1, require_equals = true, default_missing_value = "on",
+        value_parser = parse_switch, global = true)]
+    pub(crate) cluster: Option<bool>,
+
+    /// The instrument cluster's picture in pixels for this run, like 1280x480; turns the cluster on.
+    #[arg(long, value_name = "WxH", value_parser = parse_pixels, global = true)]
+    pub(crate) cluster_size: Option<(u32, u32)>,
 
     /// The config file; its folder also holds the keys, pairings and logs.
     #[arg(long, value_name = "FILE", global = true)]
@@ -96,6 +106,32 @@ impl Cli {
             physical_mm: self.physical_size,
         }
     }
+
+    pub(crate) fn cluster_overrides(&self) -> ClusterOverrides {
+        ClusterOverrides {
+            enabled: self.cluster,
+            size: self.cluster_size,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClusterOverrides {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) size: Option<(u32, u32)>,
+}
+
+impl ClusterOverrides {
+    pub(crate) fn apply(&self, cluster: &mut ClusterConfig) {
+        if let Some((width, height)) = self.size {
+            cluster.enabled = true;
+            cluster.width = width;
+            cluster.height = height;
+        }
+        if let Some(enabled) = self.enabled {
+            cluster.enabled = enabled;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,6 +173,14 @@ fn parse_pixels(text: &str) -> Result<(u32, u32), String> {
         }
     }
     Ok((width, height))
+}
+
+fn parse_switch(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        _ => Err(format!("write on or off, not \"{text}\"")),
+    }
 }
 
 fn parse_millimetres(text: &str) -> Result<(u32, u32), String> {
@@ -402,9 +446,45 @@ mod tests {
     }
 
     #[test]
+    fn cluster_flags_turn_it_on_or_off_and_size_it() {
+        let configured = config::Config::parse("[cluster]\nenabled = false\nwidth = 1920\nheight = 720")
+            .unwrap()
+            .cluster;
+        let applied = |args: &[&str]| {
+            let mut cluster = configured.clone();
+            parse(args).cluster_overrides().apply(&mut cluster);
+            cluster
+        };
+
+        assert_eq!(applied(&["cars"]), configured);
+        assert_eq!(parse(&["cars"]).cluster_overrides(), ClusterOverrides::default());
+        let on = applied(&["cars", "--cluster"]);
+        assert!(on.enabled);
+        assert_eq!((on.width, on.height), (1920, 720));
+        assert!(!applied(&["cars", "--cluster=off", "run"]).enabled);
+        assert!(applied(&["cars", "run", "--cluster=on"]).enabled);
+        let sized = applied(&["cars", "--cluster-size", "1280x480"]);
+        assert!(sized.enabled);
+        assert_eq!((sized.width, sized.height), (1280, 480));
+        assert!(!applied(&["cars", "--cluster-size", "1280x480", "--cluster=off"]).enabled);
+        assert_eq!(parse(&["cars", "--cluster", "run"]).command, Some(Command::Run));
+        assert!(refusal(&["cars", "--cluster=maybe"]).contains("write on or off"));
+        assert!(
+            refusal(&["cars", "--cluster-size", "1281x480"])
+                .contains("the width must be a positive even number, not 1281")
+        );
+    }
+
+    #[test]
     fn help_shows_the_screen_flags() {
         let help = refusal(&["cars", "--help"]);
-        for flag in ["--size <WxH>", "--fps <N>", "--physical-size <WxH>"] {
+        for flag in [
+            "--size <WxH>",
+            "--fps <N>",
+            "--physical-size <WxH>",
+            "--cluster[=<on|off>]",
+            "--cluster-size <WxH>",
+        ] {
             assert!(help.contains(flag), "{flag}\n{help}");
         }
     }

@@ -19,7 +19,8 @@ use cars_iap2::Iap2WirelessSecurity;
 
 pub use network::hotspot::{WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager};
 pub use phone::{
-    CallKey, KnobInput, LinkStatus, MediaKey, PhoneConnection, PhoneControl, PhoneLink, ScreenSpec, TouchPoint,
+    CallKey, ClusterSpec, KnobInput, LinkStatus, MediaKey, PhoneConnection, PhoneControl, PhoneLink, ScreenSpec,
+    TouchPoint,
 };
 pub use wired::bootstrap::WiredBootstrap;
 pub use wired::parts::WiredParts;
@@ -82,6 +83,8 @@ pub struct SessionConfig {
     /// That button's icon (car.icon); empty leaves the button out (car.button off).
     pub car_icons: Vec<AirPlayIcon>,
     pub screen: ScreenSpec,
+    /// The instrument cluster screen offered to the phone; None offers none.
+    pub cluster: Option<ClusterSpec>,
     pub identity: AirPlayIdentity,
     pub pairings: Arc<PairingStore>,
     pub wifi: Option<WifiConfig>,

@@ -32,6 +32,7 @@ pub use rtsp::{EventCommand, RtspReply};
 const REQUEST_TIMEOUT_MILLIS: u64 = 15_000;
 const PLIST: &str = "application/x-apple-binary-plist";
 const MAIN_SCREEN: u8 = 110;
+const ALT_SCREEN: u8 = 111;
 const IAP_DATA: u8 = 130;
 const IAP_DATA_UUID: &str = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2";
 
@@ -195,9 +196,18 @@ impl FakePhone {
 
     /// Use a distinct connection ID for each media stream so each gets its own key.
     pub fn setup_screen(&mut self, connection_id: u64) -> Result<ScreenSender, AirPlayError> {
+        self.setup_screen_stream(MAIN_SCREEN, connection_id)
+    }
+
+    /// The instrument cluster's screen stream, the AltScreen.
+    pub fn setup_alt_screen(&mut self, connection_id: u64) -> Result<ScreenSender, AirPlayError> {
+        self.setup_screen_stream(ALT_SCREEN, connection_id)
+    }
+
+    fn setup_screen_stream(&mut self, stream_type: u8, connection_id: u64) -> Result<ScreenSender, AirPlayError> {
         let key = stream_key(self.shared_secret()?, connection_id);
         let stream = Dict::from_iter([("streamConnectionID".into(), Value::UInt(connection_id))]);
-        let reply = self.setup_stream(MAIN_SCREEN, stream)?;
+        let reply = self.setup_stream(stream_type, stream)?;
         Ok(ScreenSender::new(self.connect_stream(port(&reply, "dataPort")?)?, key))
     }
 

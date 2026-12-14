@@ -703,6 +703,7 @@ fn session_config() -> SessionConfig {
             touch: TouchMode::Swipe,
             draw_outside_safe: false,
         },
+        cluster: None,
         identity: AirPlayIdentity::generate(&OsRandom),
         pairings: Arc::new(PairingStore::new(None)),
         wifi: None,
