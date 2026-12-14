@@ -379,6 +379,7 @@ mod tests {
             hevc: false,
             microphone: true,
             buffered_music: false,
+            speech_without_8_and_16_khz: false,
             right_hand_drive: false,
             join_timeout_millis: 30_000,
         }

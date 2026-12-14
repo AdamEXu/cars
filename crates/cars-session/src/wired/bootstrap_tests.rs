@@ -710,6 +710,7 @@ fn session_config() -> SessionConfig {
         hevc: false,
         microphone: false,
         buffered_music: false,
+        speech_without_8_and_16_khz: false,
         right_hand_drive: false,
         join_timeout_millis: 1_000,
     }
