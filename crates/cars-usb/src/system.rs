@@ -57,6 +57,7 @@ pub fn attach_system_within(
         interface.name, interface.scope_id, device.device_id
     ));
 
+    check_cancelled(is_cancelled)?;
     let connector = Arc::new(UsbmuxdConnector::new(usbmuxd.clone(), device.device_id));
     let pair_records = Arc::new(SystemPairRecords::new(usbmuxd, device.udid.clone()));
     Ok(WiredAttachment {
@@ -455,6 +456,27 @@ mod tests {
         assert!(calls >= 1);
         std::thread::sleep(Duration::from_millis(NCM_RETRY_DELAY_MILLIS * 2));
         assert_eq!(ncm.calls.load(Ordering::SeqCst), calls);
+        usbmuxd.requests();
+    }
+
+    #[test]
+    fn cancelling_after_the_ncm_lookup_rejects_the_attachment() {
+        let usbmuxd = FakeUsbmuxd::listing(vec![device_entry(7, "00008110-FIRST", "USB")]);
+        let ncm = FakeNcm::after(0);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let diag: Diag = Arc::new(move |message| {
+            if message.starts_with("NCM interface ") {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = attach_system_within(usbmuxd.addr.clone(), None, &ncm, 1_000, diag, &|| {
+            cancelled.load(Ordering::SeqCst)
+        });
+
+        assert!(matches!(result, Err(UsbError::Cancelled(_))));
+        assert_eq!(ncm.calls.load(Ordering::SeqCst), 1);
         usbmuxd.requests();
     }
 

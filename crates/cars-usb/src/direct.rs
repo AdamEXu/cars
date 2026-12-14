@@ -102,6 +102,7 @@ pub fn attach_direct_with(
     diag: Diag,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<WiredAttachment, UsbError> {
+    check_cancelled(is_cancelled)?;
     let iphone_host = IphoneUsbHost::new(host, IphoneUsbMatcher::apple_vendor(), diag.clone())
         .with_session_memory(options.session_memory.clone());
     report_discovery(&iphone_host, &diag)?;
@@ -237,6 +238,7 @@ fn open_data_paths(
         .map_err(|error| UsbError::DeviceUnavailable(format!("Could not attach the NCM AirPlay transport: {error}")))?;
     parts.net = Some(net.clone());
     diag("wired NCM AirPlay transport attached");
+    check_cancelled(is_cancelled)?;
 
     Ok(OpenedDataPaths {
         udid,
@@ -1635,6 +1637,28 @@ mod tests {
         fake.assert_everything_released();
         fake.assert_quiet();
         assert!(!memory.started_on(CARPLAY_KEY_FOR_DEFAULT_PORT));
+    }
+
+    #[test]
+    fn cancelling_after_ncm_starts_closes_the_attachment() {
+        let fake = FakeIphone::new(Scenario::Normal);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let diag: Diag = Arc::new(move |message| {
+            if message == "wired NCM AirPlay transport attached" {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = attach_direct_with(fake.host(), store.path(), options(10_000, &memory), diag, &|| {
+            cancelled.load(Ordering::SeqCst)
+        });
+
+        assert!(matches!(result, Err(UsbError::Cancelled(_))));
+        fake.assert_everything_released();
+        fake.assert_quiet();
     }
 
     #[test]
