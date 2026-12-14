@@ -85,7 +85,7 @@ impl IapTunnel {
         bind_address: IpAddr,
         net: Arc<dyn NetStack>,
     ) -> Self {
-        let bind_address = if bind_address.is_ipv4() {
+        let bind_address = if bind_address.to_canonical().is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
             bind_address
