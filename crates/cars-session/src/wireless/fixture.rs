@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use cars_airplay::{
     AirPlayConfig, AirPlayDisplayConfig, AirPlayIdentity, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener,
-    CarPlayMediaEngine, IapTunnelHandler, MediaSink, PairingStore, Session, SessionHandle, SessionId,
+    CarPlayMediaEngine, IapTunnelHandler, MediaSink, PairingStore, Session,
 };
 use cars_core::net::ScopedAddress;
 use cars_core::{Closeable, DuplexStream};
@@ -17,7 +17,6 @@ use cars_iap2::{
     CsmSession, Iap2Frame, Iap2IdentificationConfig, Iap2WirelessControlClient, Iap2WirelessControlResult,
     Iap2WirelessSecurity, WirelessControlArgs,
 };
-use cars_media::ScreenKind;
 use cars_mfi::MfiAuthenticator;
 use cars_plist::Dict;
 use crossbeam_channel::{Receiver, Sender};
@@ -26,11 +25,9 @@ use parking_lot::{Condvar, Mutex};
 use super::{LinkCallback, WirelessBootstrap, WirelessCarPlay};
 use crate::data::feed::{NoPhoneDataTap, PhoneDataTap};
 use crate::phone::{Dock, Insets, TouchMode};
-use crate::wireless::stack::SessionLinks;
 use crate::{
-    CallKey, KnobInput, LinkStatus, MediaKey, PhoneConnection, PhoneControl, PhoneLink, ScreenSpec, SessionConfig,
-    SessionError, TouchPoint, WifiConfig, WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager,
-    WirelessParts,
+    LinkStatus, PhoneConnection, ScreenSpec, SessionConfig, SessionError, WifiConfig, WirelessHotspotBackend,
+    WirelessHotspotInfo, WirelessHotspotManager, WirelessParts,
 };
 
 pub const POWER_UPDATE: u16 = 0xae01;
@@ -112,7 +109,7 @@ pub fn air_play(config: &SessionConfig) -> AirPlayConfig {
 pub fn carplay(known_iphone: bool) -> WirelessCarPlay {
     WirelessCarPlay {
         air_play: Arc::new(air_play),
-        links: Arc::new(|report| Arc::new(FakeLinks::new(report)) as Arc<dyn SessionLinks>),
+        keyframes: Arc::new(|_| {}),
         iphone_known: Arc::new(move || known_iphone),
     }
 }
@@ -131,72 +128,6 @@ pub fn bindable(port: u16) -> bool {
 
 pub fn assert_ok(status: &str) {
     assert!(status.starts_with("RTSP/1.0 200"), "{status}");
-}
-
-/// The links the tests see: each active session a link, as CarPlayLinks reports it.
-pub struct FakeLinks {
-    report: LinkCallback,
-    live: Mutex<Option<SessionId>>,
-    pub heard: AtomicUsize,
-}
-
-impl FakeLinks {
-    fn new(report: LinkCallback) -> Self {
-        Self {
-            report,
-            live: Mutex::new(None),
-            heard: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl SessionLinks for FakeLinks {
-    fn active(&self, session: &Arc<AirPlaySession>) {
-        let mut live = self.live.lock();
-        *live = Some(session.id());
-        (self.report)(Some(Arc::new(StubLink(session.id()))));
-    }
-
-    fn ended(&self, session: &Arc<AirPlaySession>) {
-        let mut live = self.live.lock();
-        if *live != Some(session.id()) {
-            return;
-        }
-        *live = None;
-        (self.report)(None);
-    }
-
-    fn heard(&self, session: SessionId) {
-        if *self.live.lock() == Some(session) {
-            self.heard.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-pub struct StubLink(pub SessionId);
-
-impl PhoneControl for StubLink {
-    fn knob(&self, _input: KnobInput, _momentary: bool) {}
-    fn media(&self, _key: MediaKey) {}
-    fn call(&self, _key: CallKey) {}
-    fn voice_assistant(&self) {}
-    fn touch(&self, _points: &[TouchPoint]) {}
-}
-
-impl PhoneLink for StubLink {
-    fn control(&self) -> Arc<dyn PhoneControl> {
-        Arc::new(StubLink(self.0))
-    }
-
-    fn night_mode(&self, _on: bool) -> bool {
-        false
-    }
-
-    fn keyframe(&self, _screen: ScreenKind) {}
-
-    fn heard_nanos(&self) -> u64 {
-        0
-    }
 }
 
 /// Hears the debug log, and passes every call on to `inner`.

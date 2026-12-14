@@ -12,18 +12,11 @@ use cars_core::Diag;
 use cars_plist::Dict;
 use parking_lot::Mutex;
 
+use crate::carplay::link::CarPlayLinks;
 use crate::commands::{AudioDuckCommands, describe_command};
 use crate::{SessionError, WirelessParts};
 
 pub type NewParts = Arc<dyn Fn() -> Result<Arc<dyn WirelessParts>, SessionError> + Send + Sync>;
-
-/// Which of a connection's AirPlay sessions is the live link (CarPlayLinks); the bring-up reports to it.
-pub trait SessionLinks: Send + Sync {
-    fn active(&self, session: &Arc<AirPlaySession>);
-    fn ended(&self, session: &Arc<AirPlaySession>);
-    /// `session`'s feedback: the live link's sign of life, another session's none.
-    fn heard(&self, session: SessionId);
-}
 
 /// Returned by [`BringUpStack::own`] into a bring-up whose stack was closed meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +235,7 @@ pub struct BringUpSessions {
     stack: Arc<BringUpStack>,
     listener: Arc<dyn AirPlaySessionListener>,
     ducks: Arc<AudioDuckCommands>,
-    links: Arc<dyn SessionLinks>,
+    links: Arc<CarPlayLinks>,
     is_current: Arc<dyn Fn() -> bool + Send + Sync>,
     ended: Arc<dyn Fn() + Send + Sync>,
     log: Diag,
@@ -253,7 +246,7 @@ impl BringUpSessions {
         stack: Arc<BringUpStack>,
         listener: Arc<dyn AirPlaySessionListener>,
         ducks: Arc<AudioDuckCommands>,
-        links: Arc<dyn SessionLinks>,
+        links: Arc<CarPlayLinks>,
         is_current: Arc<dyn Fn() -> bool + Send + Sync>,
         ended: Arc<dyn Fn() + Send + Sync>,
         log: Diag,

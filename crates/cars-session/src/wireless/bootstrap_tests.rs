@@ -532,3 +532,23 @@ fn screaming_names_match_the_kotlin_enums() {
     assert_eq!(screaming("ChannelClosed"), "CHANNEL_CLOSED");
     assert_eq!(screaming("WifiConfigSent"), "WIFI_CONFIG_SENT");
 }
+
+#[test]
+fn the_carplay_mapping_knows_a_paired_iphone_and_keeps_the_name_it_started_with() {
+    let started = session_config(30_000);
+    let carplay = WirelessCarPlay::new(&started, Arc::new(|_| {}));
+    assert!(!(carplay.iphone_known)());
+
+    started.pairings.save("iphone", &[1; 32]);
+    assert!((carplay.iphone_known)());
+
+    let now = SessionConfig {
+        device_name: "renamed".to_owned(),
+        car_label: "Car".to_owned(),
+        ..session_config(30_000)
+    };
+    let air_play = (carplay.air_play)(&now);
+    assert_eq!(air_play.device_name, started.device_name);
+    assert_eq!(air_play.oem_label, "Car");
+    assert_eq!(air_play.port, CarPlayConfig::PORT);
+}

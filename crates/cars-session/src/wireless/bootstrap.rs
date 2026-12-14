@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cars_airplay::{
-    AirPlayConfig, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, IapTunnelHandler, MediaSink, Session,
+    AirPlayConfig, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, IapTunnelHandler, MediaSink,
 };
 use cars_core::net::{NetStack, OsNetStack};
 use cars_core::{Closeable, Diag, DuplexStream};
@@ -18,11 +18,12 @@ use cars_iap2::{
     Iap2Session, Iap2WirelessCarPlayEndpoint, Iap2WirelessControlClient, Iap2WirelessIdentification,
     Iap2WirelessLinkRole, WirelessControlArgs,
 };
-use cars_plist::Dict;
 use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 
 use super::endpoint::{build_endpoint, desktop_identification};
-use super::stack::{BringUpSessions, BringUpStack, NewParts, SessionLinks, StackClosed};
+use super::stack::{BringUpSessions, BringUpStack, NewParts, StackClosed};
+use crate::carplay::config::CarPlayConfig;
+use crate::carplay::link::{CarPlayLinks, Keyframes, reporting_feedback};
 use crate::commands::AudioDuckCommands;
 use crate::data::feed::{DataLink, PhoneDataTap};
 use crate::listener::{AirPlayListener, SessionFactory};
@@ -40,15 +41,28 @@ pub type StatusCallback = Arc<dyn Fn(LinkStatus) + Send + Sync>;
 pub type LinkCallback = Arc<dyn Fn(Option<Arc<dyn PhoneLink>>) + Send + Sync>;
 pub type NewLocation = Arc<dyn Fn() -> Option<Arc<dyn Iap2LocationProvider>> + Send + Sync>;
 
-/// What the bring-up takes from the app's CarPlay mapping: CarPlayConfig, CarPlayLinks and the saved pairings.
+/// What the bring-up takes from the app's CarPlay mapping: CarPlayConfig, the screens' keyframe request for each
+/// live link (CarPlayLinks) and the saved pairings.
 #[derive(Clone)]
 pub struct WirelessCarPlay {
     /// What the phone is told, from this bring-up's reading of the settings.
     pub air_play: Arc<dyn Fn(&SessionConfig) -> AirPlayConfig + Send + Sync>,
-    /// Makes the tracker of the live link, which reports each link that goes live, and None as it ends.
-    pub links: Arc<dyn Fn(LinkCallback) -> Arc<dyn SessionLinks> + Send + Sync>,
+    pub keyframes: Keyframes,
     /// Whether the phone paired with this receiver before: a saved AirPlay pairing.
     pub iphone_known: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl WirelessCarPlay {
+    /// [CarPlayConfig] for each connection, keyed to the name `config` started with, and `config`'s pairings.
+    pub fn new(config: &SessionConfig, keyframes: Keyframes) -> Self {
+        let started = config.clone();
+        let pairings = config.pairings.clone();
+        Self {
+            air_play: Arc::new(move |now| CarPlayConfig::air_play_now(&started, now)),
+            keyframes,
+            iphone_known: Arc::new(move || !pairings.is_empty()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,7 +117,7 @@ pub struct WirelessBootstrap {
     wakes: Mutex<u64>,
     woken: Condvar,
     ducks: Arc<AudioDuckCommands>,
-    links: Arc<dyn SessionLinks>,
+    links: Arc<CarPlayLinks>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(test)]
     listeners: Mutex<Vec<Arc<AirPlayListener>>>,
@@ -129,7 +143,7 @@ impl WirelessBootstrap {
                     on_link(link);
                 }
             });
-            let links = (carplay.links)(report);
+            let links = Arc::new(CarPlayLinks::new(carplay.keyframes.clone(), report));
             let logger = listener.clone();
             let log: Diag = Arc::new(move |message: &str| logger.on_debug_log(message));
             Self {
@@ -329,10 +343,11 @@ impl WirelessBootstrap {
             .or(info.host_address)
             .ok_or_else(|| SessionError::Network("Wi-Fi adapter has no usable address".to_owned()))?;
         let air_play = (self.carplay.air_play)(&now);
-        let media: Arc<dyn AirPlayMediaHandler> = Arc::new(ReportingFeedback {
-            engine: parts.media(self.sink.clone(), air_play.microphone),
-            links: self.links.clone(),
-        });
+        let links = self.links.clone();
+        let media = reporting_feedback(
+            parts.media(self.sink.clone(), air_play.microphone),
+            Arc::new(move |session| links.heard(session)),
+        );
         let radio = parts.radio_address()?;
         let mut session_config = air_play;
         session_config.bt_mac = radio.clone();
@@ -639,59 +654,6 @@ impl PhoneConnection for WirelessBootstrap {
     /// Each session that goes active as its link, and None once that one ends; a retired stack's end unheard.
     fn set_on_link(&self, f: LinkCallback) {
         *self.on_link.write() = f;
-    }
-}
-
-/// This media handler, telling the links first of each feedback the iPhone sends, the session's sign of life.
-struct ReportingFeedback {
-    engine: Arc<dyn AirPlayMediaHandler>,
-    links: Arc<dyn SessionLinks>,
-}
-
-impl AirPlayMediaHandler for ReportingFeedback {
-    fn on_screen(&self, session: &Session, stream_type: i32, stream: &Dict) -> Option<u16> {
-        self.engine.on_screen(session, stream_type, stream)
-    }
-
-    fn on_audio(&self, session: &Session, stream_type: i32, stream: &Dict) -> Option<Dict> {
-        self.engine.on_audio(session, stream_type, stream)
-    }
-
-    fn on_data_stream(&self, session: &Session, stream: &Dict) -> Option<Dict> {
-        self.engine.on_data_stream(session, stream)
-    }
-
-    fn on_buffered_audio(&self, session: &Session, stream: &Dict) -> Option<Dict> {
-        self.engine.on_buffered_audio(session, stream)
-    }
-
-    fn on_buffered_audio_control(&self, session: &Session, method: &str, body: &Dict) -> Option<Dict> {
-        self.engine.on_buffered_audio_control(session, method, body)
-    }
-
-    fn on_feedback(&self, session: &Session) -> Option<Dict> {
-        self.links.heard(session.id());
-        self.engine.on_feedback(session)
-    }
-
-    fn on_teardown(&self, session: &Session, stream_type: i32) {
-        self.engine.on_teardown(session, stream_type);
-    }
-
-    fn on_session_closed(&self, session: &Session) {
-        self.engine.on_session_closed(session);
-    }
-
-    fn set_iap_tunnel_handler(&self, handler: Option<IapTunnelHandler>) {
-        self.engine.set_iap_tunnel_handler(handler);
-    }
-
-    fn on_setup_response_sent(&self, session: &Session) {
-        self.engine.on_setup_response_sent(session);
-    }
-
-    fn on_audio_duck(&self, session: &Session, ducked: bool, params: &Dict) {
-        self.engine.on_audio_duck(session, ducked, params);
     }
 }
 
