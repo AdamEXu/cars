@@ -1,48 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/network/WirelessHostAddress.kt).
 
-use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::net::IpAddr;
+
+pub use cars_core::net::ScopedAddress;
 
 use super::address_policy::{HotspotAddressPolicy, is_link_local};
-
-/// An address with the interface scope Java carries inside `Inet6Address`; `scope_id` is 0 when unscoped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ScopedAddress {
-    pub address: IpAddr,
-    pub scope_id: u32,
-}
-
-impl ScopedAddress {
-    pub fn new(address: IpAddr, scope_id: u32) -> Self {
-        Self { address, scope_id }
-    }
-
-    pub fn unscoped(address: IpAddr) -> Self {
-        Self::new(address, 0)
-    }
-
-    pub fn socket_addr(&self, port: u16) -> SocketAddr {
-        match self.address {
-            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), port),
-            IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, self.scope_id)),
-        }
-    }
-}
-
-impl From<IpAddr> for ScopedAddress {
-    fn from(address: IpAddr) -> Self {
-        Self::unscoped(address)
-    }
-}
-
-impl std::fmt::Display for ScopedAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.address {
-            IpAddr::V6(v6) if self.scope_id > 0 => write!(f, "{v6}%{}", self.scope_id),
-            address => write!(f, "{address}"),
-        }
-    }
-}
 
 fn scoped_link_local(addresses: &[IpAddr], interface_index: u32) -> Option<ScopedAddress> {
     if interface_index == 0 {
@@ -106,14 +69,14 @@ mod tests {
     #[test]
     fn scoped_link_local_is_used_when_the_access_point_has_no_ipv4() {
         let result = wireless_host_address(&[ip("fe80::1234")], 7).unwrap();
-        assert!(is_link_local(&result.address));
-        assert_eq!(result.scope_id, 7);
+        assert!(is_link_local(&result.address()));
+        assert_eq!(result.scope_id(), 7);
     }
 
     #[test]
     fn replaces_scope_from_another_interface() {
         let result = wireless_host_address(&[ip("fe80::1234")], 8).unwrap();
-        assert_eq!(result.scope_id, 8);
+        assert_eq!(result.scope_id(), 8);
     }
 
     #[test]
@@ -134,8 +97,8 @@ mod tests {
     fn station_discovery_covers_both_families_while_the_endpoint_is_ipv4() {
         let addresses = [ip("fe80::1234"), ip("192.168.128.10"), ip("2001:db8::1")];
         let hosts = existing_wifi_host_addresses(&addresses, 7);
-        assert_eq!(hosts.first().unwrap().address, ip("192.168.128.10"));
-        assert_eq!(hosts.last().unwrap().scope_id, 7);
+        assert_eq!(hosts.first().unwrap().address(), ip("192.168.128.10"));
+        assert_eq!(hosts.last().unwrap().scope_id(), 7);
         assert_eq!(
             wireless_host_address(&addresses, 7),
             Some(ScopedAddress::unscoped(ip("192.168.128.10")))
@@ -165,19 +128,5 @@ mod tests {
             existing_wifi_host_addresses(&[ip("fe80::1")], 7),
             vec![scoped("fe80::1", 7)]
         );
-    }
-
-    #[test]
-    fn a_scoped_address_builds_a_scoped_socket_address_and_prints_its_zone() {
-        let address = scoped("fe80::1", 7);
-        match address.socket_addr(7000) {
-            SocketAddr::V6(v6) => {
-                assert_eq!(v6.scope_id(), 7);
-                assert_eq!(v6.port(), 7000);
-            }
-            SocketAddr::V4(_) => panic!("expected IPv6"),
-        }
-        assert_eq!(address.to_string(), "fe80::1%7");
-        assert_eq!(scoped("192.0.2.1", 0).to_string(), "192.0.2.1");
     }
 }

@@ -5,9 +5,7 @@ use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 
-use cars_core::net::{NetStack, TcpListen};
-
-use super::host_address::ScopedAddress;
+use cars_core::net::{NetStack, ScopedAddress, TcpListen};
 
 /// Ports tried, in order, after the preferred port; an ephemeral port is the last resort.
 pub const FALLBACK_PORTS: RangeInclusive<u16> = 7001..=7010;

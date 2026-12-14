@@ -53,6 +53,7 @@ pub struct NicSnapshot {
     pub mac: Option<[u8; 6]>,
     pub index: u32,
     pub up: bool,
+    pub is_p2p: bool,
 }
 
 pub trait PcNetwork: Send + Sync {

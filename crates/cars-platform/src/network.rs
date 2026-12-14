@@ -26,12 +26,14 @@ fn snapshots(interfaces: Vec<Interface>) -> Vec<NicSnapshot> {
         let up = interface.is_oper_up();
         let mac = interface.mac_addr().map(|mac| mac.0);
         let index = interface.index.unwrap_or(0);
+        let is_p2p = interface.is_p2p;
         match nics.iter_mut().find(|nic| nic.name == interface.name) {
             Some(nic) => {
                 if !nic.addresses.contains(&address) {
                     nic.addresses.push(address);
                 }
                 nic.up |= up;
+                nic.is_p2p |= is_p2p;
                 if nic.mac.is_none() {
                     nic.mac = mac;
                 }
@@ -46,6 +48,7 @@ fn snapshots(interfaces: Vec<Interface>) -> Vec<NicSnapshot> {
                 mac,
                 index,
                 up,
+                is_p2p,
             }),
         }
     }

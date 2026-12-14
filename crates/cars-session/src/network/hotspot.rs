@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/network/WirelessHotspotManager.kt).
 
-use std::net::IpAddr;
-
+use cars_core::net::ScopedAddress;
 use cars_iap2::Iap2WirelessSecurity;
 
 use crate::SessionError;
@@ -36,11 +35,11 @@ pub struct WirelessHotspotInfo {
     pub frequency_mhz: Option<u32>,
     pub bssid: Option<String>,
     pub interface_name: Option<String>,
-    pub host_address: Option<IpAddr>,
+    pub host_address: Option<ScopedAddress>,
     pub band_label: String,
     pub backend: WirelessHotspotBackend,
     /// Addresses on the selected interface that discovery and TCP must both serve.
-    pub host_addresses: Vec<IpAddr>,
+    pub host_addresses: Vec<ScopedAddress>,
     /// Wi-Fi AP hint for 0x5703; independent of the receiver's AirPlay identity in `bssid`.
     pub access_point_bssid: Option<[u8; 6]>,
 }

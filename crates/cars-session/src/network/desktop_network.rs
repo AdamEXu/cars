@@ -4,10 +4,11 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use cars_core::net::ScopedAddress;
 use cars_platform::{NicSnapshot, PcNetwork};
 use parking_lot::Mutex;
 
-use super::address_policy::{HotspotAddressPolicy, is_link_local};
+use super::address_policy::{HotspotAddressPolicy, is_link_local, usable};
 use super::hotspot::{WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager};
 use crate::{SessionError, WifiConfig};
 
@@ -29,6 +30,8 @@ fn illegal_state(message: &str) -> SessionError {
     SessionError::IllegalState(message.to_owned())
 }
 
+/// Global IPv6 is excluded on purpose, unlike the Kotlin original: the Ethernet path has no global IPv6, and
+/// temporary or newly assigned addresses show up right when `validate_ready` compares snapshots.
 fn host_addresses_of(nic: &NicSnapshot) -> Vec<IpAddr> {
     nic.addresses
         .iter()
@@ -37,17 +40,33 @@ fn host_addresses_of(nic: &NicSnapshot) -> Vec<IpAddr> {
         .collect()
 }
 
+fn scoped(nic: &NicSnapshot, address: IpAddr) -> ScopedAddress {
+    if address.is_ipv6() && is_link_local(&address) {
+        ScopedAddress::new(address, nic.index)
+    } else {
+        ScopedAddress::unscoped(address)
+    }
+}
+
 fn is_usable(nic: &NicSnapshot) -> bool {
     nic.up && HotspotAddressPolicy::select(&host_addresses_of(nic)).is_some()
 }
 
-/// The interface named by `selected`, or else the first that is up, not loopback and has a usable address.
+fn has_usable_ipv4(nic: &NicSnapshot) -> bool {
+    nic.addresses.iter().any(|address| address.is_ipv4() && usable(address))
+}
+
+/// The interface named by `selected`, or else the best usable one: first an interface with a usable IPv4
+/// address that is not point-to-point (awdl0, llw0), then the first usable interface of any kind.
 /// A configured name never falls back to another interface.
 pub fn select_interface<'a>(nics: &'a [NicSnapshot], selected: Option<&str>) -> Option<&'a NicSnapshot> {
-    let mut usable = nics.iter().filter(|nic| is_usable(nic));
+    let mut usable_nics = nics.iter().filter(|nic| is_usable(nic));
     match selected.filter(|name| !name.trim().is_empty()) {
-        Some(name) => usable.find(|nic| nic.name == name),
-        None => usable.next(),
+        Some(name) => usable_nics.find(|nic| nic.name == name),
+        None => nics
+            .iter()
+            .find(|nic| is_usable(nic) && !nic.is_p2p && has_usable_ipv4(nic))
+            .or_else(|| usable_nics.next()),
     }
 }
 
@@ -70,7 +89,7 @@ impl DesktopNetwork {
             }
         })?;
         let addresses = host_addresses_of(nic);
-        let host_address = HotspotAddressPolicy::select(&addresses);
+        let host_address = HotspotAddressPolicy::select(&addresses).map(|address| scoped(nic, address));
         Ok(WirelessHotspotInfo {
             ssid: self.saved.ssid.clone(),
             passphrase: self.saved.passphrase.clone(),
@@ -82,7 +101,7 @@ impl DesktopNetwork {
             host_address,
             band_label: "Auto".to_owned(),
             backend: WirelessHotspotBackend::ExistingWifi,
-            host_addresses: addresses,
+            host_addresses: addresses.into_iter().map(|address| scoped(nic, address)).collect(),
             access_point_bssid: None,
         })
     }
@@ -163,6 +182,10 @@ mod tests {
         text.parse().unwrap()
     }
 
+    fn unscoped(text: &str) -> ScopedAddress {
+        ScopedAddress::unscoped(ip(text))
+    }
+
     fn nic(name: &str, addresses: &[&str], up: bool) -> NicSnapshot {
         NicSnapshot {
             name: name.to_owned(),
@@ -171,6 +194,7 @@ mod tests {
             mac: None,
             index: 3,
             up,
+            is_p2p: false,
         }
     }
 
@@ -195,11 +219,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_selection_prefers_a_non_p2p_interface_with_ipv4() {
+        let mut awdl = nic("awdl0", &["fe80::1", "192.168.2.2"], true);
+        awdl.is_p2p = true;
+        let ipv6_only = nic("en1", &["fe80::2"], true);
+        let en0 = adapter("en0", "192.168.1.20");
+        let nics = [awdl.clone(), ipv6_only.clone(), en0.clone()];
+        assert_eq!(select_interface(&nics, None), Some(&en0));
+        assert_eq!(select_interface(&nics, Some("awdl0")), Some(&awdl));
+        assert_eq!(select_interface(&nics, Some("en1")), Some(&ipv6_only));
+    }
+
+    #[test]
+    fn auto_selection_falls_back_to_ipv6_only_and_then_p2p_interfaces() {
+        let ipv6_only = nic("en1", &["fe80::2"], true);
+        let mut awdl = nic("awdl0", &["fe80::1", "192.168.2.2"], true);
+        awdl.is_p2p = true;
+        assert_eq!(
+            select_interface(&[ipv6_only.clone(), awdl.clone()], None),
+            Some(&ipv6_only)
+        );
+        assert_eq!(select_interface(&[awdl.clone(), ipv6_only.clone()], None), Some(&awdl));
+        assert_eq!(select_interface(&[awdl.clone()], None), Some(&awdl));
+        let link_local_v4 = nic("en2", &["169.254.1.2", "fe80::3"], true);
+        let en0 = adapter("en0", "10.0.0.2");
+        assert_eq!(
+            select_interface(&[link_local_v4.clone(), en0.clone()], None),
+            Some(&en0)
+        );
+    }
+
+    #[test]
     fn adapter_identity_survives_dhcp_and_does_not_fall_back_to_another_adapter() {
         let pc = FakeNetwork::new(vec![adapter("a", "192.168.1.20")]);
         let network = DesktopNetwork::new(saved(Some("a")), pc.clone());
         let info = start(&network);
-        assert_eq!(info.host_address, Some(ip("192.168.1.20")));
+        assert_eq!(info.host_address, Some(unscoped("192.168.1.20")));
         assert_eq!(info.ssid, "Router");
         assert_eq!(info.passphrase, "test-password");
         assert_eq!(info.access_point_bssid, None);
@@ -211,7 +266,7 @@ mod tests {
         ));
         assert_eq!(
             start(&DesktopNetwork::new(saved(Some("a")), pc.clone())).host_address,
-            Some(ip("192.168.1.21"))
+            Some(unscoped("192.168.1.21"))
         );
         pc.set(vec![adapter("b", "192.168.1.20")]);
         assert!(matches!(network.validate_ready(), Err(SessionError::IllegalState(_))));
@@ -230,8 +285,11 @@ mod tests {
         let pc = FakeNetwork::new(vec![nic("en0", &["fe80::1", "192.168.1.20"], true)]);
         let info = start(&DesktopNetwork::new(saved(None), pc));
         assert_eq!(info.interface_name.as_deref(), Some("en0"));
-        assert_eq!(info.host_address, Some(ip("192.168.1.20")));
-        assert_eq!(info.host_addresses, vec![ip("fe80::1"), ip("192.168.1.20")]);
+        assert_eq!(info.host_address, Some(unscoped("192.168.1.20")));
+        assert_eq!(
+            info.host_addresses,
+            vec![ScopedAddress::new(ip("fe80::1"), 3), unscoped("192.168.1.20")]
+        );
         assert_eq!(info.security, Iap2WirelessSecurity::WpaWpa2);
         assert_eq!(info.channel, 0);
         assert_eq!(info.frequency_mhz, None);
@@ -248,7 +306,7 @@ mod tests {
         let pc = FakeNetwork::new(vec![lo, down, wlan]);
         let info = start(&DesktopNetwork::new(saved(None), pc));
         assert_eq!(info.interface_name.as_deref(), Some("wlan0"));
-        assert_eq!(info.host_addresses, vec![ip("192.168.1.20")]);
+        assert_eq!(info.host_addresses, vec![unscoped("192.168.1.20")]);
     }
 
     #[test]
@@ -283,8 +341,10 @@ mod tests {
     fn link_local_ipv6_alone_is_usable() {
         let pc = FakeNetwork::new(vec![nic("wlan0", &["fe80::1", "2001:db8::1"], true)]);
         let info = start(&DesktopNetwork::new(saved(None), pc));
-        assert_eq!(info.host_address, Some(ip("fe80::1")));
-        assert_eq!(info.host_addresses, vec![ip("fe80::1")]);
+        let scoped_link_local = ScopedAddress::new(ip("fe80::1"), 3);
+        assert_eq!(info.host_address, Some(scoped_link_local));
+        assert_eq!(info.host_addresses, vec![scoped_link_local]);
+        assert_eq!(scoped_link_local.scope_id(), 3);
     }
 
     #[test]
