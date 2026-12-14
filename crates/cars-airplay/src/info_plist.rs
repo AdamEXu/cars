@@ -6,7 +6,8 @@ use cars_plist::{Dict, Value, dict};
 use crate::buffered_audio::BufferedAudioStream;
 use crate::display::settings::AirPlayDisplaySettings;
 use crate::hid::AirPlayHid;
-use crate::video_in_car::{VideoInCar, java_round};
+use crate::java_math::java_round;
+use crate::video_in_car::VideoInCar;
 use crate::{AirPlayConfig, AirPlayDisplayConfig, AirPlayInsets, AirPlayViewArea};
 
 const STREAM_TYPE_MAIN_SCREEN: i32 = 110;

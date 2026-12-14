@@ -8,6 +8,8 @@ use base64::Engine as _;
 use cars_plist::{Dict, Value, dict};
 use parking_lot::{Mutex, MutexGuard};
 
+use crate::java_math::java_round;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoPlaybackDelivery {
     Sent,
@@ -402,16 +404,6 @@ fn millis(seconds: f64) -> i32 {
     ((seconds * 1000.0) as i64).clamp(0, i64::from(i32::MAX)) as i32
 }
 
-/// Java's Math.round: rounds half up.
-pub(crate) fn java_round(value: f64) -> i64 {
-    let floor = value.floor();
-    if value - floor >= 0.5 {
-        (floor + 1.0) as i64
-    } else {
-        floor as i64
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -784,13 +776,5 @@ mod tests {
                 "item" => dict! { "uuid" => "94FF" },
             }
         );
-    }
-
-    #[test]
-    fn java_round_rounds_half_up() {
-        assert_eq!(java_round(2.5), 3);
-        assert_eq!(java_round(-2.5), -2);
-        assert_eq!(java_round(61_500.0), 61_500);
-        assert_eq!(java_round(0.499_999_999_999_999_94), 0);
     }
 }
