@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cars_media::{PixelFormat, VideoFrame};
+use cars_media::{ColorSpace, PixelFormat, VideoFrame};
 use cars_session::data::bus::PhoneDataBus;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
@@ -104,6 +104,7 @@ impl HudWindow {
             planes: vec![pixmap.take()],
             strides: vec![width as usize * 4],
             sender_nanos: 0,
+            color: ColorSpace::default(),
         };
         if let Err(error) = self.renderer.upload(&frame) {
             tracing::warn!("the HUD was not drawn: {error:#}");
