@@ -60,6 +60,7 @@ fun main(args: Array<String>) {
     val vectors = Vectors(File(args.single()))
     vectors.crypto()
     vectors.framing()
+    vectors.info()
     vectors.pairing()
     vectors.media()
     vectors.transport()

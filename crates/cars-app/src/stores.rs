@@ -737,7 +737,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "PairingStore is implemented by T1-04"]
     fn pairing_store_saves_through_its_hook_and_reloads() {
         let dir = TempDir::new();
         let store = load_pairings(dir.path()).unwrap();

@@ -4,6 +4,7 @@
 use std::ops::RangeInclusive;
 
 use crate::config::{AirPlayDisplayConfig, AirPlayInsets};
+use crate::java_math::java_round_to_int;
 
 /// What the dashboard shows: one of the cluster contents the iPhone lists in `altScreenURLs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,7 +130,7 @@ impl CarPlayClusterDisplay {
             width_pixels: width,
             height_pixels: height,
             width_physical_mm: Some(Self::WIDTH_PHYSICAL_MM),
-            height_physical_mm: Some(java_math_round_to_int(
+            height_physical_mm: Some(java_round_to_int(
                 f64::from(Self::WIDTH_PHYSICAL_MM) * f64::from(height) / f64::from(width),
             )),
             fps: Self::FPS,
@@ -186,10 +187,6 @@ impl CarPlayClusterDisplay {
 
 fn round_to8(value: f64) -> i32 {
     ((((value / 8.0) + 0.5).floor() as i64).wrapping_mul(8) as i32).max(8)
-}
-
-fn java_math_round_to_int(value: f64) -> i32 {
-    ((value + 0.5).floor() as i64) as i32
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ Every setup needs an MFi identity first (see [MFi identity](#mfi-identity)). Wit
 
 On the first run cars writes `config.toml` there, with every setting present and commented. Use `--config <file>` to load a different file. The same directory holds the pairing records and logs cars creates; leave those files alone.
 
-`cars devices` lists the USB iPhones, paired Bluetooth phones and audio devices it can see, which helps with the settings below.
+`cars devices` lists the USB iPhones and paired Bluetooth phones it can see. Audio device listing is currently unavailable.
 
 ## MFi identity
 

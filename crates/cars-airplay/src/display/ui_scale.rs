@@ -3,6 +3,7 @@
 
 use crate::AirPlayError;
 use crate::config::{AirPlayDisplayConfig, AirPlayInsets};
+use crate::java_math::java_round_to_int;
 
 pub struct CarPlayUiScale;
 
@@ -62,15 +63,11 @@ fn scale_insets(
     display: &AirPlayDisplayConfig,
 ) -> Option<AirPlayInsets> {
     value.map(|insets| AirPlayInsets {
-        top: round_to_int(f64::from(insets.top) * f64::from(height) / f64::from(display.height_pixels)),
-        bottom: round_to_int(f64::from(insets.bottom) * f64::from(height) / f64::from(display.height_pixels)),
-        left: round_to_int(f64::from(insets.left) * f64::from(width) / f64::from(display.width_pixels)),
-        right: round_to_int(f64::from(insets.right) * f64::from(width) / f64::from(display.width_pixels)),
+        top: java_round_to_int(f64::from(insets.top) * f64::from(height) / f64::from(display.height_pixels)),
+        bottom: java_round_to_int(f64::from(insets.bottom) * f64::from(height) / f64::from(display.height_pixels)),
+        left: java_round_to_int(f64::from(insets.left) * f64::from(width) / f64::from(display.width_pixels)),
+        right: java_round_to_int(f64::from(insets.right) * f64::from(width) / f64::from(display.width_pixels)),
     })
-}
-
-fn round_to_int(value: f64) -> i32 {
-    (value + 0.5).floor() as i32
 }
 
 #[cfg(test)]

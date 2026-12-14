@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use cars_core::DuplexStream;
 use cars_core::bytes::to_hex_string;
-use cars_core::net::{NetStack, TcpConn, TcpListen, UdpSock};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen, UdpSock};
 use cars_core::time::nano_time;
 use cars_crypto::RandomSource;
 use cars_mfi::MfiAuthenticator;
@@ -55,6 +55,10 @@ pub trait SessionHandle: Send + Sync {
     fn close(&self);
     fn net(&self) -> Arc<dyn NetStack>;
     fn remote_address(&self) -> Option<IpAddr>;
+    /// The control connection's peer with its IPv6 zone: the OS stack cannot reach a link-local peer without it.
+    fn remote_scoped_address(&self) -> Option<ScopedAddress> {
+        self.remote_address().map(ScopedAddress::unscoped)
+    }
     fn local_address(&self) -> Option<IpAddr>;
     fn shared_secret(&self) -> Option<Vec<u8>>;
     fn video_in_car(&self) -> bool;

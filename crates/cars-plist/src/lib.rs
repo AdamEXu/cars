@@ -13,6 +13,7 @@ pub enum PlistError {
     Unsupported(String),
 }
 
+/// A plist value. The binary decoder rejects the null marker.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),

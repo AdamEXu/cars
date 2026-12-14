@@ -57,6 +57,9 @@ impl DuplexStream for PipeEnd {
                 return Err(broken_pipe("stream closed"));
             }
             if !state.bytes.is_empty() {
+                if max_bytes == 0 {
+                    return Ok(None);
+                }
                 let count = max_bytes.min(state.bytes.len());
                 return Ok(Some(state.bytes.drain(..count).collect()));
             }
@@ -129,6 +132,14 @@ mod tests {
         assert_eq!(a.recv(16, 50).unwrap(), None);
         assert!(started.elapsed() >= Duration::from_millis(45));
         assert_eq!(a.recv(16, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_zero_byte_read_is_never_mistaken_for_end_of_stream() {
+        let (a, b) = duplex_pair();
+        a.send(b"data").unwrap();
+        assert_eq!(b.recv(0, 100).unwrap(), None);
+        assert_eq!(b.recv(64, 100).unwrap(), Some(b"data".to_vec()));
     }
 
     #[test]

@@ -25,5 +25,8 @@ symphonia.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+cars-crypto.workspace = true
+
 [lints]
 workspace = true

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cars_core::Diag;
 use cars_plist::Dict;
 
-use crate::{AudioFormat, MicrophoneConfig, VideoCodec};
+use crate::{AudioFormat, MicrophoneConfig, MicrophoneUplink, VideoCodec};
 
 /// Identity of one CarPlay audio stream: the stream type plus its CarPlay audio type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +16,10 @@ pub struct AudioStreamId {
 }
 
 /// Rendering seam for the decrypted CarPlay media streams. Every method has an empty default.
+///
+/// Callbacks can run on session control, media stream, or timer threads. The media engine serializes its sink control
+/// callbacks across sessions. A callback must return without waiting for another thread that can enter the media
+/// handler, including a control thread processing session shutdown.
 pub trait MediaSink: Send + Sync {
     fn on_video_codec(&self, stream_type: i32, codec: VideoCodec) {
         let _ = (stream_type, codec);
@@ -54,8 +58,9 @@ pub trait MediaSink: Send + Sync {
         let _ = id;
     }
 
-    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig) {
-        let _ = (id, config);
+    /// `uplink` belongs to the session that set the stream up: keep it with the stream, not the sink.
+    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig, uplink: &MicrophoneUplink) {
+        let _ = (id, config, uplink);
     }
 
     fn on_microphone_stopped(&self, id: &AudioStreamId) {
