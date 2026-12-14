@@ -24,6 +24,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 cars-testkit.workspace = true
+cms.workspace = true
+p256.workspace = true
 
 [lints]
 workspace = true
