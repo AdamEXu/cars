@@ -133,6 +133,16 @@ impl CarPlayLinks {
         (self.report)(None);
     }
 
+    /// A retired bring-up's sessions end unheard: the live link, if `owned` names its session, ends now instead,
+    /// so the app lets go of the session.
+    pub fn retired(&self, owned: impl Fn(&Arc<AirPlaySession>) -> bool) {
+        let guard = self.live.lock();
+        let live = guard.borrow().as_ref().map(|link| link.session.clone());
+        if let Some(session) = live.filter(|session| owned(session)) {
+            self.ended(&session);
+        }
+    }
+
     /// `session`'s feedback: the live link's sign of life, another session's none.
     pub fn heard(&self, session: &Session) {
         let guard = self.live.lock();
@@ -384,6 +394,22 @@ mod tests {
         assert_eq!(reported.len(), 3);
         assert_eq!(address(&reported[0]), address(&reported[1]));
         assert_ne!(address(&reported[1]), address(&reported[2]));
+    }
+
+    #[test]
+    fn a_retired_bring_up_ends_only_its_own_live_link() {
+        let (reported, links) = recording_links();
+        let session = idle_session();
+        links.active(&session);
+
+        links.retired(|_| false);
+        assert!(links.live().is_some());
+        links.retired(|retired| Arc::ptr_eq(retired, &session));
+
+        assert!(links.live().is_none());
+        let reported = reported.lock();
+        assert_eq!(reported.len(), 2);
+        assert!(reported[1].is_none());
     }
 
     #[test]

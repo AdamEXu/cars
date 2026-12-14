@@ -35,13 +35,10 @@ use super::start_again::WiredStartAgain;
 use super::start_watchdog::{
     ConnectionIoDiagnostics, ConnectionIoOperation, ConnectionIoResult, Schedule, TimerAction, WiredStartWatchdog,
 };
+use crate::carplay::config::CarPlayConfig;
+use crate::carplay::link::{CarPlayLinks, Keyframes, reporting_feedback};
 use crate::network::port_selector::{FALLBACK_PORTS, bind_all};
 use crate::{LinkStatus, PhoneConnection, PhoneLink, SessionConfig, SessionError, WiredParts};
-
-/// Builds the AirPlay receiver settings the phone is told of from one bring-up's reading of the settings.
-pub type AirPlayConfigFn = Arc<dyn Fn(&SessionConfig) -> Result<AirPlayConfig, SessionError> + Send + Sync>;
-/// Makes the app's handle on a session that went active.
-pub type LinkFactory = Arc<dyn Fn(&Arc<AirPlaySession>) -> Arc<dyn PhoneLink> + Send + Sync>;
 
 type StatusListener = Arc<dyn Fn(LinkStatus) + Send + Sync>;
 type LinkListener = Arc<dyn Fn(Option<Arc<dyn PhoneLink>>) + Send + Sync>;
@@ -202,13 +199,11 @@ pub struct WiredBootstrap {
     listener: Arc<dyn AirPlaySessionListener>,
     retry_millis: u64,
     parts: Arc<dyn WiredParts>,
-    air_play: AirPlayConfigFn,
     host_id: String,
     system_buid: String,
     on_status: RwLock<StatusListener>,
     on_link: RwLock<LinkListener>,
-    new_link: RwLock<Option<LinkFactory>>,
-    linked: Mutex<Option<SessionId>>,
+    links: Arc<CarPlayLinks>,
     state: ReentrantMutex<RefCell<State>>,
     wake: Mutex<u64>,
     woken: Condvar,
@@ -217,39 +212,41 @@ pub struct WiredBootstrap {
 }
 
 impl WiredBootstrap {
+    /// `keyframes` is the screens' keyframe request each live link makes (CarPlayMediaSink::keyframe).
     pub fn new(
         config: SessionConfig,
         sink: Arc<dyn MediaSink>,
         listener: Arc<dyn AirPlaySessionListener>,
         retry_millis: u64,
         parts: Arc<dyn WiredParts>,
-        air_play: AirPlayConfigFn,
+        keyframes: Keyframes,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|this| Self {
+        Arc::new_cyclic(|this: &Weak<Self>| Self {
             this: this.clone(),
             config,
             sink,
             listener,
             retry_millis,
             parts,
-            air_play,
+            links: Arc::new(CarPlayLinks::new(keyframes, {
+                let reporter = this.clone();
+                Arc::new(move |link| {
+                    if let Some(bootstrap) = reporter.upgrade() {
+                        let on_link = bootstrap.on_link.read().clone();
+                        on_link(link);
+                    }
+                })
+            })),
             host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
             system_buid: uuid::Uuid::new_v4().to_string().to_uppercase(),
             on_status: RwLock::new(Arc::new(|_| {})),
             on_link: RwLock::new(Arc::new(|_| {})),
-            new_link: RwLock::new(None),
-            linked: Mutex::new(None),
             state: ReentrantMutex::new(RefCell::new(State::default())),
             wake: Mutex::new(0),
             woken: Condvar::new(),
             threads: Arc::new(Threads::default()),
             attempts: AtomicU64::new(0),
         })
-    }
-
-    /// Makes the link each session that goes active is heard as; without one, links go unheard.
-    pub fn set_link_factory(&self, factory: Option<LinkFactory>) {
-        *self.new_link.write() = factory;
     }
 
     fn status(&self, status: LinkStatus) {
@@ -296,6 +293,8 @@ impl WiredBootstrap {
         let retired = guard.borrow_mut().current.take();
         if let Some(stack) = retired {
             stack.close();
+            self.links
+                .retired(|session| stack.active.lock().contains(&session.id()));
         }
     }
 
@@ -362,28 +361,6 @@ impl WiredBootstrap {
                 let _ = cancel.try_send(());
             })
         })
-    }
-
-    fn link_active(&self, session: &Arc<AirPlaySession>) {
-        let Some(factory) = self.new_link.read().clone() else {
-            return;
-        };
-        *self.linked.lock() = Some(session.id());
-        let link = factory(session);
-        let listener = self.on_link.read().clone();
-        listener(Some(link));
-    }
-
-    fn link_ended(&self, session: &Arc<AirPlaySession>) {
-        {
-            let mut linked = self.linked.lock();
-            if *linked != Some(session.id()) {
-                return;
-            }
-            *linked = None;
-        }
-        let listener = self.on_link.read().clone();
-        listener(None);
     }
 
     fn bring_up(&self, stack: Arc<WiredStack>) {
@@ -488,8 +465,12 @@ impl WiredBootstrap {
             .parts
             .mfi()
             .ok_or_else(|| UsbError::DeviceUnavailable("MFi coprocessor client is unavailable".into()))?;
-        let air_play = (self.air_play)(&self.config)?;
-        let media = self.parts.media(self.sink.clone(), air_play.microphone);
+        let air_play = CarPlayConfig::air_play(&self.config);
+        let links = self.links.clone();
+        let media = reporting_feedback(
+            self.parts.media(self.sink.clone(), air_play.microphone),
+            Arc::new(move |session| links.heard(session)),
+        );
         let address = ScopedAddress::new(IpAddr::V6(link.host_address), link.scope_id);
         let airplay = WiredAirPlay::bind(link.net.as_ref(), address, air_play.port, &diag)?;
         stack.own(airplay.clone())?;
@@ -797,7 +778,7 @@ impl AirPlaySessionListener for WiredSessions {
         }
         self.listener.on_session_active(session);
         if let Some(bootstrap) = self.bootstrap.upgrade() {
-            bootstrap.link_active(session);
+            bootstrap.links.active(session);
         }
     }
 
@@ -810,7 +791,7 @@ impl AirPlaySessionListener for WiredSessions {
         let Some(bootstrap) = self.bootstrap.upgrade() else {
             return;
         };
-        bootstrap.link_ended(session);
+        bootstrap.links.ended(session);
         if self.stack.active.lock().remove(&session.id()) {
             bootstrap.restart_stack(&self.stack);
         }

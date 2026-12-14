@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use cars_airplay::{
     AirPlayConfig, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, IapTunnelHandler, MediaSink,
+    SessionHandle,
 };
 use cars_core::net::{NetStack, OsNetStack};
 use cars_core::{Closeable, Diag, DuplexStream};
@@ -222,6 +223,7 @@ impl WirelessBootstrap {
         let guard = self.state.lock();
         guard.borrow_mut().current = None;
         stack.close();
+        self.links.retired(|session| stack.is_active(session.id()));
         self.data.on_session_ended();
     }
 
@@ -651,7 +653,7 @@ impl PhoneConnection for WirelessBootstrap {
         *self.on_status.write() = f;
     }
 
-    /// Each session that goes active as its link, and None once that one ends; a retired stack's end unheard.
+    /// Each session that goes active as its link, and None once that one ends or its stack is retired.
     fn set_on_link(&self, f: LinkCallback) {
         *self.on_link.write() = f;
     }

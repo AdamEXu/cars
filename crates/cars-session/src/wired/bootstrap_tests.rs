@@ -10,8 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cars_airplay::{
-    AirPlayConfig, AirPlayDisplayConfig, AirPlayIdentity, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener,
-    MediaSink, PairingStore,
+    AirPlayIdentity, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, MediaSink, PairingStore,
 };
 use cars_core::net::{NetStack, TcpConn, TcpListen, UdpSock};
 use cars_core::testing::duplex_pair;
@@ -21,7 +20,6 @@ use cars_iap2::{
     CsmSession, Iap2WiredCarPlayEndpoint, Iap2WiredControlResult, Iap2WiredControlStage, Iap2WiredControlTerminal,
     StartAgain, WiredControlArgs,
 };
-use cars_media::ScreenKind;
 use cars_mfi::{MfiAuthenticator, MfiError};
 use cars_testkit::fake_phone::FakePhone;
 use cars_usb::lockdown::carkit::TlsConnect;
@@ -34,7 +32,6 @@ use parking_lot::{Condvar, Mutex};
 
 use super::*;
 use crate::phone::{Dock, Insets, ScreenSpec, TouchMode};
-use crate::{CallKey, KnobInput, MediaKey, PhoneControl, TouchPoint};
 
 const LOCKDOWN_PORT: u16 = 62078;
 const SERVICE_PORT: u16 = 49_152;
@@ -667,34 +664,6 @@ impl AirPlaySessionListener for Listener {
     }
 }
 
-struct NoControl;
-
-impl PhoneControl for NoControl {
-    fn knob(&self, _input: KnobInput, _momentary: bool) {}
-    fn media(&self, _key: MediaKey) {}
-    fn call(&self, _key: CallKey) {}
-    fn voice_assistant(&self) {}
-    fn touch(&self, _points: &[TouchPoint]) {}
-}
-
-struct TestLink;
-
-impl PhoneLink for TestLink {
-    fn control(&self) -> Arc<dyn PhoneControl> {
-        Arc::new(NoControl)
-    }
-
-    fn night_mode(&self, _on: bool) -> bool {
-        false
-    }
-
-    fn keyframe(&self, _screen: ScreenKind) {}
-
-    fn heard_nanos(&self) -> u64 {
-        0
-    }
-}
-
 fn session_config() -> SessionConfig {
     SessionConfig {
         device_name: "Test Car".into(),
@@ -723,18 +692,6 @@ fn session_config() -> SessionConfig {
     }
 }
 
-fn air_play_config() -> AirPlayConfigFn {
-    Arc::new(|config: &SessionConfig| {
-        Ok(AirPlayConfig::new(
-            &config.device_name,
-            "02:00:00:00:00:02",
-            "",
-            "860.6",
-            AirPlayDisplayConfig::new(config.screen.width, config.screen.height),
-        ))
-    })
-}
-
 struct Harness {
     bootstrap: Arc<WiredBootstrap>,
     parts: Arc<FakeParts>,
@@ -752,13 +709,12 @@ impl Harness {
             Arc::new(Listener(events.clone())),
             retry_millis,
             parts.clone(),
-            air_play_config(),
+            Arc::new(|_| {}),
         );
         let statuses = events.clone();
         bootstrap.set_on_status(Arc::new(move |status| statuses.statuses.lock().push(status)));
         let links = events.clone();
         bootstrap.set_on_link(Arc::new(move |link| links.links.lock().push(link.is_some())));
-        bootstrap.set_link_factory(Some(Arc::new(|_| Arc::new(TestLink) as Arc<dyn PhoneLink>)));
         Self {
             bootstrap,
             parts,
@@ -803,7 +759,7 @@ fn bring_up_reaches_start_sent_and_the_phone_session_goes_active() {
     assert_eq!(endpoint.ipv6_addresses, vec!["fe80::2".to_owned()]);
     assert_eq!(endpoint.air_play_port, 7000);
     assert_eq!(endpoint.public_key, harness.config.identity.public_key_hex());
-    assert_eq!(endpoint.source_version, "860.6");
+    assert_eq!(endpoint.source_version, CarPlayConfig::SOURCE_VERSION);
     assert_eq!(endpoint.device_identifier.as_deref(), Some("02:00:00:00:00:02"));
     assert_eq!(
         *harness.parts.available_currents.lock(),
@@ -829,7 +785,7 @@ fn bring_up_reaches_start_sent_and_the_phone_session_goes_active() {
 
     harness.stop_and_check_released();
     assert_eq!(*harness.events.sessions.lock(), vec!["active"]);
-    assert_eq!(*harness.events.links.lock(), vec![true]);
+    assert_eq!(*harness.events.links.lock(), vec![true, false]);
     assert_eq!(harness.parts.attaches(), 1);
 }
 
