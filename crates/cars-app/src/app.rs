@@ -317,6 +317,7 @@ pub(crate) fn session_config(config: &Config, identity: AirPlayIdentity, pairing
         hevc: config.hevc_honored(supports_hevc()),
         microphone: config.audio.microphone,
         buffered_music: config.audio.buffered_music,
+        speech_without_8_and_16_khz: config.audio.clear_navigation_voice,
         right_hand_drive: config.screen.right_hand_drive,
         join_timeout_millis: IPHONE_JOIN_MILLIS,
     }
@@ -2780,6 +2781,17 @@ mod tests {
         assert_eq!((wifi.ssid.as_str(), wifi.passphrase.as_str()), ("Home", PASSPHRASE));
         assert_eq!(session.join_timeout_millis, 30_000);
         assert!(session.microphone && session.buffered_music && !session.hevc);
+        assert!(!session.speech_without_8_and_16_khz);
+    }
+
+    #[test]
+    fn clear_navigation_voice_reaches_the_session() {
+        let dir = TempDir::new();
+        let path = write_config(dir.path(), "[audio]\nclear_navigation_voice = true\n");
+        let config = Config::load_or_create(&path).unwrap();
+        let identity = stores::load_identity(dir.path()).unwrap();
+        let session = session_config(&config, identity, stores::load_pairings(dir.path()).unwrap());
+        assert!(session.speech_without_8_and_16_khz);
     }
 
     #[test]

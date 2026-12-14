@@ -21,7 +21,7 @@ const DEFAULT_WIDTH_MM: u32 = 200;
 const MAX_DEVICE_NAME_BYTES: usize = 63;
 const MAX_SSID_BYTES: usize = 32;
 const SECTIONS: [&str; 6] = ["screen", "wifi", "bluetooth", "mfi", "audio", "video"];
-const KEYS: [&str; 21] = [
+const KEYS: [&str; 22] = [
     "device_name",
     "transport",
     "screen.width",
@@ -42,6 +42,7 @@ const KEYS: [&str; 21] = [
     "audio.input",
     "audio.microphone",
     "audio.buffered_music",
+    "audio.clear_navigation_voice",
     "video.hevc",
 ];
 
@@ -225,6 +226,7 @@ pub(crate) struct AudioConfig {
     pub(crate) input: Option<String>,
     pub(crate) microphone: bool,
     pub(crate) buffered_music: bool,
+    pub(crate) clear_navigation_voice: bool,
 }
 
 impl Default for AudioConfig {
@@ -234,6 +236,7 @@ impl Default for AudioConfig {
             input: None,
             microphone: true,
             buffered_music: true,
+            clear_navigation_voice: false,
         }
     }
 }
@@ -354,6 +357,10 @@ impl Config {
         audio.insert("input".into(), optional(&self.audio.input));
         audio.insert("microphone".into(), Value::Boolean(self.audio.microphone));
         audio.insert("buffered_music".into(), Value::Boolean(self.audio.buffered_music));
+        audio.insert(
+            "clear_navigation_voice".into(),
+            Value::Boolean(self.audio.clear_navigation_voice),
+        );
         root.insert("audio".into(), Value::Table(audio));
 
         let mut video = Table::new();
@@ -535,6 +542,9 @@ impl<'a> Reader<'a> {
         let buffered_music = self
             .boolean("audio.buffered_music")
             .unwrap_or(defaults.audio.buffered_music);
+        let clear_navigation_voice = self
+            .boolean("audio.clear_navigation_voice")
+            .unwrap_or(defaults.audio.clear_navigation_voice);
 
         let hevc = self.boolean("video.hevc").unwrap_or(defaults.video.hevc);
 
@@ -563,6 +573,7 @@ impl<'a> Reader<'a> {
                 input,
                 microphone,
                 buffered_music,
+                clear_navigation_voice,
             },
             video: VideoConfig { hevc },
         }
@@ -728,6 +739,11 @@ pub(crate) const DEFAULT_CONFIG_TEXT: &str = r#"# cars settings. Every setting i
 #microphone = true
 # Let apps send music ahead, so short Wi-Fi gaps do not interrupt it.
 #buffered_music = true
+# Over USB the iPhone can send navigation prompts and Siri's replies as 8 kHz
+# phone-quality audio. Stop offering 8 and 16 kHz for them so it picks a higher
+# rate. Experimental: if prompts go silent, turn it off. Applies at the next
+# connection.
+#clear_navigation_voice = false
 
 [video]
 # Let the iPhone send H.265; honored only in builds with the ffmpeg feature.
@@ -816,6 +832,7 @@ mod tests {
                 input: Some("USB Mic".into()),
                 microphone: false,
                 buffered_music: false,
+                clear_navigation_voice: true,
             },
             video: VideoConfig { hevc: true },
         };

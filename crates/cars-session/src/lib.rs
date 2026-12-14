@@ -89,6 +89,7 @@ pub struct SessionConfig {
     pub hevc: bool,
     pub microphone: bool,
     pub buffered_music: bool,
+    pub speech_without_8_and_16_khz: bool,
     pub right_hand_drive: bool,
     pub join_timeout_millis: u64,
 }

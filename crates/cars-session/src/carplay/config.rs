@@ -90,6 +90,7 @@ impl CarPlayConfig {
             microphone_opus: true,
             video_in_car: false,
             main_buffered_audio: config.buffered_music,
+            speech_without_8_and_16_khz: config.speech_without_8_and_16_khz,
             cluster: None,
             oem_label: config.car_label.clone(),
             icons: config.car_icons.clone(),
@@ -144,6 +145,7 @@ mod tests {
             hevc: false,
             microphone: false,
             buffered_music: true,
+            speech_without_8_and_16_khz: false,
             right_hand_drive: false,
             join_timeout_millis: 60_000,
         }
@@ -248,6 +250,29 @@ mod tests {
 
         assert_eq!(air_play.device_name, "cars");
         assert!(!air_play.main_buffered_audio);
+    }
+
+    #[test]
+    fn navigation_prompts_are_offered_without_8_and_16_khz_only_when_asked() {
+        let default_outputs = |config: &SessionConfig| {
+            let air_play = CarPlayConfig::air_play(config).unwrap();
+            let info = cars_airplay::AirPlayInfoPlist::build(&air_play);
+            info["audioFormats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|format| format.as_dict())
+                .find(|format| format["type"].as_i64() == Some(101) && format["audioType"].as_str() == Some("default"))
+                .and_then(|format| format["audioOutputFormats"].as_i64())
+                .unwrap()
+        };
+        let asked = SessionConfig {
+            speech_without_8_and_16_khz: true,
+            ..session_config()
+        };
+
+        assert_eq!(default_outputs(&session_config()) & 0x3c, 0x3c);
+        assert_eq!(default_outputs(&asked) & 0x3c, 0);
     }
 
     #[test]
