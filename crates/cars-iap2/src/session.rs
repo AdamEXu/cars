@@ -215,14 +215,6 @@ mod tests {
         (0..length).map(|offset| (index + offset * 7) as u8).collect()
     }
 
-    // The receive side queues at most 64 control payloads, as the Kotlin does; a real phone paces itself.
-    // Each direction is sent in turn: in zero-acknowledgement mode the engine (like the Kotlin) takes
-    // the peer's piggybacked acknowledgement as its send window, so two peers streaming at once can
-    // close each other's window with no later acknowledgement to reopen it.
-    fn pace() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-
     fn frame(index: usize, base: u16) -> Iap2Frame {
         Iap2Frame::new(base + index as u16, payload(index)).unwrap()
     }
@@ -394,7 +386,6 @@ mod tests {
         let sending = std::thread::spawn(move || {
             for frame in &outgoing {
                 CsmSession::send(sender.as_ref(), frame, 5_000).unwrap();
-                pace();
             }
         });
         assert_eq!(recv_peer(FRAMES), to_peer);
@@ -423,7 +414,6 @@ mod tests {
             move |frames| {
                 for frame in &frames {
                     sender.send_frame(frame);
-                    pace();
                 }
             },
             move |count| (0..count).map(|_| receiver.recv_frame()).collect(),
@@ -450,7 +440,6 @@ mod tests {
             move |frames| {
                 for frame in &frames {
                     CsmSession::send(peer_sender.as_ref(), frame, 5_000).unwrap();
-                    pace();
                 }
             },
             move |count| {
@@ -458,6 +447,47 @@ mod tests {
                     .map(|_| peer_receiver.recv(10_000).unwrap().unwrap())
                     .collect()
             },
+        );
+        accessory.close();
+        peer.close();
+    }
+
+    #[test]
+    fn two_sessions_stream_a_hundred_frames_both_ways_at_once_without_pacing() {
+        let (left, right) = duplex_pair();
+        let accessory = Iap2Session::open(left, "wired", Arc::new(|_| {}), no_artwork());
+        let peer = Iap2Session::open_tunnel(right, "wireless-tunnel", Arc::new(|_| {}), no_artwork());
+        assert!(accessory.await_ready(5_000));
+        assert!(peer.await_ready(5_000));
+        let send_all = |session: &Arc<Iap2Session>, base: u16| {
+            let session = Arc::clone(session);
+            std::thread::spawn(move || {
+                for index in 0..FRAMES {
+                    CsmSession::send(session.as_ref(), &frame(index, base), 5_000).unwrap();
+                }
+            })
+        };
+        let recv_all = |session: &Arc<Iap2Session>| {
+            let session = Arc::clone(session);
+            std::thread::spawn(move || {
+                (0..FRAMES)
+                    .map(|_| session.recv(10_000).unwrap().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let receivers = [recv_all(&accessory), recv_all(&peer)];
+        let senders = [send_all(&accessory, 0x1000), send_all(&peer, 0x2000)];
+        for sender in senders {
+            sender.join().unwrap();
+        }
+        let [to_accessory, to_peer] = receivers.map(|receiver| receiver.join().unwrap());
+        assert_eq!(
+            to_peer,
+            (0..FRAMES).map(|index| frame(index, 0x1000)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            to_accessory,
+            (0..FRAMES).map(|index| frame(index, 0x2000)).collect::<Vec<_>>()
         );
         accessory.close();
         peer.close();

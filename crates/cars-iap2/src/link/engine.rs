@@ -333,6 +333,19 @@ impl Iap2LinkEngine {
         }
     }
 
+    /// The most bytes [`feed`](Self::feed) can take now while releasing at most `deliveries` session
+    /// payloads totalling at most `payload_bytes`. It accounts for packets already held out of order,
+    /// which one in-order arrival releases together, and for a partly received frame.
+    pub fn feed_budget(&self, deliveries: usize, payload_bytes: usize) -> usize {
+        let held_bytes = self.receive.len() + self.out_of_order.iter().map(|it| it.payload.len()).sum::<usize>();
+        // Every delivered payload needs at least a header and a payload checksum, and a partly received
+        // frame needs at least one more byte, so k fed bytes complete at most ceil(k / MIN) frames.
+        let by_count = deliveries
+            .saturating_sub(self.out_of_order.len())
+            .saturating_mul(HEADER_BYTES + CHECKSUM_BYTES);
+        by_count.min(payload_bytes.saturating_sub(held_bytes))
+    }
+
     pub fn feed_eof(&mut self) {
         self.die(None);
     }
@@ -1705,6 +1718,38 @@ mod tests {
         let received: Vec<_> = harness.sides.iter().map(|side| side.received.len()).collect();
         assert_eq!(received, [COUNT, COUNT], "stalled after sending {next:?}");
         harness.assert_exchanged(COUNT);
+    }
+
+    #[test]
+    fn feeding_within_the_budget_never_releases_more_than_it_allows() {
+        let mut engine = negotiated(wired_config(), &zero_acknowledgement_peer());
+        let mut stream = Vec::new();
+        for sequence in 2..=4u8 {
+            stream.extend(packet(0x40, sequence, 99, Iap2LinkEngine::CONTROL_SESSION_ID, &[]));
+        }
+        stream.extend(packet(0x40, 5, 99, Iap2LinkEngine::CONTROL_SESSION_ID, &[9; 40]));
+        assert_eq!(engine.feed_budget(3, 1_000), 30);
+        assert_eq!(engine.feed_budget(3, 12), 12);
+        engine.feed(&stream[..5], 2);
+        assert_eq!(engine.feed_budget(2, 100), 20);
+        assert_eq!(engine.feed_budget(2, 15), 10);
+        engine.feed(&stream[5..25], 2);
+        assert_eq!(drain_events(&mut engine).len(), 2);
+        assert_eq!(engine.feed_budget(1, 100), 10);
+        engine.feed(&stream[25..35], 2);
+        assert_eq!(drain_events(&mut engine), vec![Event::Control(Vec::new())]);
+        assert_eq!(engine.feed_budget(0, 100), 0);
+        engine.feed(&stream[35..], 2);
+        assert_eq!(drain_events(&mut engine), vec![Event::Control(vec![9; 40])]);
+
+        engine.feed(&packet(0x40, 8, 99, Iap2LinkEngine::CONTROL_SESSION_ID, &[1; 7]), 3);
+        engine.feed(&packet(0x40, 7, 99, Iap2LinkEngine::CONTROL_SESSION_ID, &[2; 5]), 3);
+        assert!(drain_events(&mut engine).is_empty());
+        assert_eq!(engine.feed_budget(2, 1_000), 0);
+        assert_eq!(engine.feed_budget(3, 1_000), 10);
+        assert_eq!(engine.feed_budget(3, 20), 8);
+        engine.feed(&packet(0x40, 6, 99, Iap2LinkEngine::CONTROL_SESSION_ID, &[]), 3);
+        assert_eq!(drain_events(&mut engine).len(), 3);
     }
 
     #[test]
