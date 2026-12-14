@@ -383,6 +383,7 @@ pub(crate) mod tests {
     pub(crate) struct DrainThenClosed {
         pub(crate) inner: Arc<ScriptedSession>,
         closed: AtomicBool,
+        pub(crate) recv_timeouts: Mutex<Vec<u64>>,
     }
 
     impl DrainThenClosed {
@@ -392,6 +393,7 @@ pub(crate) mod tests {
             Arc::new(Self {
                 inner,
                 closed: AtomicBool::new(false),
+                recv_timeouts: Mutex::new(Vec::new()),
             })
         }
     }
@@ -406,6 +408,7 @@ pub(crate) mod tests {
         }
 
         fn recv(&self, timeout_millis: u64) -> Result<Option<Iap2Frame>, Iap2Error> {
+            self.recv_timeouts.lock().push(timeout_millis);
             if self.inner.pending_incoming() == 0 {
                 self.closed.store(true, Ordering::SeqCst);
                 return Ok(None);
@@ -922,5 +925,39 @@ pub(crate) mod tests {
         args.timeout_millis = 50;
 
         assert!(matches!(client(session).run(args), Err(Iap2Error::TimedOut(_))));
+    }
+
+    #[test]
+    fn unlimited_drive_hands_identification_and_mfi_bounded_budgets() {
+        let session = DrainThenClosed::new(bring_up_script());
+        let progress = Arc::new(Progress::default());
+        let mut args = args(&progress);
+        args.timeout_millis = Iap2WiredControlClient::NO_TIMEOUT_MILLIS;
+
+        let result = client(session.clone()).run(args).unwrap();
+
+        assert_eq!(result.terminal, Iap2WiredControlTerminal::ChannelClosed);
+        let timeouts = session.recv_timeouts.lock().clone();
+        assert!(
+            timeouts
+                .iter()
+                .all(|timeout| (1..=Iap2ControlDeadline::MAX_POLL_MILLIS).contains(timeout))
+        );
+    }
+
+    #[test]
+    fn mfi_rejection_ends_the_run_before_power_and_subscriptions() {
+        let session = ScriptedSession::new();
+        session.deliver_all([empty(0x1d00), empty(0x1d02), empty(0xaa00), empty(0xaa04)]);
+        let progress = Arc::new(Progress::default());
+
+        let error = client(session.clone()).run(args(&progress)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            Iap2Error::Mfi(MfiError::Iap2Authentication(message)) if message == "iPhone sent AuthenticationFailed"
+        ));
+        assert_eq!(session.sent_ids(), [0x1d01, 0xaa01]);
+        assert_eq!(progress.count("iap2 authentication accepted"), 0);
     }
 }

@@ -977,4 +977,40 @@ mod tests {
         assert_eq!(result.forwarded_frames, 0);
         assert_eq!(count(&session.inner.sent_ids(), 0xa101), 1);
     }
+
+    #[test]
+    fn unlimited_bring_up_hands_identification_and_mfi_their_maximum_budget() {
+        let session = DrainThenClosed::new(bring_up_script());
+        let progress = Arc::new(Progress::default());
+        let mut args = args(&progress);
+        args.timeout_millis = Iap2WirelessControlClient::NO_TIMEOUT_MILLIS;
+
+        let result = client(session.clone()).run(args).unwrap();
+
+        assert_eq!(result.terminal, Iap2WirelessControlTerminal::ChannelClosed);
+        let timeouts = session.recv_timeouts.lock().clone();
+        assert!(!timeouts.is_empty());
+        assert!(timeouts.iter().all(|timeout| *timeout == 300_000));
+    }
+
+    #[test]
+    fn mfi_rejection_ends_the_run_before_subscriptions_and_on_ready() {
+        let session = ScriptedSession::new();
+        session.deliver_all([empty(0x1d00), empty(0x1d02), empty(0xaa00), empty(0xaa04)]);
+        let progress = Arc::new(Progress::default());
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut args = args(&progress);
+        let signal = Arc::clone(&ready);
+        args.on_ready = Arc::new(move || signal.store(true, Ordering::SeqCst));
+
+        let error = client(session.clone()).run(args).unwrap_err();
+
+        assert!(matches!(
+            error,
+            Iap2Error::Mfi(cars_mfi::MfiError::Iap2Authentication(message))
+                if message == "iPhone sent AuthenticationFailed"
+        ));
+        assert_eq!(session.sent_ids(), [0x1d01, 0xaa01]);
+        assert!(!ready.load(Ordering::SeqCst));
+    }
 }
