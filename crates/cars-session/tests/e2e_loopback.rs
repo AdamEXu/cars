@@ -29,7 +29,6 @@ use cars_session::carplay::config::CarPlayConfig;
 use cars_session::carplay::link::{CarPlayLinks, reporting_feedback};
 use cars_session::listener::{AirPlayListener, SessionFactory};
 use cars_session::phone::{Dock, Insets, TouchMode};
-use cars_session::wireless::endpoint::desktop_identification;
 use cars_session::{PhoneControl, PhoneLink, ScreenSpec, SessionConfig, TouchPoint};
 use cars_testkit::fake_phone::{AccessoryPairing, EventCommand, FakePhone, IapSender};
 use cars_usb::ncm::netstack::NcmNetStack;
@@ -584,7 +583,7 @@ fn session_config(identity: &AirPlayIdentity, pairings: &Arc<PairingStore>) -> S
 
 fn runtime_identification() -> Iap2IdentificationConfig {
     let wireless = Iap2WirelessIdentification::new(RADIO, "cars-e2e").unwrap();
-    desktop_identification(RADIO, DEVICE_NAME, false).for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless)
+    CarPlayConfig::identification(DEVICE_NAME, RADIO).for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless)
 }
 
 struct Sessions {

@@ -3,6 +3,7 @@
 
 use cars_airplay::{AirPlayConfig, AirPlayIdentity};
 use cars_crypto::sha256;
+use cars_iap2::Iap2IdentificationConfig;
 
 use crate::SessionConfig;
 
@@ -10,6 +11,14 @@ use crate::SessionConfig;
 pub struct CarPlayConfig;
 
 impl CarPlayConfig {
+    /// What both links identify with in iAP2, under `name` and with a serial number keyed to `address`, a hardware
+    /// address: the radio's for wireless, the USB network's host MAC for wired.
+    pub fn identification(name: &str, address: &str) -> Iap2IdentificationConfig {
+        let serial = address.replace(':', "");
+        // The USB interface is read by the wired link only; 3 matches DiPlay's head-unit build.
+        Iap2IdentificationConfig::new(name, "cars", "cars", &format!("CARS-{serial}"), "0.1.0", "1.0", 3)
+    }
+
     /// The AirPlay port the receiver listens on first, which the firewall rule lets in.
     pub const PORT: u16 = 7000;
 
@@ -114,6 +123,23 @@ mod tests {
             right_hand_drive: false,
             join_timeout_millis: 60_000,
         }
+    }
+
+    #[test]
+    fn identifies_as_cars_with_a_serial_keyed_to_the_address() {
+        let wireless = CarPlayConfig::identification("Гараж", "10:5A:95:75:B2:AA");
+        assert_eq!(wireless.name, "Гараж");
+        assert_eq!(wireless.model_identifier, "cars");
+        assert_eq!(wireless.manufacturer, "cars");
+        assert_eq!(wireless.serial_number, "CARS-105A9575B2AA");
+        assert_eq!(wireless.car_play_usb_interface_number, 3);
+        assert!(wireless.wireless.is_none());
+        assert!(!wireless.location_information_enabled);
+        wireless.validate().unwrap();
+        assert_eq!(
+            CarPlayConfig::identification("cars", "020000000002").serial_number,
+            "CARS-020000000002"
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use cars_iap2::{
 };
 use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 
-use super::endpoint::{build_endpoint, desktop_identification};
+use super::endpoint::build_endpoint;
 use super::stack::{BringUpSessions, BringUpStack, NewParts, StackClosed};
 use crate::carplay::config::CarPlayConfig;
 use crate::carplay::link::{CarPlayLinks, Keyframes, reporting_feedback};
@@ -397,7 +397,7 @@ impl WirelessBootstrap {
         let bootstrap_resource = stack.hand_over(rfcomm_resource, move || CsmSession::close(closer.as_ref()))?;
         stack.set_bootstrap(bootstrap_resource);
         let wireless = Iap2WirelessIdentification::new(&radio, &info.ssid)?;
-        let identification = desktop_identification(&radio, &now.device_name, false);
+        let identification = CarPlayConfig::identification(&now.device_name, &radio);
         let runtime_identification = identification.for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless);
         let endpoint = build_endpoint(&info, host.address(), advertised.port, &advertised, &now.identity);
         media.set_iap_tunnel_handler(Some(self.tunnel_handler(

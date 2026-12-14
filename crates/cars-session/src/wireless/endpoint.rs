@@ -4,31 +4,11 @@
 use std::net::IpAddr;
 
 use cars_airplay::{AirPlayConfig, AirPlayIdentity};
-use cars_iap2::{Iap2IdentificationConfig, Iap2WirelessCarPlayEndpoint};
+use cars_iap2::Iap2WirelessCarPlayEndpoint;
 
 use crate::WirelessHotspotInfo;
 
 pub const DEFAULT_DEVICE_NAME: &str = "cars";
-
-/// The values DiPlay's head-unit build identifies with, under `name` and keyed to this PC's Bluetooth radio; with
-/// `location` on, the location component the runtime tunnel offers.
-pub fn desktop_identification(radio: &str, name: &str, location: bool) -> Iap2IdentificationConfig {
-    let mut config = Iap2IdentificationConfig::new(
-        name,
-        "cars",
-        "cars",
-        &format!("CARS-{}", radio.replace(':', "")),
-        "0.1.0",
-        "1.0",
-        // Only the wired transport reads this; the value matches DiPlay's head-unit build.
-        3,
-    );
-    config.location_information_enabled = location;
-    config.vehicle_speed_enabled = false;
-    config.bootstrap_route_guidance = true;
-    config.car_play_availability_enabled = true;
-    config
-}
 
 /// The 0x4301/0x5703 endpoint; the address goes as upstream sends it, compressed and without scope.
 pub fn build_endpoint(
@@ -122,23 +102,6 @@ mod tests {
             host_addresses: addresses,
             access_point_bssid: None,
         }
-    }
-
-    #[test]
-    fn identifies_as_cars() {
-        assert_eq!(
-            desktop_identification("10:5A:95:75:B2:AA", DEFAULT_DEVICE_NAME, false).name,
-            "cars"
-        );
-        assert_eq!(
-            desktop_identification("10:5A:95:75:B2:AA", "Гараж", false).name,
-            "Гараж"
-        );
-        let identification = desktop_identification("10:5A:95:75:B2:AA", "cars", false);
-        assert_eq!(identification.model_identifier, "cars");
-        assert_eq!(identification.manufacturer, "cars");
-        assert_eq!(identification.serial_number, "CARS-105A9575B2AA");
-        assert_eq!(identification.car_play_usb_interface_number, 3);
     }
 
     #[test]
