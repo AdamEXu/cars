@@ -286,6 +286,13 @@ impl AirPlaySession {
             plaintext = parsed.rest;
             for message in parsed.messages {
                 if message.method.starts_with("RTSP/") || message.method.starts_with("HTTP/") {
+                    if message.path != "200" {
+                        tracing::warn!(
+                            "airplay event command refused status={} cseq={}",
+                            message.path,
+                            message.headers.get("cseq").unwrap_or("-")
+                        );
+                    }
                     continue;
                 }
                 self.debug_log(

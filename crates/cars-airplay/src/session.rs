@@ -503,11 +503,14 @@ impl AirPlaySession {
     }
 
     fn send_hid_report(&self, uid: i32, report: Vec<u8>) -> bool {
-        self.send_command(&dict! {
+        let hex = to_hex_string(&report);
+        let sent = self.send_command(&dict! {
             "type" => "hidSendReport",
             "uuid" => format!("{uid:x}"),
             "hidReport" => report,
-        })
+        });
+        tracing::debug!("airplay hid report uuid={uid:x} report={hex} sent={sent}");
+        sent
     }
 
     fn arc(&self) -> Option<Arc<Self>> {
