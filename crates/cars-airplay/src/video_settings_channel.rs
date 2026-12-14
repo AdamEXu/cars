@@ -2,11 +2,11 @@
 // Derived from DiPlay (com/shilapi/xcertplay/airplay/VideoSettingsChannel.kt).
 
 use std::io::{Error, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cars_core::net::{NetStack, TcpConn, TcpListen, accept_from};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen, accept_from};
 use cars_core::{Closeable, Diag};
 use cars_crypto::{chacha_open, chacha_seal, nonce64};
 use parking_lot::Mutex;
@@ -45,8 +45,12 @@ impl VideoSettingsChannel {
         })
     }
 
-    pub fn listen(self: &Arc<Self>, net: &dyn NetStack, bind_address: IpAddr) -> std::io::Result<u16> {
-        let bound: Arc<dyn TcpListen> = Arc::from(net.tcp_listen(SocketAddr::new(bind_address, 0))?);
+    pub fn listen(
+        self: &Arc<Self>,
+        net: &dyn NetStack,
+        bind_address: impl Into<ScopedAddress>,
+    ) -> std::io::Result<u16> {
+        let bound: Arc<dyn TcpListen> = Arc::from(net.tcp_listen(bind_address.into().socket_addr(0))?);
         let port = bound.local_addr()?.port();
         *self.server.lock() = Some(bound.clone());
         let channel = self.clone();
