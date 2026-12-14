@@ -6,13 +6,13 @@ use std::io::{Error, ErrorKind};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use cars_core::DuplexStream;
 use cars_core::time::{deadline_after_millis, nano_time};
+use cars_core::{Closeable, DuplexStream};
 use parking_lot::{Condvar, Mutex};
 
 use crate::AirPlayError;
 use crate::iap_tunnel::{IapTunnel, Listener};
-use crate::session::Session;
+use crate::session::{Session, SessionHandle};
 
 const MAX_PENDING_BYTES: usize = 1_048_576;
 const PEER_CONNECT_TIMEOUT_MILLIS: u64 = 15_000;
@@ -30,8 +30,9 @@ struct State {
     close_location: Option<String>,
 }
 
+/// Holds the session weakly, as the send closure does: the session's media engine owns this stream.
 struct Inner {
-    session: Session,
+    session: Weak<dyn SessionHandle>,
     tunnel: IapTunnel,
     send_command: IapSendCommand,
     state: Mutex<State>,
@@ -45,19 +46,23 @@ pub struct AirPlayIapTunnelStream {
 }
 
 impl AirPlayIapTunnelStream {
-    pub fn new(session: Session, tunnel: IapTunnel) -> Self {
-        let sender = session.clone();
+    pub fn new(session: &Session, tunnel: IapTunnel) -> Self {
+        let sender = Arc::downgrade(session);
         Self::with_send_command(
             session,
             tunnel,
-            Arc::new(move |data, timeout_millis| sender.send_iap_message(data, timeout_millis)),
+            Arc::new(move |data, timeout_millis| {
+                sender
+                    .upgrade()
+                    .is_some_and(|session| session.send_iap_message(data, timeout_millis))
+            }),
         )
     }
 
-    pub fn with_send_command(session: Session, tunnel: IapTunnel, send_command: IapSendCommand) -> Self {
+    pub fn with_send_command(session: &Session, tunnel: IapTunnel, send_command: IapSendCommand) -> Self {
         Self {
             inner: Arc::new(Inner {
-                session,
+                session: Arc::downgrade(session),
                 tunnel,
                 send_command,
                 state: Mutex::new(State::default()),
@@ -70,6 +75,25 @@ impl AirPlayIapTunnelStream {
         self.inner.tunnel.listen(Arc::new(TunnelListener {
             inner: Arc::downgrade(&self.inner),
         }))
+    }
+
+    pub fn close(&self) {
+        {
+            let mut state = self.inner.state.lock();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            state.close_location = Some(close_caller());
+            self.inner.changed.notify_all();
+        }
+        self.inner.tunnel.close();
+    }
+}
+
+impl Closeable for AirPlayIapTunnelStream {
+    fn close(&self) {
+        AirPlayIapTunnelStream::close(self);
     }
 }
 
@@ -110,20 +134,17 @@ impl DuplexStream for AirPlayIapTunnelStream {
     }
 
     fn close(&self) {
-        {
-            let mut state = self.inner.state.lock();
-            if state.closed {
-                return;
-            }
-            state.closed = true;
-            state.close_location = Some(close_caller());
-            self.inner.changed.notify_all();
-        }
-        self.inner.tunnel.close();
+        AirPlayIapTunnelStream::close(self);
     }
 }
 
 impl Inner {
+    fn trace(&self, message: &str) {
+        if let Some(session) = self.session.upgrade() {
+            session.log_trace(message);
+        }
+    }
+
     fn check_usable(&self) -> std::io::Result<()> {
         let state = self.state.lock();
         terminal_failure(&state)?;
@@ -178,7 +199,7 @@ struct TunnelListener {
 impl Listener for TunnelListener {
     fn on_open(&self, remote_address: Option<String>) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.session.log_trace(&format!(
+            inner.trace(&format!(
                 "AirPlay iAP tunnel connected remote={}",
                 remote_address.as_deref().unwrap_or("unknown")
             ));
@@ -193,7 +214,7 @@ impl Listener for TunnelListener {
 
     fn on_debug(&self, message: String) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.session.log_trace(&message);
+            inner.trace(&message);
         }
     }
 
@@ -205,11 +226,11 @@ impl Listener for TunnelListener {
             Some(cause) => (error_kind(cause), cause.to_string()),
             None => ("peer EOF", "no detail".to_owned()),
         };
-        inner
-            .session
-            .log_trace(&format!("AirPlay iAP tunnel closed cause={kind}: {detail}"));
-        if inner.mark_failed(cause.as_ref()) {
-            inner.session.close();
+        inner.trace(&format!("AirPlay iAP tunnel closed cause={kind}: {detail}"));
+        if inner.mark_failed(cause.as_ref())
+            && let Some(session) = inner.session.upgrade()
+        {
+            session.close();
         }
     }
 }
@@ -318,7 +339,7 @@ mod tests {
         let session: Session = Arc::new(FakeSession::default());
         let recorder = sent.clone();
         let bridge = AirPlayIapTunnelStream::with_send_command(
-            session.clone(),
+            &session,
             IapTunnel::new(vec![0; 32], IpAddr::V4(Ipv4Addr::LOCALHOST), OsNetStack::shared()),
             Arc::new(move |data, _| {
                 recorder.lock().push(data.to_vec());
@@ -343,8 +364,9 @@ mod tests {
         if !ipv6_loopback_available() {
             return;
         }
+        let session: Session = Arc::new(FakeSession::default());
         let bridge = AirPlayIapTunnelStream::with_send_command(
-            Arc::new(FakeSession::default()),
+            &session,
             IapTunnel::with_bind_address(
                 vec![0; 32],
                 IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -360,8 +382,9 @@ mod tests {
     }
 
     fn bare_bridge() -> AirPlayIapTunnelStream {
+        let session: Session = Arc::new(FakeSession::default());
         AirPlayIapTunnelStream::with_send_command(
-            Arc::new(FakeSession::default()),
+            &session,
             IapTunnel::new(vec![0; 32], IpAddr::V4(Ipv4Addr::LOCALHOST), OsNetStack::shared()),
             Arc::new(|_, _| true),
         )
@@ -405,9 +428,10 @@ mod tests {
 
     #[test]
     fn tunnel_closed_by_the_peer_closes_the_session_once() {
-        let session = Arc::new(FakeSession::default());
+        let fake = Arc::new(FakeSession::default());
+        let session: Session = fake.clone();
         let bridge = AirPlayIapTunnelStream::with_send_command(
-            session.clone(),
+            &session,
             IapTunnel::new(vec![0; 32], IpAddr::V4(Ipv4Addr::LOCALHOST), OsNetStack::shared()),
             Arc::new(|_, _| true),
         );
@@ -415,7 +439,7 @@ mod tests {
             inner: Arc::downgrade(&bridge.inner),
         };
         listener.on_closed(None);
-        assert!(session.is_closed());
+        assert!(fake.is_closed());
         assert!(!bridge.inner.mark_failed(None));
         let error = bridge.recv(1, 0).unwrap_err();
         assert_eq!(

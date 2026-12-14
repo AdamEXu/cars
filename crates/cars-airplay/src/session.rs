@@ -60,6 +60,10 @@ pub trait SessionHandle: Send + Sync {
         self.remote_address().map(ScopedAddress::unscoped)
     }
     fn local_address(&self) -> Option<IpAddr>;
+    /// The control connection's local end with its IPv6 zone, for binding a link-local listener.
+    fn local_scoped_address(&self) -> Option<ScopedAddress> {
+        self.local_address().map(ScopedAddress::unscoped)
+    }
     fn shared_secret(&self) -> Option<Vec<u8>>;
     fn video_in_car(&self) -> bool;
     /// Unsigned NTP 32.32.
@@ -216,6 +220,7 @@ const ZOOM_DIRECTION_OUT: i32 = 1;
 const EVENT_READY_POLL_MILLIS: u64 = 25;
 const NANOS_PER_MILLISECOND: u64 = 1_000_000;
 const KEEP_ALIVE_POLL_MILLIS: u64 = 100;
+const KEEP_ALIVE_MAX_FAILURES: u32 = 10;
 const MIN_CORNER_MASK_BYTES: usize = 45;
 const CORNER_MASK_SEARCH_DEPTH: usize = 6;
 
@@ -257,15 +262,19 @@ pub struct AirPlaySession {
     notified: AtomicBool,
     event: ReentrantMutex<RefCell<EventState>>,
     event_server: Mutex<Option<Arc<dyn TcpListen>>>,
+    /// The accepted event socket, kept outside the event lock: close() shuts it down to interrupt a writer
+    /// that is blocked while holding that lock.
+    event_conn: Mutex<Option<Arc<dyn TcpConn>>>,
     first_touch_send_logged: AtomicBool,
     touch_send_failure_logged: AtomicBool,
     touch_slots: Mutex<AirPlayTouchSlots>,
     ntp: NtpClock,
+    timing_port: Mutex<Option<u16>>,
     keep_alive_socket: Mutex<Option<Arc<dyn UdpSock>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     host: String,
-    local_address: Option<IpAddr>,
-    peer_address: Option<IpAddr>,
+    local_address: Option<ScopedAddress>,
+    peer_address: Option<ScopedAddress>,
     video_playback_availability: VideoPlaybackAvailability,
 }
 
@@ -283,18 +292,21 @@ impl AirPlaySession {
         rng: Arc<dyn RandomSource>,
     ) -> Arc<Self> {
         let conn: Arc<dyn TcpConn> = Arc::from(conn);
-        let peer_address = conn.peer_addr().ok().map(|address| address.ip());
-        let local_address = conn.local_addr().ok().map(|address| address.ip());
+        let peer_address = conn.peer_addr().ok().map(scoped);
+        let local_address = conn.local_addr().ok().map(scoped);
         Arc::new_cyclic(|this: &Weak<Self>| {
             let sender = this.clone();
             Self {
                 this: this.clone(),
                 id: SessionId::next(),
-                host: peer_address.map(|address| address.to_string()).unwrap_or_default(),
+                host: peer_address
+                    .map(|address| address.address().to_string())
+                    .unwrap_or_default(),
                 local_address,
                 peer_address,
                 conn,
                 ntp: NtpClock::new(net.clone()),
+                timing_port: Mutex::new(None),
                 net,
                 pairing: Mutex::new(Pairing {
                     setup: PairSetup::new(identity.clone(), pairings.clone(), rng.clone()),
@@ -318,6 +330,7 @@ impl AirPlaySession {
                 notified: AtomicBool::new(false),
                 event: ReentrantMutex::new(RefCell::new(EventState::default())),
                 event_server: Mutex::new(None),
+                event_conn: Mutex::new(None),
                 first_touch_send_logged: AtomicBool::new(false),
                 touch_send_failure_logged: AtomicBool::new(false),
                 touch_slots: Mutex::new(AirPlayTouchSlots::new(AirPlayHid::TOUCH_CONTACTS)),
@@ -395,12 +408,15 @@ impl AirPlaySession {
         let Ok(data) = bplist::encode(&Value::Dict(message.clone())) else {
             return false;
         };
-        let guard = self.event.lock();
-        self.send_command_locked(
-            &guard,
-            &dict! { "params" => dict! { "data" => data } },
-            &format!("X-Apple-StreamID: {stream_id}\r\n"),
-        )
+        let sent = {
+            let guard = self.event.lock();
+            self.send_command_locked(
+                &guard,
+                &dict! { "params" => dict! { "data" => data } },
+                &format!("X-Apple-StreamID: {stream_id}\r\n"),
+            )
+        };
+        self.finish_event_send(sent)
     }
 
     /// Video in car: keeps whether video may play now and sends the latest value once SETUP has enabled video
@@ -479,9 +495,12 @@ impl AirPlaySession {
     }
 
     pub fn set_night_mode(&self, night: bool) -> bool {
-        let guard = self.event.lock();
-        guard.borrow_mut().pending_night_mode = Some(night);
-        self.send_pending_night_mode_locked(&guard)
+        let sent = {
+            let guard = self.event.lock();
+            guard.borrow_mut().pending_night_mode = Some(night);
+            self.send_pending_night_mode_locked(&guard)
+        };
+        self.finish_event_send(sent)
     }
 
     fn send_hid_report(&self, uid: i32, report: Vec<u8>) -> bool {
@@ -1111,9 +1130,23 @@ impl AirPlaySession {
         }
     }
 
+    /// A repeated session SETUP gets the running clock's port; the clock keeps its first peer.
     fn open_timing(&self, peer_port: i32) -> Result<u16, AirPlayError> {
-        let port = self.ntp.listen()?;
+        let mut timing_port = self.timing_port.lock();
+        let port = match *timing_port {
+            Some(port) => port,
+            None => {
+                let port = self.ntp.listen()?;
+                if self.closed.load(Ordering::Acquire) {
+                    self.ntp.close();
+                    return Err(AirPlayError::Closed("session closed".into()));
+                }
+                *timing_port = Some(port);
+                port
+            }
+        };
         if peer_port > 0
+            && !self.ntp.started()
             && let Some(peer) = self.peer_address
         {
             let peer_port = u16::try_from(peer_port)
@@ -1129,9 +1162,18 @@ impl AirPlaySession {
                 .udp_bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))?,
         );
         let port = socket.local_addr()?.port();
-        *self.keep_alive_socket.lock() = Some(socket.clone());
+        let previous = self.keep_alive_socket.lock().replace(socket.clone());
+        if let Some(previous) = previous {
+            previous.close();
+        }
+        if self.closed.load(Ordering::Acquire) {
+            if let Some(current) = self.keep_alive_socket.lock().take() {
+                current.close();
+            }
+            return Err(AirPlayError::Closed("session closed".into()));
+        }
         let session = self.this.clone();
-        self.spawn("airplay-keepalive", move || run_keep_alive(&session, socket.as_ref()));
+        self.spawn("airplay-keepalive", move || run_keep_alive(&session, &socket));
         Ok(port)
     }
 
@@ -1145,33 +1187,54 @@ impl AirPlaySession {
         if let Some(server) = self.event_server.lock().take() {
             server.close();
         }
-        let socket = {
-            let guard = self.event.lock();
+        let event_conn = self.event_conn.lock().take();
+        if let Some(socket) = event_conn {
+            socket.shutdown();
+        }
+        // A writer blocked on a stalled peer holds the event lock until the shutdown above fails its write; it
+        // then sees `closed`, and the event reader clears the state on its way out.
+        if let Some(guard) = self.event.try_lock() {
             let mut state = guard.borrow_mut();
             state.cipher = None;
-            state.socket.take()
-        };
-        if let Some(socket) = socket {
-            socket.shutdown();
+            state.socket = None;
         }
     }
 
     #[cfg(test)]
     fn threads_finished(&self) -> bool {
-        self.threads.lock().iter().all(JoinHandle::is_finished)
+        self.threads.lock().iter().all(JoinHandle::is_finished) && self.ntp.threads_finished()
     }
 }
 
-fn run_keep_alive(session: &Weak<AirPlaySession>, socket: &dyn UdpSock) {
-    let closed = || {
-        session
-            .upgrade()
-            .is_none_or(|session| session.closed.load(Ordering::Acquire))
+/// Drains the iPhone's low-power keep-alives. Ends with the session, when a repeated SETUP replaces the socket,
+/// or after persistent receive errors, pausing between them instead of spinning.
+fn run_keep_alive(session: &Weak<AirPlaySession>, socket: &Arc<dyn UdpSock>) {
+    let active = || {
+        session.upgrade().is_some_and(|session| {
+            !session.closed.load(Ordering::Acquire)
+                && session
+                    .keep_alive_socket
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, socket))
+        })
     };
     let mut buffer = [0u8; 512];
-    while !closed() {
-        if socket.recv_from(&mut buffer, KEEP_ALIVE_POLL_MILLIS).is_err() && closed() {
-            return;
+    let mut failures = 0u32;
+    while active() {
+        match socket.recv_from(&mut buffer, KEEP_ALIVE_POLL_MILLIS) {
+            Ok(_) => failures = 0,
+            Err(error) => {
+                if !active() {
+                    return;
+                }
+                failures += 1;
+                if failures >= KEEP_ALIVE_MAX_FAILURES {
+                    tracing::warn!("airplay keep-alive receive stopped after {failures} failures: {error}");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(KEEP_ALIVE_POLL_MILLIS));
+            }
         }
     }
 }
@@ -1212,10 +1275,18 @@ impl SessionHandle for AirPlaySession {
     }
 
     fn remote_address(&self) -> Option<IpAddr> {
+        self.peer_address.map(|address| address.address())
+    }
+
+    fn remote_scoped_address(&self) -> Option<ScopedAddress> {
         self.peer_address
     }
 
     fn local_address(&self) -> Option<IpAddr> {
+        self.local_address.map(|address| address.address())
+    }
+
+    fn local_scoped_address(&self) -> Option<ScopedAddress> {
         self.local_address
     }
 
@@ -1232,8 +1303,11 @@ impl SessionHandle for AirPlaySession {
     }
 
     fn send_command(&self, command: &Dict) -> bool {
-        let guard = self.event.lock();
-        self.send_command_locked(&guard, command, "")
+        let sent = {
+            let guard = self.event.lock();
+            self.send_command_locked(&guard, command, "")
+        };
+        self.finish_event_send(sent)
     }
 
     fn send_iap_message(&self, data: &[u8], timeout_millis: u64) -> bool {
@@ -1255,7 +1329,7 @@ impl SessionHandle for AirPlaySession {
                 ready.then(|| self.send_command_locked(&guard, &command, ""))
             };
             if let Some(sent) = sent {
-                return sent;
+                return self.finish_event_send(sent);
             }
             if self.closed.load(Ordering::Acquire) {
                 return false;
@@ -1372,6 +1446,13 @@ pub fn teardown_stream_types(body: Option<&Value>) -> Option<Vec<i32>> {
             .map(|(stream_type, _)| stream_type)
             .collect(),
     )
+}
+
+fn scoped(address: SocketAddr) -> ScopedAddress {
+    match address {
+        SocketAddr::V4(v4) => ScopedAddress::unscoped(IpAddr::V4(*v4.ip())),
+        SocketAddr::V6(v6) => ScopedAddress::new(IpAddr::V6(*v6.ip()), v6.scope_id()),
+    }
 }
 
 fn status(code: i32) -> Response {

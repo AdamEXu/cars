@@ -6,18 +6,20 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use cars_core::net::ScopedAddress;
 use cars_core::time::{nano_time, system_nano_clock};
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_crypto::hkdf_sha512;
 use cars_plist::{Dict, Value};
-use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
+use parking_lot::{Mutex, ReentrantMutex, RwLock};
 
 use crate::audio_stream::{AudioStream, AudioStreamCodec, AudioStreamListener};
 use crate::buffered_audio::BufferedAudioStream;
 use crate::feedback_position::FeedbackPositionMonitor;
 use crate::iap_tunnel::{IapTunnel, Listener as IapTunnelListener};
+use crate::iap_tunnel_stream::AirPlayIapTunnelStream;
 use crate::info_plist::AirPlayInfoPlist;
 use crate::microphone::MicrophoneStart;
 use crate::rtp_clock_probe::RtpClockProbe;
@@ -122,7 +124,7 @@ struct AudioMeta {
 }
 
 struct PendingIapTunnel {
-    bridge: Arc<IapTunnelBridge>,
+    stream: Arc<AirPlayIapTunnelStream>,
     handler: IapTunnelHandler,
 }
 
@@ -603,43 +605,46 @@ impl CarPlayMediaEngine {
             DATASTREAM_OUTPUT_KEY.as_bytes(),
             32,
         );
-        let bind_address = session.local_address().unwrap_or(match peer {
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        });
-        let tunnel = Arc::new(IapTunnel::with_bind_address(key, peer, bind_address, session.net()));
+        let bind_address = session
+            .local_scoped_address()
+            .unwrap_or(ScopedAddress::unscoped(match peer {
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            }));
+        let tunnel = IapTunnel::with_bind_address(key, peer, bind_address, session.net());
         let handler = self.iap_tunnel_handler.read().clone();
         let (port, registered): (u16, Arc<dyn Closeable>) = match handler {
             Some(handler) => {
-                let bridge = IapTunnelBridge::new(session, Arc::clone(&tunnel));
-                let port = match bridge.listen() {
+                let stream = Arc::new(AirPlayIapTunnelStream::new(session, tunnel));
+                let port = match stream.listen() {
                     Ok(port) => port,
                     Err(error) => {
                         tracing::warn!("iAP tunnel listen failed: {error}");
-                        bridge.close();
+                        stream.close();
                         return None;
                     }
                 };
                 session.log_debug(&format!(
                     "AirPlay iAP tunnel listening address={} port={port}",
                     session
-                        .local_address()
+                        .local_scoped_address()
                         .map_or_else(|| "wildcard".to_owned(), |address| address.to_string())
                 ));
                 self.replace_pending_iap_tunnel(
                     session.id(),
                     PendingIapTunnel {
-                        bridge: Arc::clone(&bridge),
+                        stream: Arc::clone(&stream),
                         handler,
                     },
                 );
-                (port, bridge)
+                (port, stream)
             }
             None => {
                 let listener = Arc::new(DirectIapListener {
                     sink: Arc::clone(&self.sink),
                     session: Arc::downgrade(session),
                 });
+                let tunnel = Arc::new(tunnel);
                 match tunnel.listen(listener) {
                     Ok(port) => (port, tunnel),
                     Err(error) => {
@@ -702,7 +707,9 @@ impl CarPlayMediaEngine {
             peer,
             session_log(session),
         );
-        let bind_address = session.local_address().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        let bind_address = session
+            .local_scoped_address()
+            .unwrap_or(ScopedAddress::unscoped(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
         let port = match channel.listen(session.net().as_ref(), bind_address) {
             Ok(port) => port,
             Err(error) => {
@@ -801,14 +808,14 @@ impl CarPlayMediaEngine {
     fn replace_pending_iap_tunnel(&self, session: SessionId, next: PendingIapTunnel) {
         let previous = self.pending_iap_tunnels.lock().insert(session, next);
         if let Some(previous) = previous {
-            previous.bridge.close();
+            previous.stream.close();
         }
     }
 
     fn clear_pending_iap_tunnel(&self, session: SessionId) {
         let pending = self.pending_iap_tunnels.lock().remove(&session);
         if let Some(pending) = pending {
-            pending.bridge.close();
+            pending.stream.close();
         }
     }
 
@@ -1386,7 +1393,7 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
         let Some(pending) = self.pending_iap_tunnels.lock().remove(&session.id()) else {
             return;
         };
-        let stream: Arc<dyn DuplexStream> = Arc::clone(&pending.bridge) as Arc<dyn DuplexStream>;
+        let stream: Arc<dyn DuplexStream> = Arc::clone(&pending.stream) as Arc<dyn DuplexStream>;
         let attached = match catch_unwind(AssertUnwindSafe(|| (pending.handler)(stream))) {
             Ok(attached) => attached,
             Err(_) => {
@@ -1396,7 +1403,7 @@ impl AirPlayMediaHandler for CarPlayMediaEngine {
         };
         if !attached {
             tracing::warn!("iAP tunnel relay attachment was rejected after SETUP");
-            pending.bridge.close();
+            pending.stream.close();
             session.close();
         }
     }
@@ -1560,223 +1567,6 @@ impl IapTunnelListener for DirectIapListener {
     }
 }
 
-const IAP_MAX_PENDING_BYTES: usize = 1_048_576;
-const IAP_PEER_CONNECT_TIMEOUT_MILLIS: u64 = 15_000;
-const IAP_EVENT_READY_TIMEOUT_MILLIS: u64 = 10_000;
-
-/// The iAP2 DataStream as a duplex stream: inbound bytes come from the IapTunnel, outbound bytes go out
-/// through the session's iAPSendMessage command. Minimal stand-in for AirPlayIapTunnelStream.
-struct IapTunnelBridge {
-    session: Weak<dyn SessionHandle>,
-    tunnel: Arc<IapTunnel>,
-    state: Arc<BridgeState>,
-}
-
-#[derive(Default)]
-struct BridgeState {
-    inner: Mutex<BridgeInner>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct BridgeInner {
-    pending: VecDeque<Vec<u8>>,
-    pending_bytes: usize,
-    closed: bool,
-    terminal_failure: Option<String>,
-}
-
-impl BridgeInner {
-    fn check(&self) -> std::io::Result<()> {
-        if let Some(failure) = &self.terminal_failure {
-            return Err(std::io::Error::other(format!("AirPlay iAP tunnel failed: {failure}")));
-        }
-        if self.closed {
-            return Err(std::io::Error::other("AirPlay iAP tunnel is closed"));
-        }
-        Ok(())
-    }
-
-    fn take_pending(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
-        let mut chunk = self.pending.pop_front()?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(chunk.len());
-        if chunk.len() <= max_bytes {
-            return Some(chunk);
-        }
-        let tail = chunk.split_off(max_bytes);
-        self.pending_bytes = self.pending_bytes.saturating_add(tail.len());
-        self.pending.push_front(tail);
-        Some(chunk)
-    }
-}
-
-impl IapTunnelBridge {
-    fn new(session: &Session, tunnel: Arc<IapTunnel>) -> Arc<Self> {
-        Arc::new(Self {
-            session: Arc::downgrade(session),
-            tunnel,
-            state: Arc::new(BridgeState::default()),
-        })
-    }
-
-    fn close(&self) {
-        {
-            let mut inner = self.state.inner.lock();
-            if inner.closed {
-                return;
-            }
-            inner.closed = true;
-            self.state.changed.notify_all();
-        }
-        self.tunnel.close();
-    }
-
-    fn listen(&self) -> std::io::Result<u16> {
-        self.tunnel.listen(Arc::new(BridgeTunnelListener {
-            session: self.session.clone(),
-            tunnel: Arc::downgrade(&self.tunnel),
-            state: Arc::clone(&self.state),
-        }))
-    }
-}
-
-impl DuplexStream for IapTunnelBridge {
-    fn send(&self, data: &[u8]) -> std::io::Result<()> {
-        self.state.inner.lock().check()?;
-        if !self.tunnel.await_peer_connection(IAP_PEER_CONNECT_TIMEOUT_MILLIS) {
-            return Err(std::io::Error::other("CarPlay iAP tunnel peer did not connect"));
-        }
-        self.state.inner.lock().check()?;
-        let sent = self
-            .session
-            .upgrade()
-            .is_some_and(|session| session.send_iap_message(data, IAP_EVENT_READY_TIMEOUT_MILLIS));
-        if !sent {
-            return Err(std::io::Error::other("AirPlay event channel rejected an iAP message"));
-        }
-        Ok(())
-    }
-
-    fn recv(&self, max_bytes: usize, timeout_millis: u64) -> std::io::Result<Option<Vec<u8>>> {
-        if max_bytes == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "maxBytes must be positive",
-            ));
-        }
-        let deadline = Instant::now().checked_add(Duration::from_millis(timeout_millis));
-        let mut inner = self.state.inner.lock();
-        loop {
-            if let Some(chunk) = inner.take_pending(max_bytes) {
-                return Ok(Some(chunk));
-            }
-            if let Some(failure) = &inner.terminal_failure {
-                return Err(std::io::Error::other(format!("AirPlay iAP tunnel failed: {failure}")));
-            }
-            if inner.closed {
-                return Ok(Some(Vec::new()));
-            }
-            match deadline {
-                Some(deadline) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    self.state.changed.wait_until(&mut inner, deadline);
-                }
-                None => self.state.changed.wait(&mut inner),
-            }
-        }
-    }
-
-    fn close(&self) {
-        IapTunnelBridge::close(self);
-    }
-}
-
-impl Closeable for IapTunnelBridge {
-    fn close(&self) {
-        IapTunnelBridge::close(self);
-    }
-}
-
-struct BridgeTunnelListener {
-    session: Weak<dyn SessionHandle>,
-    tunnel: Weak<IapTunnel>,
-    state: Arc<BridgeState>,
-}
-
-impl BridgeTunnelListener {
-    fn trace(&self, message: &str) {
-        if let Some(session) = self.session.upgrade() {
-            session.log_trace(message);
-        }
-    }
-}
-
-impl IapTunnelListener for BridgeTunnelListener {
-    fn on_open(&self, remote_address: Option<String>) {
-        self.trace(&format!(
-            "AirPlay iAP tunnel connected remote={}",
-            remote_address.as_deref().unwrap_or("unknown")
-        ));
-    }
-
-    fn on_iap(&self, bytes: Vec<u8>) {
-        if bytes.is_empty() {
-            return;
-        }
-        let overflowed = {
-            let mut inner = self.state.inner.lock();
-            if inner.closed || inner.terminal_failure.is_some() {
-                return;
-            }
-            if inner.pending_bytes.saturating_add(bytes.len()) > IAP_MAX_PENDING_BYTES {
-                inner.terminal_failure = Some("AirPlay iAP tunnel pending-data limit exceeded".to_owned());
-                self.state.changed.notify_all();
-                true
-            } else {
-                inner.pending_bytes = inner.pending_bytes.saturating_add(bytes.len());
-                inner.pending.push_back(bytes);
-                self.state.changed.notify_all();
-                false
-            }
-        };
-        if overflowed && let Some(tunnel) = self.tunnel.upgrade() {
-            tunnel.close();
-        }
-    }
-
-    fn on_debug(&self, message: String) {
-        self.trace(&message);
-    }
-
-    fn on_closed(&self, cause: Option<AirPlayError>) {
-        self.trace(&format!(
-            "AirPlay iAP tunnel closed cause={}",
-            cause
-                .as_ref()
-                .map_or_else(|| "peer EOF: no detail".to_owned(), |cause| format!("{cause:?}"))
-        ));
-        let should_close_session = {
-            let mut inner = self.state.inner.lock();
-            if inner.closed || inner.terminal_failure.is_some() {
-                false
-            } else {
-                inner.terminal_failure = Some(
-                    cause
-                        .as_ref()
-                        .map_or_else(|| "AirPlay iAP tunnel terminated".to_owned(), ToString::to_string),
-                );
-                self.state.changed.notify_all();
-                true
-            }
-        };
-        if should_close_session && let Some(session) = self.session.upgrade() {
-            session.close();
-        }
-    }
-}
-
 fn audio_stream_id(key: &StreamKey) -> AudioStreamId {
     AudioStreamId {
         stream_type: key.stream_type,
@@ -1849,9 +1639,12 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    use cars_core::net::{NetStack, OsNetStack, ScopedAddress};
+    use std::time::Instant;
+
+    use cars_core::net::{NetStack, OsNetStack};
     use cars_crypto::{chacha_seal, nonce64};
     use crossbeam_channel::{Receiver, Sender, unbounded};
+    use parking_lot::Condvar;
 
     use super::*;
 
@@ -1860,6 +1653,7 @@ mod tests {
         closed: AtomicBool,
         remote: Option<IpAddr>,
         scoped_remote: Option<ScopedAddress>,
+        scoped_local: Option<ScopedAddress>,
         net: Arc<dyn NetStack>,
         secret: Option<Vec<u8>>,
         video_in_car: bool,
@@ -1875,6 +1669,7 @@ mod tests {
                 closed: AtomicBool::new(false),
                 remote: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 scoped_remote: None,
+                scoped_local: None,
                 net: OsNetStack::shared(),
                 secret,
                 video_in_car,
@@ -1928,7 +1723,11 @@ mod tests {
         }
 
         fn local_address(&self) -> Option<IpAddr> {
-            None
+            self.scoped_local.map(|address| address.address())
+        }
+
+        fn local_scoped_address(&self) -> Option<ScopedAddress> {
+            self.scoped_local
         }
 
         fn shared_secret(&self) -> Option<Vec<u8>> {
@@ -2551,6 +2350,91 @@ mod tests {
         assert!(engine.on_data_stream(&rejected, &iap).is_some());
         engine.on_setup_response_sent(&rejected);
         assert!(rejected.is_closed());
+        engine.on_session_closed(&session);
+    }
+
+    fn iap_setup() -> Dict {
+        dict(&[
+            ("clientTypeUUID", Value::from(IAP_DATASTREAM_UUID.to_lowercase())),
+            ("seed", Value::Int(7)),
+            ("streamConnectionID", Value::Int(5)),
+        ])
+    }
+
+    #[test]
+    fn the_handed_off_iap_stream_closes_on_teardown_without_keeping_its_session_alive() {
+        let engine = engine_with(&Arc::new(RecordingSink::default()));
+        let handed: Arc<Mutex<Option<Arc<dyn DuplexStream>>>> = Arc::default();
+        let slot = Arc::clone(&handed);
+        engine.set_iap_tunnel_handler(Some(Arc::new(move |stream| {
+            *slot.lock() = Some(stream);
+            true
+        })));
+        let fake = FakeSession::new();
+        let weak = Arc::downgrade(&fake);
+        let session = session_of(&fake);
+        drop(fake);
+        assert!(engine.on_data_stream(&session, &iap_setup()).is_some());
+        engine.on_setup_response_sent(&session);
+        let stream = handed.lock().clone().unwrap();
+        assert_eq!(None, stream.recv(16, 0).unwrap());
+
+        engine.on_teardown(&session, STREAM_TYPE_DATA);
+        assert_eq!(Some(Vec::new()), stream.recv(16, 1_000).unwrap());
+        assert!(stream.send(&[1]).is_err());
+        assert!(!session.is_closed());
+
+        engine.on_session_closed(&session);
+        drop(session);
+        assert!(weak.upgrade().is_none(), "the iAP stream kept its session alive");
+    }
+
+    #[derive(Default)]
+    struct ListenRecorder {
+        binds: Mutex<Vec<SocketAddr>>,
+    }
+
+    impl NetStack for ListenRecorder {
+        fn tcp_listen(&self, addr: SocketAddr) -> std::io::Result<Box<dyn cars_core::net::TcpListen>> {
+            self.binds.lock().push(addr);
+            OsNetStack::new().tcp_listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        }
+
+        fn tcp_connect(
+            &self,
+            local: Option<IpAddr>,
+            remote: SocketAddr,
+            timeout_millis: u64,
+        ) -> std::io::Result<Box<dyn cars_core::net::TcpConn>> {
+            OsNetStack::new().tcp_connect(local, remote, timeout_millis)
+        }
+
+        fn udp_bind(&self, addr: SocketAddr) -> std::io::Result<Box<dyn cars_core::net::UdpSock>> {
+            OsNetStack::new().udp_bind(addr)
+        }
+    }
+
+    #[test]
+    fn iap_and_video_settings_listeners_bind_the_scoped_local_address() {
+        let net = Arc::new(ListenRecorder::default());
+        let local = ScopedAddress::new(IpAddr::V6("fe80::2".parse().unwrap()), 9);
+        let mut fake = Arc::into_inner(FakeSession::build(Some(secret()), true)).unwrap();
+        fake.net = Arc::clone(&net) as Arc<dyn NetStack>;
+        fake.scoped_local = Some(local);
+        let session = session_of(&Arc::new(fake));
+        let engine = engine_with(&Arc::new(RecordingSink::default()));
+        engine.set_iap_tunnel_handler(Some(Arc::new(|_stream| true)));
+
+        assert!(engine.on_data_stream(&session, &iap_setup()).is_some());
+        assert_eq!(Some(&local.socket_addr(0)), net.binds.lock().first());
+
+        let settings = dict(&[
+            ("clientTypeUUID", Value::from(VideoInCar::SETTINGS_CHANNEL_UUID)),
+            ("seed", Value::Int(7)),
+            ("streamConnectionID", Value::Int(6)),
+        ]);
+        assert!(engine.on_data_stream(&session, &settings).is_some());
+        assert_eq!(Some(&local.socket_addr(0)), net.binds.lock().last());
         engine.on_session_closed(&session);
     }
 

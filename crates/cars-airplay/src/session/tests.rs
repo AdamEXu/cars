@@ -16,6 +16,8 @@ use super::*;
 use crate::AirPlayDisplayConfig;
 use crate::display::cluster::{CarPlayClusterDisplay, Content};
 
+mod event_close;
+
 struct DetachedConn;
 
 impl TcpConn for DetachedConn {
@@ -1161,6 +1163,52 @@ mod loopback {
         drop(fixture.controller);
         drop(event);
         assert!(wait_until(500, || fixture.session.threads_finished()));
+        assert_eq!(fixture.recorder.ended.load(Ordering::Acquire), 1);
+    }
+
+    fn read_until_peer_closes(wire: &mut Wire) {
+        let mut buffer = [0u8; 1024];
+        loop {
+            match wire.stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return,
+                Err(error) => panic!("event connection was not replaced: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_session_setup_keeps_timing_and_moves_the_event_channel() {
+        let mut fixture = paired();
+        let first = setup_session(&mut fixture, true);
+        let mut first_event = event_wire(&fixture, port(&first, "eventPort"));
+        assert!(wait_until(2_000, || fixture.session.set_night_mode(true)));
+
+        let second = setup_session(&mut fixture, true);
+        assert_eq!(port(&second, "timingPort"), port(&first, "timingPort"));
+        assert_ne!(port(&second, "eventPort"), port(&first, "eventPort"));
+        assert!(port(&second, "keepAlivePort") > 0);
+        assert!(!fixture.session.is_closed());
+
+        let mut second_event = event_wire(&fixture, port(&second, "eventPort"));
+        read_until_peer_closes(&mut first_event);
+        assert!(!fixture.session.is_closed());
+        let contact = AirPlayContact {
+            id: 1,
+            x: 0.5,
+            y: 0.5,
+            down: true,
+        };
+        assert!(fixture.session.send_touch(&[contact]));
+        let command = second_event.receive();
+        let body = bplist::decode(&command.body).unwrap();
+        assert_eq!(body.get("type").and_then(Value::as_str), Some("hidSendReport"));
+
+        let started = Instant::now();
+        fixture.session.close();
+        assert!(wait_until(500, || fixture.session.threads_finished()));
+        assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(fixture.recorder.ended.load(Ordering::Acquire), 1);
     }
 

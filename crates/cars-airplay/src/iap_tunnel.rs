@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cars_core::Closeable;
-use cars_core::net::{NetStack, TcpConn, TcpListen};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen};
 use cars_core::time::{deadline_after_millis, remaining_millis};
 use parking_lot::{Condvar, Mutex, RwLock};
 
@@ -48,7 +48,7 @@ impl Listener for NoopListener {}
 struct Shared {
     read_key: Vec<u8>,
     expected_peer: IpAddr,
-    bind_address: IpAddr,
+    bind_address: ScopedAddress,
     net: Arc<dyn NetStack>,
     closed: AtomicBool,
     read_counter: AtomicU64,
@@ -79,14 +79,16 @@ impl IapTunnel {
         Self::with_bind_address(read_key, expected_peer, IpAddr::V4(Ipv4Addr::UNSPECIFIED), net)
     }
 
+    /// A link-local IPv6 bind address needs its zone: the OS refuses to bind one without it.
     pub fn with_bind_address(
         read_key: Vec<u8>,
         expected_peer: IpAddr,
-        bind_address: IpAddr,
+        bind_address: impl Into<ScopedAddress>,
         net: Arc<dyn NetStack>,
     ) -> Self {
-        let bind_address = if bind_address.to_canonical().is_ipv4() {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        let bind_address = bind_address.into();
+        let bind_address = if bind_address.address().to_canonical().is_ipv4() {
+            ScopedAddress::unscoped(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         } else {
             bind_address
         };
@@ -115,7 +117,7 @@ impl IapTunnel {
         let bound_port = local.port();
         self.shared.debug(format!("AirPlay iAP tunnel listener bound={local}"));
 
-        let secondary_address = if self.shared.bind_address.is_ipv6() {
+        let secondary_address = if self.shared.bind_address.address().is_ipv6() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -174,7 +176,7 @@ impl IapTunnel {
     fn bind_any(&self) -> std::io::Result<Arc<dyn TcpListen>> {
         self.shared
             .net
-            .tcp_listen(SocketAddr::new(self.shared.bind_address, 0))
+            .tcp_listen(self.shared.bind_address.socket_addr(0))
             .map(Into::into)
     }
 

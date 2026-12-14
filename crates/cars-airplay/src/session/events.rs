@@ -24,8 +24,8 @@ const EVENTS_SALT: &[u8] = b"Events-Salt";
 const EVENTS_WRITE_KEY_INFO: &[u8] = b"Events-Write-Encryption-Key";
 const EVENTS_READ_KEY_INFO: &[u8] = b"Events-Read-Encryption-Key";
 
-/// Guarded by the session's event write lock. Never borrowed across a socket write or a callback, so a
-/// failed write can close the session while the lock is held.
+/// Guarded by the session's event write lock, which a writer holds across its socket write so the cipher's
+/// nonces leave in order. The RefCell is never borrowed across that write or a callback.
 #[derive(Default)]
 pub(super) struct EventState {
     pub(super) socket: Option<Arc<dyn TcpConn>>,
@@ -36,15 +36,33 @@ pub(super) struct EventState {
 
 pub(super) type EventGuard<'a> = ReentrantMutexGuard<'a, RefCell<EventState>>;
 
+/// A failed write closes the session, but only through finish_event_send once the event guard is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventSend {
+    Sent,
+    Unavailable,
+    Failed,
+}
+
 impl AirPlaySession {
-    pub(super) fn send_command_locked(&self, guard: &EventGuard<'_>, command: &Dict, extra_headers: &str) -> bool {
+    pub(super) fn finish_event_send(&self, sent: EventSend) -> bool {
+        if sent == EventSend::Failed {
+            self.close();
+        }
+        sent == EventSend::Sent
+    }
+
+    pub(super) fn send_command_locked(&self, guard: &EventGuard<'_>, command: &Dict, extra_headers: &str) -> EventSend {
+        if self.closed.load(Ordering::Acquire) {
+            return EventSend::Unavailable;
+        }
         let (socket, cseq) = {
             let mut state = guard.borrow_mut();
             let Some(socket) = state.socket.clone() else {
-                return false;
+                return EventSend::Unavailable;
             };
             if state.cipher.is_none() {
-                return false;
+                return EventSend::Unavailable;
             }
             state.cseq = state.cseq.wrapping_add(1);
             (socket, state.cseq)
@@ -53,7 +71,7 @@ impl AirPlaySession {
             Ok(body) => body,
             Err(error) => {
                 tracing::warn!("airplay event command encode failed: {error}");
-                return false;
+                return EventSend::Unavailable;
             }
         };
         let head = format!(
@@ -76,40 +94,52 @@ impl AirPlaySession {
             )),
         };
         match result {
-            Ok(()) => true,
+            Ok(()) => EventSend::Sent,
             Err(error) => {
-                tracing::warn!(
-                    "airplay event command failed type={}: {error}",
-                    command.get("type").map_or("null".to_owned(), value_text)
-                );
-                self.close();
-                false
+                if !self.closed.load(Ordering::Acquire) {
+                    tracing::warn!(
+                        "airplay event command failed type={}: {error}",
+                        command.get("type").map_or("null".to_owned(), value_text)
+                    );
+                }
+                EventSend::Failed
             }
         }
     }
 
-    pub(super) fn send_pending_night_mode_locked(&self, guard: &EventGuard<'_>) -> bool {
+    pub(super) fn send_pending_night_mode_locked(&self, guard: &EventGuard<'_>) -> EventSend {
         let Some(night) = guard.borrow().pending_night_mode else {
-            return true;
+            return EventSend::Sent;
         };
         let sent = self.send_command_locked(
             guard,
             &dict! { "type" => "setNightMode", "params" => dict! { "nightMode" => night } },
             "",
         );
-        if sent {
+        if sent == EventSend::Sent {
             guard.borrow_mut().pending_night_mode = None;
         }
         sent
     }
 
+    /// A repeated session SETUP replaces the listener; the connection it accepts then replaces the earlier one.
     pub(super) fn open_event(&self) -> Result<u16, AirPlayError> {
         let server: Arc<dyn TcpListen> = Arc::from(
             self.net
                 .tcp_listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))?,
         );
         let port = server.local_addr()?.port();
-        *self.event_server.lock() = Some(server.clone());
+        let previous = self.event_server.lock().replace(server.clone());
+        if let Some(previous) = previous {
+            previous.close();
+        }
+        if self.closed.load(Ordering::Acquire) {
+            if let Some(current) = self.event_server.lock().take() {
+                current.close();
+            }
+            server.close();
+            return Err(AirPlayError::Closed("session closed".into()));
+        }
         if let Some(session) = self.arc() {
             self.spawn("airplay-event-accept", move || session.accept_event(server));
         }
@@ -120,14 +150,39 @@ impl AirPlaySession {
         if let Err(error) = self.accept_and_read_event(server.as_ref())
             && !self.closed.load(Ordering::Acquire)
         {
+            let replaced = !self
+                .event_server
+                .lock()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &server));
+            if replaced {
+                return;
+            }
             tracing::error!("airplay event accept failed: {error}");
             self.close();
         }
     }
 
+    /// False once the session is closed; close() then never sees this socket, so the caller shuts it down.
+    pub(super) fn install_event_conn(&self, socket: &Arc<dyn TcpConn>) -> bool {
+        let previous = {
+            let mut current = self.event_conn.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            current.replace(socket.clone())
+        };
+        if let Some(previous) = previous {
+            self.debug_log("airplay event connection replaced by a reconnect", true);
+            previous.shutdown();
+        }
+        true
+    }
+
     fn accept_and_read_event(self: &Arc<Self>, server: &dyn TcpListen) -> Result<(), AirPlayError> {
         let expected = self
             .peer_address
+            .map(|address| address.address())
             .ok_or_else(|| AirPlayError::Io(std::io::Error::other("control peer unknown")))?;
         let socket = accept_from(server, expected, &self.closed, &|_| {
             self.debug_log("airplay event rejected sender outside the control session", true);
@@ -142,7 +197,10 @@ impl AirPlaySession {
             true,
         );
         let socket: Arc<dyn TcpConn> = Arc::from(socket);
-        self.event.lock().borrow_mut().socket = Some(socket.clone());
+        if !self.install_event_conn(&socket) {
+            socket.shutdown();
+            return Ok(());
+        }
         let Some(shared) = self.pairing.lock().verify.shared().copied() else {
             tracing::error!("airplay event rejected: pair-verify shared secret unavailable");
             socket.shutdown();
@@ -151,11 +209,24 @@ impl AirPlaySession {
         };
         let write_key = hkdf_sha512(&shared, EVENTS_SALT, EVENTS_WRITE_KEY_INFO, 32);
         let read_key = hkdf_sha512(&shared, EVENTS_SALT, EVENTS_READ_KEY_INFO, 32);
-        {
+        let sent = {
             let guard = self.event.lock();
-            guard.borrow_mut().cipher = Some(ControlCipher::new(read_key, write_key));
-            self.send_pending_night_mode_locked(&guard);
-        }
+            if self.closed.load(Ordering::Acquire) {
+                None
+            } else {
+                {
+                    let mut state = guard.borrow_mut();
+                    state.socket = Some(socket.clone());
+                    state.cipher = Some(ControlCipher::new(read_key, write_key));
+                }
+                Some(self.send_pending_night_mode_locked(&guard))
+            }
+        };
+        let Some(sent) = sent else {
+            socket.shutdown();
+            return Ok(());
+        };
+        self.finish_event_send(sent);
         let video_delivery = self.video_playback_availability.set_event_ready(true);
         self.debug_log(
             &format!(
@@ -188,6 +259,9 @@ impl AirPlaySession {
             let decrypted = {
                 let guard = self.event.lock();
                 let mut state = guard.borrow_mut();
+                if !is_current(&state, socket) {
+                    break;
+                }
                 let Some(cipher) = state.cipher.as_mut() else {
                     break;
                 };
@@ -236,11 +310,14 @@ impl AirPlaySession {
                 });
                 self.trace(|| format!("airplay event tx wireHex={}", to_hex_string(&response)));
                 let guard = self.event.lock();
-                let bytes = guard
-                    .borrow_mut()
-                    .cipher
-                    .as_mut()
-                    .map(|cipher| cipher.encrypt(&response));
+                let bytes = {
+                    let mut state = guard.borrow_mut();
+                    if is_current(&state, socket) {
+                        state.cipher.as_mut().map(|cipher| cipher.encrypt(&response))
+                    } else {
+                        None
+                    }
+                };
                 let Some(bytes) = bytes else {
                     break 'read;
                 };
@@ -252,23 +329,37 @@ impl AirPlaySession {
                 }
             }
         }
+        socket.shutdown();
+        let current = {
+            let mut conn = self.event_conn.lock();
+            let current = conn.as_ref().is_some_and(|current| Arc::ptr_eq(current, socket));
+            if current {
+                *conn = None;
+            }
+            current
+        };
+        if !current && !self.closed.load(Ordering::Acquire) {
+            return;
+        }
         self.debug_log("airplay event connection closed", true);
         self.video_playback_availability.set_event_ready(false);
         {
             let guard = self.event.lock();
             let mut state = guard.borrow_mut();
-            if state
-                .socket
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, socket))
-            {
+            if is_current(&state, socket) {
                 state.socket = None;
+                state.cipher = None;
             }
-            state.cipher = None;
         }
-        socket.shutdown();
         if !self.closed.load(Ordering::Acquire) {
             self.close();
         }
     }
+}
+
+fn is_current(state: &EventState, socket: &Arc<dyn TcpConn>) -> bool {
+    state
+        .socket
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, socket))
 }

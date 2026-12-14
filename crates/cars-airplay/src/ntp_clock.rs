@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cars_core::Closeable;
-use cars_core::net::{NetStack, UdpSock};
+use cars_core::net::{NetStack, ScopedAddress, UdpSock};
 use cars_core::time::{deadline_after_millis, nano_time, remaining_millis};
 use parking_lot::{Condvar, Mutex};
 
@@ -125,17 +125,30 @@ impl NtpClock {
         Ok(port)
     }
 
-    pub fn start(&self, peer_address: IpAddr, port: u16) -> Result<(), AirPlayError> {
+    /// The peer keeps its IPv6 zone so requests reach a link-local iPhone; responses still match on the IP alone.
+    pub fn start(&self, peer_address: impl Into<ScopedAddress>, port: u16) -> Result<(), AirPlayError> {
         if port == 0 {
             return Err(AirPlayError::InvalidArgument("timing port must be positive".into()));
         }
-        *self.shared.peer.lock() = Some(SocketAddr::new(peer_address, port));
+        *self.shared.peer.lock() = Some(peer_address.into().socket_addr(port));
         let shared = self.shared.clone();
         let sender = std::thread::Builder::new()
             .name("airplay-ntp-tx".into())
             .spawn(move || run_sender(&shared))?;
         *self.shared.sender.lock() = Some(sender);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer(&self) -> Option<SocketAddr> {
+        *self.shared.peer.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn threads_finished(&self) -> bool {
+        let finished =
+            |thread: &Mutex<Option<JoinHandle<()>>>| thread.lock().as_ref().is_none_or(JoinHandle::is_finished);
+        finished(&self.shared.receiver) && finished(&self.shared.sender)
     }
 
     pub fn started(&self) -> bool {
@@ -669,6 +682,41 @@ mod tests {
             assert!(peer.gap_ms(1) < 500, "gap {} ms", peer.gap_ms(1));
             assert!(peer.gap_ms(31) >= 800, "gap {} ms", peer.gap_ms(31));
         });
+    }
+
+    #[test]
+    fn a_scoped_peer_keeps_its_zone_while_responses_match_on_the_ip_alone() {
+        let peer = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let clock = NtpClock::new(OsNetStack::shared());
+        clock.start(ScopedAddress::new(IpAddr::V6(peer), 7), 7010).unwrap();
+        assert_eq!(
+            clock.peer(),
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(peer, 7010, 0, 7)))
+        );
+
+        let t1 = 0x0123_4567_89ab_cdefu64;
+        let mut response = [0u8; NTP_PACKET_BYTES];
+        response[1] = PT_RESPONSE;
+        response[NTP_ORIGINATE_OFFSET..NTP_RECEIVE_OFFSET].copy_from_slice(&t1.to_be_bytes());
+        clock.shared.clock.lock().pending_t1 = Some(t1);
+        let stranger = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 3)), 7010);
+        handle_message(&clock.shared, &response, stranger).unwrap();
+        assert_eq!(clock.shared.clock.lock().pending_t1, Some(t1));
+        handle_message(&clock.shared, &response, SocketAddr::new(IpAddr::V6(peer), 7010)).unwrap();
+        assert_eq!(clock.shared.clock.lock().pending_t1, None);
+        clock.close();
+        assert!(wait_threads_finished(&clock));
+    }
+
+    fn wait_threads_finished(clock: &NtpClock) -> bool {
+        let start = nano_time();
+        while elapsed_ms(start) < 300 {
+            if clock.threads_finished() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        clock.threads_finished()
     }
 
     #[test]
