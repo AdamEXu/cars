@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/media/PcmLines.kt, io/github/numberonebot/chairplay/media/AudioDevices.kt, io/github/numberonebot/chairplay/media/DefaultAudioDevices.kt).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -119,7 +120,7 @@ impl LineSlot {
         }
     }
 
-    fn add_into(&mut self, mix: &mut [f32], frames: usize, device_channels: usize) {
+    fn add_into(&mut self, mix: &mut [f32], frames: usize, device_channels: usize) -> usize {
         let flushes = self.line.flushes();
         if flushes != self.flushes {
             self.flushes = flushes;
@@ -132,7 +133,7 @@ impl LineSlot {
         let mut done = 0;
         while done < frames {
             if self.out_pos >= self.out_len && !self.refill(frames - done) {
-                return;
+                return done;
             }
             let take = (frames - done).min(self.out_len - self.out_pos);
             let source = self.output.chunks_exact(self.channels).skip(self.out_pos).take(take);
@@ -143,6 +144,7 @@ impl LineSlot {
             self.out_pos += take;
             done += take;
         }
+        done
     }
 }
 
@@ -169,6 +171,7 @@ pub struct MixEngine {
     incoming: Receiver<LineSlot>,
     retired: Sender<LineSlot>,
     mix: Vec<f32>,
+    sounded: Arc<AtomicBool>,
 }
 
 impl MixEngine {
@@ -191,8 +194,12 @@ impl MixEngine {
             let frames = block.len() / channels;
             let mix = &mut self.mix[..block.len()];
             mix.fill(0.0);
+            let mut sounded = false;
             for slot in &mut self.slots {
-                slot.add_into(mix, frames, channels);
+                sounded |= slot.add_into(mix, frames, channels) > 0;
+            }
+            if sounded && !self.sounded.load(Ordering::Relaxed) {
+                self.sounded.store(true, Ordering::Relaxed);
             }
             for (sample, mixed) in block.iter_mut().zip(mix.iter()) {
                 *sample = T::from_sample(mixed.clamp(-1.0, MAX_SAMPLE));
@@ -227,6 +234,7 @@ struct MixerShared {
     retired: Receiver<LineSlot>,
     lines: Mutex<Vec<Arc<RingLine>>>,
     output: Box<dyn OutputControl>,
+    sounded: Arc<AtomicBool>,
 }
 
 impl MixerShared {
@@ -276,12 +284,14 @@ impl Mixer {
         }
         let (incoming_tx, incoming_rx) = bounded(MAX_LINES);
         let (retired_tx, retired_rx) = bounded(MAX_LINES * 2);
+        let sounded = Arc::new(AtomicBool::new(false));
         let engine = MixEngine {
             format,
             slots: Vec::with_capacity(MAX_LINES),
             incoming: incoming_rx,
             retired: retired_tx,
             mix: vec![0.0; MIX_BLOCK_FRAMES * usize::from(format.channels)],
+            sounded: sounded.clone(),
         };
         let output = start(engine)?;
         Ok(Self {
@@ -291,6 +301,7 @@ impl Mixer {
                 retired: retired_rx,
                 lines: Mutex::new(Vec::new()),
                 output,
+                sounded,
             }),
         })
     }
@@ -325,6 +336,7 @@ impl PcmLineFactory for Mixer {
                 ));
             }
             let started = if lines.is_empty() {
+                self.shared.sounded.store(false, Ordering::Relaxed);
                 self.shared.output.play()
             } else {
                 Ok(())
@@ -445,14 +457,27 @@ fn build_stream<T: SizedSample + FromSample<f32> + Send + 'static>(
     config: cpal::StreamConfig,
     mut engine: MixEngine,
 ) -> Result<cpal::Stream, MediaError> {
+    let sounded = engine.sounded.clone();
     device
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _| engine.render_into(data),
-            |error| tracing::warn!("audio output stream error: {error}"),
+            move |error| {
+                if is_startup_xrun(error.kind(), sounded.load(Ordering::Relaxed)) {
+                    tracing::debug!("audio output overran while the device started, before any line sounded");
+                } else {
+                    tracing::warn!("audio output stream error: {error}");
+                }
+            },
             None,
         )
         .map_err(|error| MediaError::Device(error.to_string()))
+}
+
+/// CoreAudio reports `kAudioDeviceProcessorOverload` as an xrun when an idle device wakes late for its first IO
+/// cycles, before the render callback has run once; nothing audible can be lost until a line has sounded.
+fn is_startup_xrun(kind: ErrorKind, sounded: bool) -> bool {
+    kind == ErrorKind::Xrun && !sounded
 }
 
 fn device_name(device: &cpal::Device) -> String {
@@ -776,6 +801,33 @@ mod tests {
         c.write(&[1, 1]);
         render_frames(&mut engine, 1, 1);
         assert_eq!(c.played_frames(), 1);
+    }
+
+    #[test]
+    fn the_output_has_sounded_once_a_line_played_since_it_last_started() {
+        let (mixer, mut engine, _) = fake_mixer(DEVICE);
+        let sounded = || mixer.shared.sounded.load(Ordering::Relaxed);
+        let first = mixer.open(48_000, 2, 100).unwrap();
+        render_frames(&mut engine, 512, 512);
+        assert!(!sounded());
+        first.write(&[0, 0]);
+        render_frames(&mut engine, 512, 512);
+        assert!(sounded());
+        first.close();
+        let second = mixer.open(48_000, 2, 100).unwrap();
+        assert!(!sounded());
+        render_frames(&mut engine, 512, 512);
+        assert!(!sounded());
+        second.write(&[100, 100]);
+        render_frames(&mut engine, 512, 512);
+        assert!(sounded());
+    }
+
+    #[test]
+    fn only_an_xrun_before_any_line_sounded_is_the_device_starting() {
+        assert!(is_startup_xrun(ErrorKind::Xrun, false));
+        assert!(!is_startup_xrun(ErrorKind::Xrun, true));
+        assert!(!is_startup_xrun(ErrorKind::DeviceNotAvailable, false));
     }
 
     #[test]
