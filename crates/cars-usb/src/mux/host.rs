@@ -291,7 +291,10 @@ impl Iap2UsbMuxHost {
         if let Some(reader_id) = reader.thread_id
             && std::thread::current().id() != reader_id
         {
-            let deadline = Instant::now() + Duration::from_millis(self.read_timeout_millis + CLOSE_JOIN_MARGIN_MILLIS);
+            let join_millis = self.read_timeout_millis.saturating_add(CLOSE_JOIN_MARGIN_MILLIS);
+            let deadline = Instant::now()
+                .checked_add(Duration::from_millis(join_millis))
+                .unwrap_or_else(|| Instant::now() + Duration::from_millis(CLOSE_JOIN_MARGIN_MILLIS));
             while !reader.exited {
                 let now = Instant::now();
                 if now >= deadline {
