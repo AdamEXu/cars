@@ -446,11 +446,13 @@ impl Inner {
         }
         if state.waiting_for_keyframe {
             if !is_random_access(annex_b, state.codec) {
-                // The decoder would drop it too, silently: the screen stays black unless the phone is asked.
-                if !state.keyframe_asked {
-                    self.recover(screen, "waiting for a keyframe");
+                // The decoder would drop it too, silently: the screen stays frozen unless the phone is asked. Asked
+                // again each time the limit allows, since a request inside the limit is not sent and the keyframe
+                // answering one can itself be dropped on a full queue.
+                if !std::mem::replace(&mut state.keyframe_asked, true) {
+                    (self.log)(&format!("video decoder ({}): waiting for a keyframe", screen.name));
                 }
-                state.keyframe_asked = true;
+                self.request_keyframe(screen.kind);
                 return false;
             }
             state.waiting_for_keyframe = false;
@@ -737,6 +739,27 @@ mod tests {
         settle(&f, ScreenKind::Main);
         assert_eq!(f.output.count("frame Main"), 3);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_keyframe_still_missing_is_asked_for_again_once_the_limit_allows() {
+        let f = fixture();
+        let (asked, handler) = counting_handler();
+        f.screens.set_recovery_handler(ScreenKind::Main, Some(handler));
+        f.screens.request_keyframe(ScreenKind::Main);
+        eventually("the first request", || asked.load(Ordering::SeqCst) == 1);
+        f.screens.configure(ScreenKind::Main, &[1]);
+        f.screens.decode(ScreenKind::Main, P.to_vec(), 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        std::thread::sleep(Duration::from_millis(1_000));
+        f.screens.decode(ScreenKind::Main, P.to_vec(), 0);
+        eventually("a second request", || asked.load(Ordering::SeqCst) == 2);
+        settle(&f, ScreenKind::Main);
+        f.screens.decode(ScreenKind::Main, P.to_vec(), 0);
+        eventually("the stream to recover", || f.output.count("frame Main") == 2);
+        f.screens.close();
     }
 
     #[test]
