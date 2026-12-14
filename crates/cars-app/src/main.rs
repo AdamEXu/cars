@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/Main.kt).
 
-// T4-01 wires the modules into main() and removes this.
-#![allow(dead_code)]
-
 mod app;
 mod cli;
 mod config;
+#[allow(dead_code)]
 mod input;
 mod logging;
 mod stores;
 mod window;
+
+use std::process::ExitCode;
+
+use clap::Parser;
 
 pub(crate) const ATTRIBUTION: &[&str] = &[
     "Licensed under the GNU General Public License, version 3 only.",
@@ -22,10 +24,25 @@ pub(crate) const ATTRIBUTION: &[&str] = &[
     "CarPlay, iPhone and AirPlay are trademarks of Apple Inc.; cars is not affiliated with Apple.",
 ];
 
-fn main() {
-    println!("cars {}", env!("CARGO_PKG_VERSION"));
-    for line in ATTRIBUTION {
-        println!("{line}");
+fn main() -> ExitCode {
+    let cli = cli::Cli::parse();
+    if cli.version {
+        print!("{}", cli::version_text());
+        return ExitCode::SUCCESS;
+    }
+    if logging::init(cli.log_level)
+        .and_then(|log_file| app::main(&cli, log_file))
+        .inspect_err(|error| {
+            tracing::error!("{error:#}");
+            if !tracing::dispatcher::has_been_set() {
+                eprintln!("cars: {error:#}");
+            }
+        })
+        .is_ok()
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
