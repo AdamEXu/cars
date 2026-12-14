@@ -7,6 +7,7 @@ pub mod macos_ncm;
 pub mod mdns;
 pub mod network;
 pub mod usb;
+pub mod wifi;
 
 use std::net::IpAddr;
 use std::sync::Arc;

@@ -631,6 +631,7 @@ dependencies = [
  "objc2-io-bluetooth",
  "parking_lot 0.13.0",
  "rusb",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

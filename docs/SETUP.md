@@ -62,7 +62,15 @@ To keep them elsewhere, set `directory` in the `[mfi]` section of `config.toml`.
 
 ## Wi-Fi
 
-Wireless CarPlay runs over a Wi-Fi network that both devices are on. cars sends that network's name and password to the iPhone so it can join, and it cannot read them from the system on every OS, so they go in the config:
+Wireless CarPlay runs over a Wi-Fi network that both devices are on. cars sends that network's name and password to the iPhone so it can join.
+
+With `ssid` blank in `[wifi]` (the default), cars uses the Wi-Fi network the computer is on and the password the system saved for it, and logs the network's name and security (never the password). `cars wifi` shows which network that is.
+
+- **macOS:** the password comes from the System keychain, so macOS asks you to allow it when cars starts.
+- **Linux:** NetworkManager (`nmcli`) gives the active network and its saved password.
+- **Windows:** `netsh wlan` gives the connected network and its saved profile's key.
+
+If that fails (the computer is on Ethernet, the keychain request was denied, or the system cannot tell), set the network in the config instead:
 
 ```toml
 [wifi]
@@ -183,7 +191,7 @@ Do this once per Mac. No driver changes are needed.
 3. Allow Local Network for the same app in System Settings > Privacy & Security > Local Network, or the iPhone can't reach cars over Wi-Fi.
 4. If the macOS firewall is on, allow incoming connections for `cars` when asked.
 
-Fill in the [Wi-Fi](#wi-fi) section of the config.
+Join the Mac to the Wi-Fi network the iPhone should use, or fill in the [Wi-Fi](#wi-fi) section of the config.
 
 ## Windows
 

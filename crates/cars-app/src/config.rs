@@ -766,7 +766,7 @@ fn device_name_or_default(text: String) -> Option<String> {
     blank_to_none(text).filter(|name| !name.eq_ignore_ascii_case("default"))
 }
 
-fn valid_passphrase(passphrase: &str) -> bool {
+pub(crate) fn valid_passphrase(passphrase: &str) -> bool {
     let length = passphrase.chars().count();
     (8..=63).contains(&length) || (passphrase.len() == 64 && passphrase.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -821,10 +821,13 @@ pub(crate) const DEFAULT_CONFIG_TEXT: &str = r#"# cars settings. Every setting i
 # physical_height_mm = 110
 
 [wifi]
-# The network the iPhone joins for wireless CarPlay; blank turns wireless off.
+# The network the iPhone joins for wireless CarPlay. Blank uses the Wi-Fi
+# network this computer is on, with its saved password (from the keychain on
+# macOS, which asks first); `cars wifi` shows which. Set ssid and passphrase
+# to choose the network yourself.
 #ssid = ""
 #passphrase = ""
-# wpa2, wpa3-transition or open.
+# wpa2, wpa3-transition or open; found by itself while ssid is blank.
 #security = "wpa2"
 # The network interface the iPhone reaches cars on; blank picks one.
 #interface = ""

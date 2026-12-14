@@ -44,6 +44,7 @@ use crate::logging::{self, LogFile};
 use crate::phone_data::PhoneData;
 use crate::screenshot;
 use crate::stores;
+use crate::wifi::{self, DetectedWifi};
 use crate::window::input::{InputEvent, PointerContact, PointerPhase};
 use crate::window::{self, SystemFonts, WindowConfig, WindowOutput};
 
@@ -67,6 +68,11 @@ pub(crate) fn main(cli: &Cli, log_file: Arc<LogFile>) -> anyhow::Result<()> {
         Command::Devices => {
             let mut out = std::io::stdout().lock();
             cli::list_devices(&mut out, &AppDevices)?;
+            Ok(())
+        }
+        Command::Wifi => {
+            let mut out = std::io::stdout().lock();
+            wifi::print_current(&mut out, cars_platform::wifi::current_network)?;
             Ok(())
         }
         Command::Run => {
@@ -124,13 +130,20 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     cluster_overrides.apply(&mut config.cluster);
     tracing::info!("{}", config.summary());
     tracing::info!("{}", CarPlayConfig::summary()?);
+    let finding_wifi = find_wifi(&config, &config_path)?;
     let audio = OpeningAudio::start(config.audio.clone())?;
 
     let mfi = load_mfi(&config, &config_dir)?;
     let identity = stores::load_identity(&config_dir)?;
     let pairings = stores::load_pairings(&config_dir)
         .with_context(|| format!("the pairings in {} could not be read", config_dir.display()))?;
-    let session = session_config(&config, identity, pairings);
+    let detected_wifi = finding_wifi
+        .join()
+        .map_err(|_| anyhow::anyhow!("finding the Wi-Fi network stopped unexpectedly"))??;
+    let mut session = session_config(&config, identity, pairings);
+    if let Some(found) = &detected_wifi {
+        found.fill(&mut session, &config);
+    }
     let usb = UsbProbe::open();
     let plan = TransportPlan::choose(&config, &session, usb.host.is_some())?;
 
@@ -166,7 +179,13 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     let volume = Arc::new(Volume::new(Volume::MAX, false));
     let sink = media_sink(Arc::new(window.clone()), audio, microphone, volume.clone())?;
     let listener: Arc<dyn AirPlaySessionListener> = Arc::new(AppSessions);
-    let read_config = settings_reader(&config_path, &session, screen_overrides, cluster_overrides);
+    let read_config = settings_reader(
+        &config_path,
+        &session,
+        screen_overrides,
+        cluster_overrides,
+        detected_wifi,
+    );
     let connection = plan.connection(
         &session,
         read_config,
@@ -319,6 +338,16 @@ fn claim_instance(dir: &Path, wait: Duration) -> anyhow::Result<InstanceLock> {
             path.display()
         ),
     }
+}
+
+/// system_profiler takes seconds and the keychain waits on the user, so the network is found beside the rest of
+/// the start-up, once per run.
+fn find_wifi(config: &Config, config_path: &Path) -> anyhow::Result<JoinHandle<anyhow::Result<Option<DetectedWifi>>>> {
+    let (config, config_path) = (config.clone(), config_path.to_owned());
+    std::thread::Builder::new()
+        .name("wifi-detect".to_owned())
+        .spawn(move || DetectedWifi::find(&config, &config_path))
+        .context("the Wi-Fi lookup could not start")
 }
 
 /// One bring-up's reading of the settings, the identity and the pairings.
@@ -798,6 +827,7 @@ fn settings_reader(
     started: &SessionConfig,
     screen_overrides: ScreenOverrides,
     cluster_overrides: ClusterOverrides,
+    detected_wifi: Option<DetectedWifi>,
 ) -> ReadConfig {
     let path = config_path.to_owned();
     let identity = started.identity.clone();
@@ -807,7 +837,11 @@ fn settings_reader(
             Config::load_or_create(&path).map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
         screen_overrides.apply(&mut config.screen);
         cluster_overrides.apply(&mut config.cluster);
-        Ok(session_config(&config, identity.clone(), pairings.clone()))
+        let mut session = session_config(&config, identity.clone(), pairings.clone());
+        if let Some(found) = &detected_wifi {
+            found.fill(&mut session, &config);
+        }
+        Ok(session)
     })
 }
 
@@ -2273,6 +2307,7 @@ mod tests {
             &started,
             ScreenOverrides::default(),
             ClusterOverrides::default(),
+            None,
         );
         assert_eq!(read().unwrap().wifi.unwrap().ssid, "Home");
         assert!(read().unwrap().cluster.is_some());
@@ -2285,7 +2320,7 @@ mod tests {
             enabled: Some(false),
             size: None,
         };
-        let now = settings_reader(&config_path, &started, overridden, cluster_off)().unwrap();
+        let now = settings_reader(&config_path, &started, overridden, cluster_off, None)().unwrap();
         let screen = now.screen;
         assert_eq!((screen.width, screen.height, screen.fps), (720, 1920, 30));
         assert_eq!(screen.physical_mm, (113, 300));

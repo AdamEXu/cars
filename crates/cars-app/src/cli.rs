@@ -90,6 +90,8 @@ pub(crate) enum Command {
     Run,
     /// List the iPhones on USB, the phones paired over Bluetooth, and the audio devices.
     Devices,
+    /// Show the Wi-Fi network wireless CarPlay hands the iPhone while [wifi] ssid is blank, without its password.
+    Wifi,
 }
 
 impl Cli {
@@ -354,6 +356,7 @@ mod tests {
         assert_eq!(cli.log_level, None);
         assert_eq!(parse(&["cars", "run"]).command_or_run(), Command::Run);
         assert_eq!(parse(&["cars", "devices"]).command_or_run(), Command::Devices);
+        assert_eq!(parse(&["cars", "wifi"]).command_or_run(), Command::Wifi);
     }
 
     #[test]

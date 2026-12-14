@@ -12,6 +12,7 @@ mod logging;
 mod phone_data;
 mod screenshot;
 mod stores;
+mod wifi;
 mod window;
 
 use std::process::ExitCode;
