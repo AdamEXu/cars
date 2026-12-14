@@ -48,6 +48,7 @@ struct Shared {
     dropped: AtomicI32,
     notes: Mutex<Notes>,
     queue: PacketQueue<QueuedPacket>,
+    line: Mutex<Option<Arc<dyn PcmLine>>>,
     active: AtomicBool,
     playhead: Mutex<Option<i32>>,
     fade_start_ns: AtomicI64,
@@ -93,6 +94,7 @@ impl RealtimeAudioOutput {
                 dropped: AtomicI32::new(0),
                 notes: Mutex::new(Notes::default()),
                 queue: PacketQueue::new(MAX_QUEUED_PACKETS),
+                line: Mutex::new(None),
                 active: AtomicBool::new(true),
                 playhead: Mutex::new(None),
                 fade_start_ns: AtomicI64::new(NO_FADE),
@@ -116,7 +118,7 @@ impl AudioOutput for RealtimeAudioOutput {
 
     fn start(&self) {
         let mut thread = self.thread.lock();
-        if thread.is_some() {
+        if thread.is_some() || !self.active() {
             return;
         }
         let shared = self.shared.clone();
@@ -161,8 +163,7 @@ impl AudioOutput for RealtimeAudioOutput {
     }
 
     fn close(&self) {
-        self.shared.active.store(false, Ordering::SeqCst);
-        self.shared.queue.wake();
+        self.shared.stop();
         let handle = self.thread.lock().take();
         if let Some(handle) = handle {
             join_within(handle, JOIN_MILLIS);
@@ -172,8 +173,7 @@ impl AudioOutput for RealtimeAudioOutput {
 
 impl Drop for RealtimeAudioOutput {
     fn drop(&mut self) {
-        self.shared.active.store(false, Ordering::SeqCst);
-        self.shared.queue.wake();
+        self.shared.stop();
     }
 }
 
@@ -231,10 +231,21 @@ impl Shared {
         (self.log)(&format!("audio {}: {what} (total {total})", self.id.audio_type));
     }
 
+    fn close_line(&self) {
+        let line = self.line.lock().take();
+        if let Some(line) = line {
+            line.close();
+        }
+    }
+
+    fn stop(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        self.close_line();
+        self.queue.wake();
+    }
+
     fn run(&self) {
-        let mut line: Option<Arc<dyn PcmLine>> = None;
-        let outcome = self.work(&mut line);
-        if let Err(error) = outcome
+        if let Err(error) = self.work()
             && self.running()
         {
             (self.log)(&format!(
@@ -244,13 +255,11 @@ impl Shared {
             ));
         }
         self.active.store(false, Ordering::SeqCst);
+        self.close_line();
         (self.changed)();
-        if let Some(line) = line {
-            line.close();
-        }
     }
 
-    fn work(&self, line: &mut Option<Arc<dyn PcmLine>>) -> Result<(), MediaError> {
+    fn work(&self) -> Result<(), MediaError> {
         let mut decoder = pcm_decoder(&self.format)?;
         let jitter_ms = if self.media { MEDIA_JITTER_MS } else { JITTER_MS };
         let opened = self.line_factory.open(
@@ -258,7 +267,15 @@ impl Shared {
             self.format.channels,
             jitter_ms + LINE_HEADROOM_MS,
         )?;
-        *line = Some(opened.clone());
+        {
+            let mut line = self.line.lock();
+            if !self.running() {
+                drop(line);
+                opened.close();
+                return Ok(());
+            }
+            *line = Some(opened.clone());
+        }
         let mut held: Vec<i16> = Vec::new();
         let mut state = Playback {
             playing: false,
@@ -419,6 +436,58 @@ mod tests {
                 await_true("the block", || rig.line.size() >= expected);
             }
         }
+    }
+
+    #[test]
+    fn close_releases_a_worker_blocked_on_a_stalled_line() {
+        #[derive(Default)]
+        struct StalledLine {
+            entered: AtomicBool,
+            closed: Mutex<bool>,
+            writable: parking_lot::Condvar,
+        }
+
+        impl PcmLine for StalledLine {
+            fn write(&self, _pcm: &[i16]) {
+                let mut closed = self.closed.lock();
+                self.entered.store(true, Ordering::SeqCst);
+                while !*closed {
+                    self.writable.wait(&mut closed);
+                }
+            }
+
+            fn pending_frames(&self) -> u64 {
+                0
+            }
+
+            fn played_frames(&self) -> u64 {
+                0
+            }
+
+            fn flush(&self) {}
+
+            fn close(&self) {
+                *self.closed.lock() = true;
+                self.writable.notify_all();
+            }
+        }
+
+        let line = Arc::new(StalledLine::default());
+        let mut rig = rig("media", StartFade::NONE);
+        Arc::get_mut(&mut rig.output.shared).unwrap().line_factory = LineHandOut::of(line.clone());
+        rig.output.start();
+        let pcm = constant_ten_ms(2);
+        for index in 0..6 {
+            rig.output.push(packet(index * 480, &pcm), index * 480);
+        }
+        await_true("the blocked write", || line.entered.load(Ordering::SeqCst));
+
+        rig.output.close();
+        let closed = *line.closed.lock();
+        line.close();
+
+        assert!(closed, "output close must release the stalled line");
+        assert_eq!(Arc::strong_count(&rig.output.shared), 1, "the worker must exit");
     }
 
     #[test]
