@@ -17,6 +17,8 @@ pub enum LinkStatus {
     Joining { known_phone: bool },
     /// Wired: waiting for the user to trust this computer on the phone.
     Pairing,
+    /// Wireless: pairing with the phone over Bluetooth, which asks the user about the prompt's code.
+    BluetoothPairing(cars_platform::PairingPrompt),
     /// Wired: opening the iAP2 control channel.
     ConnectingControl,
     /// The bring-up failed for `message`; the next one starts after `retry_millis`.

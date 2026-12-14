@@ -20,6 +20,7 @@ use cars_iap2::{
     Iap2Session, Iap2StartSessionSent, Iap2WirelessCarPlayEndpoint, Iap2WirelessControlClient,
     Iap2WirelessIdentification, Iap2WirelessLinkRole, WirelessControlArgs,
 };
+use cars_platform::PairingObserver;
 use crossbeam_channel::RecvTimeoutError;
 use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 
@@ -213,6 +214,16 @@ impl WirelessBootstrap {
     fn status(&self, status: LinkStatus) {
         let on_status = self.on_status.read().clone();
         on_status(status);
+    }
+
+    fn pairing_status(&self, stack: &Arc<BringUpStack>) -> PairingObserver {
+        let on_status = self.on_status.read().clone();
+        let stack = stack.clone();
+        Arc::new(move |prompt| {
+            if !stack.closed() {
+                on_status(LinkStatus::BluetoothPairing(prompt));
+            }
+        })
     }
 
     fn spawn(&self, name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
@@ -462,7 +473,7 @@ impl WirelessBootstrap {
         if !stack.closed() {
             self.status(LinkStatus::CallingPhone);
         }
-        let rfcomm = parts.connect_iphone(&now)?;
+        let rfcomm = parts.connect_iphone(&now, self.pairing_status(stack))?;
         let closer = rfcomm.clone();
         let rfcomm_resource = stack.own(move || closer.close())?;
         let known = (self.carplay.iphone_known)();

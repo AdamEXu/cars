@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send, sel};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSNumber, NSString};
 use objc2_io_bluetooth::{
     BluetoothDeviceAddress, BluetoothNumericValue, BluetoothPasskey, BluetoothRFCOMMChannelID, IOBluetoothDevice,
     IOBluetoothDevicePair, IOBluetoothDevicePairDelegate, IOBluetoothHostController, IOBluetoothRFCOMMChannel,
@@ -23,7 +23,7 @@ use objc2_io_bluetooth::{
 use parking_lot::{Condvar, Mutex};
 use uuid::Uuid;
 
-use super::{Bluetooth, PairedDevice, RfcommLink};
+use super::{Bluetooth, PairedDevice, PairingObserver, PairingPrompt, RfcommLink};
 
 type IOReturn = std::ffi::c_int;
 
@@ -59,7 +59,12 @@ impl Bluetooth for MacBluetooth {
         self.worker.call(QUERY_TIMEOUT, Command::PairedDevices)
     }
 
-    fn connect_rfcomm(&self, address: &str, service: Uuid) -> io::Result<Box<dyn RfcommLink>> {
+    fn connect_rfcomm(
+        &self,
+        address: &str,
+        service: Uuid,
+        on_pairing: PairingObserver,
+    ) -> io::Result<Box<dyn RfcommLink>> {
         let parsed = parse_address(address)?;
         check_access(authorization())?;
         let shared = Arc::new(LinkShared::new());
@@ -68,6 +73,7 @@ impl Bluetooth for MacBluetooth {
             address: parsed,
             service,
             shared: link_shared,
+            on_pairing,
             reply,
         })?;
         Ok(Box::new(MacRfcommLink {
@@ -190,6 +196,7 @@ enum Command {
         address: [u8; 6],
         service: Uuid,
         shared: Arc<LinkShared>,
+        on_pairing: PairingObserver,
         reply: Sender<io::Result<u64>>,
     },
     Write {
@@ -493,9 +500,10 @@ fn handle(command: Command, links: &mut HashMap<u64, OpenLink>, next_id: &mut u6
             address,
             service,
             shared,
+            on_pairing,
             reply,
         } => {
-            let result = connect(address, service, shared).map(|link| {
+            let result = connect(address, service, shared, on_pairing).map(|link| {
                 let id = *next_id;
                 *next_id = next_id.wrapping_add(1);
                 links.insert(id, link);
@@ -578,7 +586,12 @@ fn device_address(device: &IOBluetoothDevice) -> Option<[u8; 6]> {
     parse_address(&text?.to_string()).ok()
 }
 
-fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Result<OpenLink> {
+fn connect(
+    address: [u8; 6],
+    service: Uuid,
+    shared: Arc<LinkShared>,
+    on_pairing: PairingObserver,
+) -> io::Result<OpenLink> {
     let label = format_address(&address);
     let raw = BluetoothDeviceAddress { data: address };
     // SAFETY: `raw` lives across the call.
@@ -595,7 +608,7 @@ fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Resu
             ensure_baseband(&device, &label, &opened_connection)
                 .and_then(|()| open_channel(&device, &label, service, &delegate, &opened_connection))
         },
-        || pair(&device, &label),
+        || pair(&device, &label, &on_pairing),
     );
     let opened_connection = opened_connection.get();
     match result {
@@ -729,7 +742,7 @@ fn unpaired_error(refused: &io::Error, pair_error: io::Error) -> io::Error {
     )
 }
 
-fn pair(device: &IOBluetoothDevice, label: &str) -> io::Result<()> {
+fn pair(device: &IOBluetoothDevice, label: &str, on_pairing: &PairingObserver) -> io::Result<()> {
     let delegate = PairingDelegate::new(label.to_string());
     // Started on the main thread like the SDP query, whose answer IOBluetooth delivers on the main run loop.
     // SAFETY: the delegate implements startPairing:, and performSelectorOnMainThread retains it and the device until
@@ -742,7 +755,7 @@ fn pair(device: &IOBluetoothDevice, label: &str) -> io::Result<()> {
             waitUntilDone: false
         ];
     }
-    let Some(status) = wait_for_status(&delegate.ivars().outcome, PAIRING_TIMEOUT) else {
+    let Some(status) = wait_for_pairing(&delegate, on_pairing, PAIRING_TIMEOUT) else {
         // SAFETY: stopPairing: detaches the delegate before the pairing can report again, and
         // performSelectorOnMainThread keeps the delegate alive until then.
         unsafe {
@@ -801,10 +814,16 @@ fn pair_over_classic(device: &AnyObject) -> bool {
     had_peripheral
 }
 
-fn wait_for_status(slot: &Mutex<Option<IOReturn>>, timeout: Duration) -> Option<IOReturn> {
+/// The delegate hears the pairing on the main thread, which runs the window, so its prompts reach `on_pairing` from
+/// here instead.
+fn wait_for_pairing(delegate: &PairingDelegate, on_pairing: &PairingObserver, timeout: Duration) -> Option<IOReturn> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = *slot.lock() {
+        let prompts = std::mem::take(&mut *delegate.ivars().prompts.lock());
+        for prompt in prompts {
+            on_pairing(prompt);
+        }
+        if let Some(status) = *delegate.ivars().outcome.lock() {
             return Some(status);
         }
         if Instant::now() >= deadline {
@@ -1076,6 +1095,68 @@ struct PairingIvars {
     pairing: Mutex<Option<Retained<IOBluetoothDevicePair>>>,
     outcome: Mutex<Option<IOReturn>>,
     asked_iphone: AtomicBool,
+    prompts: Mutex<Vec<PairingPrompt>>,
+    coordinator: Option<Retained<AnyObject>>,
+}
+
+/// CBPairingAgent's numeric comparison type, which IOBluetoothDevicePair answers with userConfirmationRequest.
+const CB_PAIRING_TYPE_NUMERIC_COMPARISON: isize = 4;
+
+/// IOBluetooth's own CoreBluetooth bridge, through which IOBluetoothDevicePair's pairings run since macOS 12.
+fn core_bluetooth_coordinator() -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"IOBluetoothCoreBluetoothCoordinator")?;
+    // SAFETY: respondsToSelector: is NSObject's, and sharedInstance returns the process-wide coordinator or nil.
+    unsafe {
+        let shared: bool = msg_send![class, respondsToSelector: sel!(sharedInstance)];
+        if !shared {
+            return None;
+        }
+        msg_send![class, sharedInstance]
+    }
+}
+
+fn responds(object: &AnyObject, selector: Sel) -> bool {
+    // SAFETY: respondsToSelector: is NSObject's.
+    unsafe { msg_send![object, respondsToSelector: selector] }
+}
+
+/// Since macOS 12 IOBluetoothDevicePair's replyUserConfirmation: is a no-op ("Should be done at CB Layer"), so
+/// without this the Mac never answers the iPhone's numeric comparison and its controller drops the pairing with an
+/// LMP response timeout. The CoreBluetooth answer has to carry the code: bluetoothd refuses to accept a numeric
+/// comparison without kCBMsgArgPairingPasskey.
+fn confirm_numeric_comparison(
+    coordinator: Option<&AnyObject>,
+    pairing: &AnyObject,
+    numeric_value: BluetoothNumericValue,
+) -> Result<(), &'static str> {
+    if responds(pairing, sel!(replyUserConfirmation:)) {
+        // SAFETY: IOBluetoothDevicePair's reply, which takes a BOOL.
+        let _: () = unsafe { msg_send![pairing, replyUserConfirmation: true] };
+    }
+    let coordinator = coordinator.ok_or("this macOS has no IOBluetoothCoreBluetoothCoordinator")?;
+    if !responds(coordinator, sel!(pairPeer:forType:withKey:)) || !responds(pairing, sel!(device)) {
+        return Err("this macOS's IOBluetooth has no CoreBluetooth pairing reply");
+    }
+    // SAFETY: IOBluetoothDevicePair's device getter returns the IOBluetoothDevice it pairs, or nil.
+    let device: Option<Retained<AnyObject>> = unsafe { msg_send![pairing, device] };
+    let device = device.ok_or("the pairing has no device")?;
+    if !responds(&device, sel!(classicPeer)) {
+        return Err("the device has no CoreBluetooth peer");
+    }
+    // SAFETY: IOBluetoothDevice's private getter returns its CBClassicPeer, or nil.
+    let peer: Option<Retained<AnyObject>> = unsafe { msg_send![&*device, classicPeer] };
+    let peer = peer.ok_or("the device has no CoreBluetooth peer")?;
+    let pairing_type: isize = if responds(pairing, sel!(currentPairingType)) {
+        // SAFETY: IOBluetoothDevicePair's private getter for the CBPairingAgent type it is answering.
+        unsafe { msg_send![pairing, currentPairingType] }
+    } else {
+        CB_PAIRING_TYPE_NUMERIC_COMPARISON
+    };
+    let key = NSNumber::new_u32(numeric_value);
+    // SAFETY: pairPeer:forType:withKey: takes a CBPeer, an NSInteger CBPairingType and a non-nil key object, and
+    // answers through the coordinator's CBClassicManager pairing agent with accept set.
+    let _: () = unsafe { msg_send![coordinator, pairPeer: &*peer, forType: pairing_type, withKey: &*key] };
+    Ok(())
 }
 
 define_class!(
@@ -1095,14 +1176,17 @@ define_class!(
             numeric_value: BluetoothNumericValue,
         ) {
             self.ivars().asked_iphone.store(true, Ordering::Release);
-            tracing::warn!(
-                "Bluetooth pairing with {}: tap Pair on the iPhone if it shows the code {numeric_value:06}",
-                self.ivars().label
-            );
-            if let Some(sender) = sender {
-                // SAFETY: the sender is the IOBluetoothDevicePair that asked, which answers replyUserConfirmation:.
-                let _: () = unsafe { msg_send![sender, replyUserConfirmation: true] };
+            let label = &self.ivars().label;
+            let coordinator = self.coordinator();
+            match sender.map(|sender| confirm_numeric_comparison(coordinator.as_deref(), sender, numeric_value)) {
+                Some(Ok(())) => tracing::info!("confirmed the Bluetooth pairing code {numeric_value:06} for {label}"),
+                Some(Err(reason)) => {
+                    tracing::warn!("could not confirm the Bluetooth pairing code {numeric_value:06} for {label}: {reason}");
+                }
+                None => tracing::warn!("the Bluetooth pairing code {numeric_value:06} for {label} came without a pairing"),
             }
+            tracing::warn!("Bluetooth pairing with {label}: tap Pair on the iPhone if it shows the code {numeric_value:06}");
+            self.ivars().prompts.lock().push(PairingPrompt::ConfirmCode(numeric_value));
         }
 
         #[unsafe(method(devicePairingUserPasskeyNotification:passkey:))]
@@ -1112,6 +1196,7 @@ define_class!(
                 "Bluetooth pairing with {}: type {passkey:06} on the iPhone",
                 self.ivars().label
             );
+            self.ivars().prompts.lock().push(PairingPrompt::EnterPasskey(passkey));
         }
 
         #[unsafe(method(devicePairingFinished:error:))]
@@ -1166,14 +1251,25 @@ define_class!(
 
 impl PairingDelegate {
     fn new(label: String) -> Retained<Self> {
+        Self::with_coordinator(label, None)
+    }
+
+    /// `coordinator` stands in for IOBluetooth's own, which None uses.
+    fn with_coordinator(label: String, coordinator: Option<Retained<AnyObject>>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(PairingIvars {
             label,
             pairing: Mutex::new(None),
             outcome: Mutex::new(None),
             asked_iphone: AtomicBool::new(false),
+            prompts: Mutex::new(Vec::new()),
+            coordinator,
         });
         // SAFETY: NSObject's init on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn coordinator(&self) -> Option<Retained<AnyObject>> {
+        self.ivars().coordinator.clone().or_else(core_bluetooth_coordinator)
     }
 
     fn as_any(&self) -> &AnyObject {
@@ -1815,39 +1911,218 @@ mod tests {
         assert_eq!(pairings, 1);
     }
 
+    fn ignore_prompts() -> PairingObserver {
+        Arc::new(|_| {})
+    }
+
+    fn recorded_prompts() -> (PairingObserver, Arc<Mutex<Vec<PairingPrompt>>>) {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let recorder = prompts.clone();
+        (Arc::new(move |prompt| recorder.lock().push(prompt)), prompts)
+    }
+
+    fn heard_prompts(delegate: &PairingDelegate) -> Vec<PairingPrompt> {
+        delegate.ivars().prompts.lock().clone()
+    }
+
+    struct FakePairingState {
+        reply: Mutex<Option<bool>>,
+        device: Option<Retained<NSObject>>,
+    }
+
     define_class!(
         // SAFETY: NSObject has no subclassing requirements and FakeDevicePair does not implement Drop.
         #[unsafe(super(NSObject))]
         #[name = "CarsFakeDevicePair"]
-        #[ivars = Mutex<Option<bool>>]
+        #[ivars = FakePairingState]
         struct FakeDevicePair;
 
         impl FakeDevicePair {
             #[unsafe(method(replyUserConfirmation:))]
             fn reply_user_confirmation(&self, reply: bool) {
-                *self.ivars().lock() = Some(reply);
+                *self.ivars().reply.lock() = Some(reply);
+            }
+
+            #[unsafe(method_id(device))]
+            fn device(&self) -> Option<Retained<NSObject>> {
+                self.ivars().device.clone()
+            }
+
+            #[unsafe(method(currentPairingType))]
+            fn current_pairing_type(&self) -> isize {
+                CB_PAIRING_TYPE_NUMERIC_COMPARISON
             }
         }
     );
 
-    #[test]
-    fn the_pairing_delegate_confirms_the_numeric_comparison_on_the_mac() {
-        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
-        let sender = FakeDevicePair::alloc().set_ivars(Mutex::new(None));
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements and FakeClassicDevice does not implement Drop.
+        #[unsafe(super(NSObject))]
+        #[name = "CarsFakeClassicDevice"]
+        #[ivars = Option<Retained<NSObject>>]
+        struct FakeClassicDevice;
+
+        impl FakeClassicDevice {
+            #[unsafe(method_id(classicPeer))]
+            fn classic_peer(&self) -> Option<Retained<NSObject>> {
+                self.ivars().clone()
+            }
+        }
+    );
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CoreBluetoothReply {
+        peer: *const NSObject,
+        pairing_type: isize,
+        key: u32,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements and FakeCoordinator does not implement Drop.
+        #[unsafe(super(NSObject))]
+        #[name = "CarsFakeCoreBluetoothCoordinator"]
+        #[ivars = Mutex<Vec<CoreBluetoothReply>>]
+        struct FakeCoordinator;
+
+        impl FakeCoordinator {
+            #[unsafe(method(pairPeer:forType:withKey:))]
+            fn pair_peer(&self, peer: &NSObject, pairing_type: isize, key: &NSNumber) {
+                self.ivars().lock().push(CoreBluetoothReply {
+                    peer,
+                    pairing_type,
+                    key: key.as_u32(),
+                });
+            }
+        }
+    );
+
+    fn fake_device_pair(peer: Option<Retained<NSObject>>) -> Retained<FakeDevicePair> {
+        let device = FakeClassicDevice::alloc().set_ivars(peer);
         // SAFETY: NSObject's init on a freshly allocated instance.
-        let sender: Retained<FakeDevicePair> = unsafe { msg_send![super(sender), init] };
-        let sender_object: &NSObject = &sender;
+        let device: Retained<FakeClassicDevice> = unsafe { msg_send![super(device), init] };
+        let pairing = FakeDevicePair::alloc().set_ivars(FakePairingState {
+            reply: Mutex::new(None),
+            device: Some(Retained::into_super(device)),
+        });
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        unsafe { msg_send![super(pairing), init] }
+    }
+
+    fn fake_coordinator() -> Retained<FakeCoordinator> {
+        let coordinator = FakeCoordinator::alloc().set_ivars(Mutex::new(Vec::new()));
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        unsafe { msg_send![super(coordinator), init] }
+    }
+
+    fn ask_to_confirm(delegate: &PairingDelegate, pairing: &FakeDevicePair, numeric_value: u32) {
+        let pairing: &NSObject = pairing;
+        // SAFETY: the selector takes an object and a UInt32, as sent.
+        let _: () = unsafe {
+            msg_send![
+                delegate,
+                devicePairingUserConfirmationRequest: pairing,
+                numericValue: numeric_value
+            ]
+        };
+    }
+
+    #[test]
+    fn the_pairing_delegate_confirms_the_numeric_comparison_through_core_bluetooth() {
+        let coordinator = fake_coordinator();
+        let delegate = PairingDelegate::with_coordinator(
+            "AA:BB:CC:DD:EE:FF".into(),
+            Some(Retained::into_super(Retained::into_super(coordinator.clone()))),
+        );
+        let peer = NSObject::new();
+        let pairing = fake_device_pair(Some(peer.clone()));
         assert!(!delegate.ivars().asked_iphone.load(Ordering::Acquire));
+
+        ask_to_confirm(&delegate, &pairing, 123_456);
+
+        assert_eq!(
+            *coordinator.ivars().lock(),
+            [CoreBluetoothReply {
+                peer: Retained::as_ptr(&peer),
+                pairing_type: CB_PAIRING_TYPE_NUMERIC_COMPARISON,
+                key: 123_456,
+            }]
+        );
+        assert_eq!(*pairing.ivars().reply.lock(), Some(true));
+        assert!(delegate.ivars().asked_iphone.load(Ordering::Acquire));
+        assert_eq!(heard_prompts(&delegate), [PairingPrompt::ConfirmCode(123_456)]);
+    }
+
+    #[test]
+    fn a_numeric_comparison_without_a_core_bluetooth_peer_still_shows_the_code() {
+        let coordinator = fake_coordinator();
+        let delegate = PairingDelegate::with_coordinator(
+            "AA:BB:CC:DD:EE:FF".into(),
+            Some(Retained::into_super(Retained::into_super(coordinator.clone()))),
+        );
+        let pairing = fake_device_pair(None);
+
+        ask_to_confirm(&delegate, &pairing, 42);
+
+        assert!(coordinator.ivars().lock().is_empty());
+        assert_eq!(*pairing.ivars().reply.lock(), Some(true));
+        assert_eq!(heard_prompts(&delegate), [PairingPrompt::ConfirmCode(42)]);
+        assert_eq!(
+            confirm_numeric_comparison(None, &pairing, 42),
+            Err("this macOS has no IOBluetoothCoreBluetoothCoordinator")
+        );
+    }
+
+    #[test]
+    fn the_pairing_delegate_shows_a_passkey_to_type_on_the_iphone() {
+        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
         // SAFETY: the selector takes an object and a UInt32, as sent.
         let _: () = unsafe {
             msg_send![
                 &*delegate,
-                devicePairingUserConfirmationRequest: sender_object,
-                numericValue: 123_456_u32
+                devicePairingUserPasskeyNotification: Option::<&AnyObject>::None,
+                passkey: 7_u32
             ]
         };
-        assert_eq!(*sender.ivars().lock(), Some(true));
+        assert_eq!(heard_prompts(&delegate), [PairingPrompt::EnterPasskey(7)]);
         assert!(delegate.ivars().asked_iphone.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_pairing_wait_passes_the_prompts_on_before_it_ends() {
+        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
+        let (on_pairing, prompts) = recorded_prompts();
+        delegate
+            .ivars()
+            .prompts
+            .lock()
+            .push(PairingPrompt::ConfirmCode(892_734));
+        assert_eq!(wait_for_pairing(&delegate, &on_pairing, Duration::ZERO), None);
+        assert_eq!(*prompts.lock(), [PairingPrompt::ConfirmCode(892_734)]);
+
+        delegate.ivars().prompts.lock().push(PairingPrompt::ConfirmCode(1));
+        *delegate.ivars().outcome.lock() = Some(K_IO_RETURN_SUCCESS);
+        assert_eq!(
+            wait_for_pairing(&delegate, &on_pairing, Duration::ZERO),
+            Some(K_IO_RETURN_SUCCESS)
+        );
+        assert_eq!(
+            *prompts.lock(),
+            [PairingPrompt::ConfirmCode(892_734), PairingPrompt::ConfirmCode(1)]
+        );
+        assert!(heard_prompts(&delegate).is_empty());
+    }
+
+    #[test]
+    fn iobluetooth_answers_pairing_through_its_core_bluetooth_coordinator() {
+        let coordinator =
+            AnyClass::get(c"IOBluetoothCoreBluetoothCoordinator").expect("IOBluetoothCoreBluetoothCoordinator");
+        assert!(coordinator.class_method(sel!(sharedInstance)).is_some());
+        assert!(coordinator.instance_method(sel!(pairPeer:forType:withKey:)).is_some());
+        let pairing = AnyClass::get(c"IOBluetoothDevicePair").expect("IOBluetoothDevicePair is loaded");
+        assert!(pairing.instance_method(sel!(device)).is_some());
+        assert!(pairing.instance_method(sel!(currentPairingType)).is_some());
+        let device = AnyClass::get(c"IOBluetoothDevice").expect("IOBluetoothDevice is loaded");
+        assert!(device.instance_method(sel!(classicPeer)).is_some());
     }
 
     #[test]
@@ -1904,7 +2179,8 @@ mod tests {
     #[test]
     fn the_pairing_delegate_reports_how_pairing_finished() {
         let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
-        assert_eq!(wait_for_status(&delegate.ivars().outcome, Duration::ZERO), None);
+        let no_prompts = ignore_prompts();
+        assert_eq!(wait_for_pairing(&delegate, &no_prompts, Duration::ZERO), None);
         // SAFETY: the selector takes an object and an IOReturn, as sent.
         let _: () = unsafe {
             msg_send![
@@ -1914,7 +2190,7 @@ mod tests {
             ]
         };
         assert_eq!(
-            wait_for_status(&delegate.ivars().outcome, Duration::ZERO),
+            wait_for_pairing(&delegate, &no_prompts, Duration::ZERO),
             Some(HCI_AUTHENTICATION_FAILURE)
         );
         for selector in [
@@ -1945,7 +2221,7 @@ mod tests {
         let bluetooth = MacBluetooth {
             worker: Worker::start().unwrap(),
         };
-        let Err(error) = bluetooth.connect_rfcomm("not-an-address", IAP2_UUID) else {
+        let Err(error) = bluetooth.connect_rfcomm("not-an-address", IAP2_UUID, ignore_prompts()) else {
             panic!("a malformed address was accepted");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -2008,7 +2284,7 @@ mod tests {
                 .expect("no paired device named iPhone"),
         };
         println!("connecting to {address} service {IAP2_UUID}");
-        let link = match bluetooth.connect_rfcomm(&address, IAP2_UUID) {
+        let link = match bluetooth.connect_rfcomm(&address, IAP2_UUID, Arc::new(|prompt| println!("{prompt:?}"))) {
             Ok(link) => link,
             Err(error) => panic!("connect_rfcomm failed ({:?}): {error}", error.kind()),
         };

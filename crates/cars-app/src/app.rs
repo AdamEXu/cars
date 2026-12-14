@@ -20,6 +20,7 @@ use cars_mfi::ch341::encoder::Ch341I2cSpeed;
 use cars_mfi::ch341::transport::Ch341I2cTransport;
 use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticationClient, MfiAuthenticator};
+use cars_platform::PairingPrompt;
 use cars_session::carplay::config::CarPlayConfig;
 use cars_session::data::feed::PhoneDataTap;
 use cars_session::phone::{AltscreenCards, AltscreenContent, Dock, Insets, ScreenArea, TouchMode};
@@ -1180,9 +1181,16 @@ impl MainTitle {
     }
 }
 
-/// What the window says of a status, where the title has too little room: the whole of a failure's message.
+/// What the window says of a status, where the title has too little room: the whole of a failure's message, and
+/// what to do with a Bluetooth pairing code.
 fn window_notice(status: &LinkStatus) -> Option<String> {
     match status {
+        LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(code)) => Some(format!(
+            "Bluetooth pairing code {code:06}\n\nUnlock the iPhone and tap Pair if it shows the same code"
+        )),
+        LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(code)) => Some(format!(
+            "Bluetooth pairing code {code:06}\n\nUnlock the iPhone and type this code when it asks"
+        )),
         LinkStatus::Failed { message, retry_millis } => Some(format!(
             "Failed: {message}\n\nTrying again in {} s",
             retry_millis.div_ceil(1_000)
@@ -1199,6 +1207,12 @@ fn status_notice(status: &LinkStatus) -> Option<String> {
         LinkStatus::Joining { known_phone: true } => Some("Waiting for the iPhone to join the Wi-Fi…".to_owned()),
         LinkStatus::Joining { known_phone: false } => Some("Accept CarPlay on the iPhone…".to_owned()),
         LinkStatus::Pairing => Some("Tap Trust on the iPhone…".to_owned()),
+        LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(code)) => {
+            Some(format!("Tap Pair on the iPhone if it shows {code:06}…"))
+        }
+        LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(code)) => {
+            Some(format!("Type {code:06} on the iPhone…"))
+        }
         LinkStatus::ConnectingControl => Some("Connecting to the iPhone…".to_owned()),
         LinkStatus::Failed { message, retry_millis } => {
             let first_line = message.lines().next().unwrap_or_default();
@@ -1219,6 +1233,12 @@ fn describe(status: &LinkStatus) -> String {
             if *known_phone { "known" } else { "new" }
         ),
         LinkStatus::Pairing => "waiting for Trust on the iPhone".to_owned(),
+        LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(code)) => {
+            format!("Bluetooth pairing: the Mac confirmed {code:06}; waiting for Pair on the iPhone")
+        }
+        LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(code)) => {
+            format!("Bluetooth pairing: waiting for {code:06} to be typed on the iPhone")
+        }
         LinkStatus::ConnectingControl => "opening the iAP2 control channel".to_owned(),
         LinkStatus::Failed { message, retry_millis } => {
             format!("failed: {message}; the next try in {} s", retry_millis.div_ceil(1_000))
@@ -2145,7 +2165,11 @@ mod tests {
             Ok(Box::new(NoAdvertisement))
         }
 
-        fn connect_iphone(&self, _now: &SessionConfig) -> Result<Arc<dyn DuplexStream>, SessionError> {
+        fn connect_iphone(
+            &self,
+            _now: &SessionConfig,
+            _on_pairing: cars_platform::PairingObserver,
+        ) -> Result<Arc<dyn DuplexStream>, SessionError> {
             Ok(Arc::new(SilentLink::default()))
         }
 
@@ -2697,6 +2721,23 @@ mod tests {
         assert_eq!(window.notice.lock().as_deref(), Some("Reconnecting…"));
         assert!(core.close_within(CLOSE_BUDGET));
         assert_eq!(window.notice.lock().as_deref(), Some("Not connected"));
+    }
+
+    #[test]
+    fn the_window_shows_the_bluetooth_pairing_code_to_match_on_the_iphone() {
+        let (core, connection, window) = fake_core(NightMode::Phone, false);
+        connection.status(LinkStatus::BluetoothPairing(PairingPrompt::ConfirmCode(42_734)));
+        assert_eq!(
+            window.title(),
+            "cars · 800×480 · Tap Pair on the iPhone if it shows 042734…"
+        );
+        assert_eq!(
+            window.notice.lock().as_deref(),
+            Some("Bluetooth pairing code 042734\n\nUnlock the iPhone and tap Pair if it shows the same code")
+        );
+        connection.status(LinkStatus::BluetoothPairing(PairingPrompt::EnterPasskey(123_456)));
+        assert_eq!(window.title(), "cars · 800×480 · Type 123456 on the iPhone…");
+        assert!(core.close_within(CLOSE_BUDGET));
     }
 
     #[test]
