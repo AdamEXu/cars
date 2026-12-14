@@ -230,6 +230,7 @@ impl Iap2LinkChannel {
             return Ok(None);
         };
         state.control_bytes = state.control_bytes.saturating_sub(bytes.len());
+        self.inner.changed.notify_all();
         Ok(Some(bytes))
     }
 
@@ -330,8 +331,21 @@ impl Inner {
         }
     }
 
+    // Received bytes reach the engine only as fast as the bounded control queue can take what they
+    // release, and the stream is not read again until they all have. A zero-acknowledgement peer has no
+    // link-level window, so this leaves the transport's own buffering to pace it instead of overflowing
+    // the queue when one read carries more frames than the consumer has drained.
+    //
+    // Limits of pacing by not reading:
+    // - In acknowledged (wireless) mode, acknowledgements can wait in the transport or in unfed input
+    //   while the receive queue is full. Retransmission timers still run, and either side can fail the
+    //   link when it reaches its retransmission limit.
+    // - If both ends pace on full received queues and each consumer waits on the other, neither reads
+    //   again; nothing here breaks that cycle. Transports that acknowledge on arrival instead buffer
+    //   below us until their own limit (the USBMUX connection resets at its receive cap).
     fn pump(&self, engine: &mut Iap2LinkEngine) -> Result<PumpExit, Iap2Error> {
         engine.start(self.initiate_negotiation, now_millis());
+        let mut inbound = Vec::new();
         while !self.is_closing() {
             self.drain_commands(engine)?;
             engine.advance_time(now_millis());
@@ -347,6 +361,17 @@ impl Inner {
                 .next_deadline_millis()
                 .map_or(RECEIVE_POLL_MILLIS, |next| next.saturating_sub(now_millis()));
             let wait_millis = RECEIVE_POLL_MILLIS.min(until_deadline).max(MINIMUM_RECEIVE_POLL_MILLIS);
+            if !inbound.is_empty() {
+                let budget = self.feed_budget(&self.state.lock(), engine);
+                if budget == 0 {
+                    self.await_feed_budget(engine, wait_millis);
+                } else {
+                    let count = budget.min(inbound.len());
+                    engine.feed(&inbound[..count], now_millis());
+                    inbound.drain(..count);
+                }
+                continue;
+            }
             let received = self.underlying.recv(RECEIVE_CHUNK_BYTES, wait_millis)?;
             if self.is_closing() {
                 return Ok(PumpExit::Returned);
@@ -354,10 +379,34 @@ impl Inner {
             match received {
                 None => {}
                 Some(bytes) if bytes.is_empty() => engine.feed_eof(),
-                Some(bytes) => engine.feed(&bytes, now_millis()),
+                Some(bytes) => inbound = bytes,
             }
         }
         Ok(PumpExit::Finished)
+    }
+
+    fn feed_budget(&self, state: &State, engine: &Iap2LinkEngine) -> usize {
+        let budget = engine.feed_budget(
+            MAX_PENDING_CONTROLS.saturating_sub(state.controls.len()),
+            MAX_PENDING_CONTROL_BYTES.saturating_sub(state.control_bytes),
+        );
+        // Packets the engine already holds can exceed an empty queue only if they exceed its limits
+        // outright; waiting would never help, so let the queue limit fail the link instead.
+        if budget == 0 && state.controls.is_empty() {
+            1
+        } else {
+            budget
+        }
+    }
+
+    fn await_feed_budget(&self, engine: &Iap2LinkEngine, wait_millis: u64) {
+        let mut state = self.state.lock();
+        self.wait_for(&mut state, wait_millis, |state| {
+            state.closing
+                || state.terminated
+                || (engine.writable() && !state.commands.is_empty())
+                || self.feed_budget(state, engine) > 0
+        });
     }
 
     fn drain_commands(&self, engine: &mut Iap2LinkEngine) -> Result<(), Iap2Error> {
@@ -587,6 +636,46 @@ mod tests {
         let started = Instant::now();
         assert!(!channel.send_control_await_capacity(&[0], 50).unwrap());
         assert!(started.elapsed() >= Duration::from_millis(45));
+        channel.close().unwrap();
+    }
+
+    #[test]
+    fn a_flood_waits_for_the_consumer_instead_of_overflowing_the_received_queue() {
+        const COUNT: usize = 3_000;
+        let (accessory, device) = duplex_pair();
+        let channel = Iap2LinkChannel::open(accessory, no_artwork());
+        let mut peer = Iap2LinkEngine::new(wired_link_config()).unwrap();
+        peer.start(false, now_millis());
+        let until = Instant::now() + Duration::from_secs(5);
+        while !(channel.await_ready(0).unwrap() && peer.writable()) {
+            assert!(Instant::now() < until, "negotiation did not finish");
+            device.send(&peer.take_output()).unwrap();
+            if let Some(bytes) = device.recv(4_096, 5).unwrap() {
+                peer.feed(&bytes, now_millis());
+            }
+            peer.advance_time(now_millis());
+        }
+        for index in 0..COUNT {
+            peer.send_control(&(index as u16).to_be_bytes(), now_millis()).unwrap();
+        }
+        device.send(&peer.take_output()).unwrap();
+
+        let until = Instant::now() + Duration::from_secs(5);
+        while channel.inner.state.lock().controls.len() < MAX_PENDING_CONTROLS {
+            channel.await_ready(0).unwrap();
+            assert!(Instant::now() < until, "the received queue never filled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let state = channel.inner.state.lock();
+            assert!(!state.terminated);
+            assert_eq!(state.controls.len(), MAX_PENDING_CONTROLS);
+        }
+        for index in 0..COUNT {
+            let expected = (index as u16).to_be_bytes().to_vec();
+            assert_eq!(channel.recv_control(2_000).unwrap(), Some(expected));
+        }
         channel.close().unwrap();
     }
 

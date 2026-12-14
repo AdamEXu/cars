@@ -45,6 +45,11 @@ const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 const MAX_SEND_PAYLOAD_BYTES: usize = 16 * 1024;
+// Every payload is acknowledged on arrival whether or not it has been read, so the advertised window
+// never bounds what one connection buffers. A consumer that stops reading (an iAP2 link pacing its
+// own receive, say) would otherwise let a peer grow this queue without limit. Past the cap the
+// connection is reset rather than blocking the shared reader that serves every other connection.
+const MAX_RECEIVED_BYTES: usize = 4 * 1024 * 1024;
 
 fn clone_error(error: &UsbError) -> UsbError {
     match error {
@@ -501,7 +506,7 @@ impl Iap2UsbMuxHost {
         let Some(connection) = self.state.lock().connections.get(&destination_port).cloned() else {
             return Ok(());
         };
-        connection.on_packet(frame[13], read_u32(frame, 4), frame[tcp_header_bytes..length].to_vec())
+        connection.on_packet(frame[13], read_u32(frame, 4), &frame[tcp_header_bytes..length])
     }
 
     fn fail(&self, error: &UsbError) {
@@ -540,6 +545,7 @@ impl DeviceConnector for Iap2UsbMuxHost {
 
 struct ConnectionState {
     received: VecDeque<Vec<u8>>,
+    received_bytes: usize,
     next_sequence: u32,
     next_acknowledgement: u32,
     connected: bool,
@@ -577,6 +583,7 @@ impl Iap2UsbMuxTcpConnection {
             destination_port,
             state: Mutex::new(ConnectionState {
                 received: VecDeque::new(),
+                received_bytes: 0,
                 next_sequence: 0,
                 next_acknowledgement: 0,
                 connected: false,
@@ -633,7 +640,7 @@ impl Iap2UsbMuxTcpConnection {
         self.changed.notify_all();
     }
 
-    fn on_packet(&self, flags: u8, sequence: u32, payload: Vec<u8>) -> Result<(), UsbError> {
+    fn on_packet(&self, flags: u8, sequence: u32, payload: &[u8]) -> Result<(), UsbError> {
         if flags & TCP_RST != 0 {
             {
                 let mut state = self.state.lock();
@@ -669,8 +676,14 @@ impl Iap2UsbMuxTcpConnection {
                 if state.closed {
                     return Ok(());
                 }
+                if payload.len() > MAX_RECEIVED_BYTES - state.received_bytes {
+                    drop(state);
+                    self.reset_for_receive_overflow();
+                    return Ok(());
+                }
                 state.next_acknowledgement = state.next_acknowledgement.wrapping_add(payload.len() as u32);
-                state.received.push_back(payload);
+                state.received_bytes += payload.len();
+                state.received.push_back(payload.to_vec());
                 self.changed.notify_all();
             }
             self.send_control(TCP_ACK)?;
@@ -692,6 +705,29 @@ impl Iap2UsbMuxTcpConnection {
             self.host.remove_connection(self);
         }
         Ok(())
+    }
+
+    fn reset_for_receive_overflow(&self) {
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.failure = Some(UsbError::DeviceUnavailable(format!(
+                "USBMUX TCP connection to port {} was reset: its reader fell more than {MAX_RECEIVED_BYTES} bytes behind",
+                self.destination_port
+            )));
+            state.closed = true;
+            state.received = VecDeque::new();
+            state.received_bytes = 0;
+            self.changed.notify_all();
+        }
+        self.host.log_info(format!(
+            "usbmux TCP receive overflow source={} destination={}; resetting",
+            self.source_port, self.destination_port
+        ));
+        let _ = self.send_control(TCP_RST | TCP_ACK);
+        self.host.remove_connection(self);
     }
 
     fn send_control(&self, flags: u8) -> Result<(), UsbError> {
@@ -769,6 +805,7 @@ impl DuplexStream for Iap2UsbMuxTcpConnection {
             let rest = packet.split_off(max_bytes);
             state.received.push_front(rest);
         }
+        state.received_bytes -= packet.len();
         Ok(Some(packet))
     }
 
@@ -1561,6 +1598,104 @@ mod tests {
                 .contains("USBMUX TCP connection was reset by the peer")
         );
         assert_eq!(None, failure_of(&host));
+        host.close();
+    }
+
+    const CAP_CHUNK_BYTES: usize = 32 * 1024;
+
+    fn script_device_data(pipe: &FakePipe, connection: &Iap2UsbMuxTcpConnection, offset: usize, payload: &[u8]) {
+        pipe.script(device_tcp(
+            LOCKDOWN_PORT,
+            connection.source_port,
+            DEVICE_PORT_ISN + 1 + offset as u32,
+            1,
+            TCP_ACK,
+            payload,
+        ));
+    }
+
+    fn fill_to_receive_cap(pipe: &FakePipe, connection: &Iap2UsbMuxTcpConnection) {
+        for index in 0..MAX_RECEIVED_BYTES / CAP_CHUNK_BYTES {
+            let payload: Vec<u8> = (0..CAP_CHUNK_BYTES).map(|i| ((index + i) % 251) as u8).collect();
+            script_device_data(pipe, connection, index * CAP_CHUNK_BYTES, &payload);
+        }
+        wait_until("the cap to fill", || {
+            connection.state.lock().received_bytes == MAX_RECEIVED_BYTES
+        });
+    }
+
+    fn last_sent_from(pipe: &FakePipe, source_port: u16) -> SentTcp {
+        sent_tcp(pipe)
+            .into_iter()
+            .rfind(|sent| sent.source_port == source_port)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stalled_reader_is_reset_at_the_receive_cap_while_other_connections_keep_working() {
+        let pipe = FakePipe::device();
+        let host = Iap2UsbMuxHost::open(pipe.clone(), 1000, no_diag()).unwrap();
+        let stalled = host.connect(LOCKDOWN_PORT, 2_000).unwrap();
+        let active = host.connect(LOCKDOWN_PORT, 2_000).unwrap();
+
+        fill_to_receive_cap(&pipe, &stalled);
+        let at_cap = DEVICE_PORT_ISN + 1 + MAX_RECEIVED_BYTES as u32;
+        wait_until("every byte up to the cap to be acknowledged", || {
+            let last = last_sent_from(&pipe, stalled.source_port);
+            last.flags == TCP_ACK && last.acknowledgement == at_cap
+        });
+        assert!(!stalled.state.lock().closed);
+
+        script_device_data(&pipe, &stalled, MAX_RECEIVED_BYTES, b"x");
+        wait_until("the overflow reset", || {
+            last_sent_from(&pipe, stalled.source_port).flags == TCP_RST | TCP_ACK
+        });
+        let reset = last_sent_from(&pipe, stalled.source_port);
+        assert_eq!(at_cap, reset.acknowledgement);
+        {
+            let state = stalled.state.lock();
+            assert!(state.received.is_empty());
+            assert_eq!(0, state.received_bytes);
+        }
+        assert!(!host.state.lock().connections.contains_key(&stalled.source_port));
+        let error = stalled.recv(100, 2_000).unwrap_err();
+        assert!(error.to_string().contains("fell more than"), "{error}");
+        assert!(stalled.send(b"x").is_err());
+
+        script_device_data(&pipe, &active, 0, b"still here");
+        assert_eq!(Some(b"still here".to_vec()), active.recv(100, 2_000).unwrap());
+        active.send(b"reply").unwrap();
+        assert_eq!(b"reply".to_vec(), last_sent_from(&pipe, active.source_port).payload);
+        assert_eq!(None, failure_of(&host));
+        host.close();
+    }
+
+    #[test]
+    fn partial_reads_return_bytes_in_order_and_release_their_share_of_the_cap() {
+        let pipe = FakePipe::device();
+        let host = Iap2UsbMuxHost::open(pipe.clone(), 1000, no_diag()).unwrap();
+        let connection = host.connect(LOCKDOWN_PORT, 2_000).unwrap();
+        fill_to_receive_cap(&pipe, &connection);
+
+        let mut expected: Vec<u8> = (0..MAX_RECEIVED_BYTES / CAP_CHUNK_BYTES)
+            .flat_map(|index| (0..CAP_CHUNK_BYTES).map(move |i| ((index + i) % 251) as u8))
+            .collect();
+        let mut received = connection.recv(1_000, 2_000).unwrap().unwrap();
+        assert_eq!(1_000, received.len());
+        assert_eq!(MAX_RECEIVED_BYTES - 1_000, connection.state.lock().received_bytes);
+
+        let tail: Vec<u8> = (0..1_000).map(|i| (i % 7) as u8).collect();
+        script_device_data(&pipe, &connection, MAX_RECEIVED_BYTES, &tail);
+        wait_until("the tail to be queued", || {
+            connection.state.lock().received_bytes == MAX_RECEIVED_BYTES
+        });
+        expected.extend_from_slice(&tail);
+        while received.len() < expected.len() {
+            received.extend(connection.recv(5_000, 2_000).unwrap().unwrap());
+        }
+        assert_eq!(expected, received);
+        assert_eq!(0, connection.state.lock().received_bytes);
+        assert_eq!(None, connection.recv(100, 20).unwrap());
         host.close();
     }
 
