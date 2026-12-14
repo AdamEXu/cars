@@ -841,7 +841,7 @@ impl AutoConnection {
             if state.current != Some(way) {
                 return;
             }
-            if matches!(status, LinkStatus::Failed { .. }) && !state.live {
+            if matches!(status, LinkStatus::Failed { .. } | LinkStatus::Locked { .. }) && !state.live {
                 state.failed = Some(way);
                 self.changed.notify_all();
             }
@@ -1110,6 +1110,8 @@ impl MainTitle {
     }
 }
 
+const UNLOCK_THE_IPHONE: &str = "Unlock your iPhone";
+
 /// What the window says of a status, where the title has too little room: the whole of a failure's message.
 fn window_notice(status: &LinkStatus) -> Option<String> {
     match status {
@@ -1117,6 +1119,7 @@ fn window_notice(status: &LinkStatus) -> Option<String> {
             "Failed: {message}\n\nTrying again in {} s",
             retry_millis.div_ceil(1_000)
         )),
+        LinkStatus::Locked { .. } => Some(format!("{UNLOCK_THE_IPHONE}\n\nCarPlay starts once it is unlocked")),
         _ => None,
     }
 }
@@ -1137,6 +1140,7 @@ fn status_notice(status: &LinkStatus) -> Option<String> {
                 retry_millis.div_ceil(1_000)
             ))
         }
+        LinkStatus::Locked { .. } => Some(UNLOCK_THE_IPHONE.to_owned()),
     }
 }
 
@@ -1152,6 +1156,9 @@ fn describe(status: &LinkStatus) -> String {
         LinkStatus::ConnectingControl => "opening the iAP2 control channel".to_owned(),
         LinkStatus::Failed { message, retry_millis } => {
             format!("failed: {message}; the next try in {} s", retry_millis.div_ceil(1_000))
+        }
+        LinkStatus::Locked { .. } => {
+            "the iPhone is locked: unlock it to start CarPlay; trying again until then".to_owned()
         }
     }
 }
@@ -1341,16 +1348,21 @@ impl AppCore {
 
     /// A failure that recurs on every retry is warned of once; the window keeps showing it.
     fn status(&self, status: &LinkStatus) {
-        match status {
-            LinkStatus::Failed { message, .. } => {
-                let repeated = self.last_failure.lock().replace(message.clone()).as_ref() == Some(message);
+        let failure = match status {
+            LinkStatus::Failed { message, .. } => Some(message.as_str()),
+            LinkStatus::Locked { .. } => Some(UNLOCK_THE_IPHONE),
+            _ => None,
+        };
+        match failure {
+            Some(failure) => {
+                let repeated = self.last_failure.lock().replace(failure.to_owned()).as_deref() == Some(failure);
                 if repeated {
                     tracing::debug!("bring-up {}", describe(status));
                 } else {
                     tracing::warn!("bring-up {}", describe(status));
                 }
             }
-            _ => tracing::info!("bring-up: {}", describe(status)),
+            None => tracing::info!("bring-up: {}", describe(status)),
         }
         if self.active().is_none() {
             self.title.status(status);
@@ -2425,6 +2437,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_tries_wireless_while_the_iphone_on_usb_is_locked() {
+        let watched = auto_connection(true);
+        watched.auto.start();
+        watched.wired.status(LinkStatus::Locked { retry_millis: 5_000 });
+        assert_eq!(
+            watched.statuses.recv_timeout(TIMEOUT),
+            Ok(LinkStatus::Locked { retry_millis: 5_000 })
+        );
+        await_true("the switch to wireless", || watched.wireless.calls() == ["start"]);
+        watched.auto.close();
+    }
+
+    #[test]
     fn auto_switches_to_a_cable_plugged_in_but_never_cuts_a_live_session() {
         let watched = auto_connection(false);
         watched.auto.start();
@@ -2582,6 +2607,21 @@ mod tests {
         assert_eq!(window.notice.lock().as_deref(), Some("Reconnecting…"));
         assert!(core.close_within(CLOSE_BUDGET));
         assert_eq!(window.notice.lock().as_deref(), Some("Not connected"));
+    }
+
+    #[test]
+    fn a_locked_iphone_is_asked_to_unlock_in_the_title_and_the_window() {
+        let (core, connection, window) = fake_core(NightMode::Phone, false);
+        connection.status(LinkStatus::ConnectingControl);
+        connection.status(LinkStatus::Locked { retry_millis: 5_000 });
+        assert_eq!(window.title(), "cars · 800×480 · Unlock your iPhone");
+        assert_eq!(
+            window.notice.lock().as_deref(),
+            Some("Unlock your iPhone\n\nCarPlay starts once it is unlocked")
+        );
+        connection.link(Some(Arc::new(FakeLink::default())));
+        assert_eq!(*window.notice.lock(), None);
+        assert!(core.close_within(CLOSE_BUDGET));
     }
 
     #[test]

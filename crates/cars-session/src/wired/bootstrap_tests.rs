@@ -227,6 +227,7 @@ struct LockdownScript {
     rejected_hosts: Mutex<HashSet<String>>,
     reject_all: AtomicBool,
     hold_start_session: AtomicBool,
+    password_protected: AtomicBool,
     start_sessions: Mutex<Vec<String>>,
 }
 
@@ -286,6 +287,9 @@ fn lockdownd(script: Arc<LockdownScript>, closed: Arc<AtomicBool>, phone: Arc<dy
                         ("EnableSessionSSL", LockdownPlistValue::Boolean(true)),
                     ])
                 }
+            }
+            "StartService" if script.password_protected.load(Ordering::SeqCst) => {
+                dict(vec![("Error", LockdownPlistValue::text("PasswordProtected"))])
             }
             "StartService" => dict(vec![
                 ("Request", LockdownPlistValue::text("StartService")),
@@ -668,6 +672,16 @@ impl Events {
 
     fn logged(&self, line: &str) -> bool {
         self.logs.lock().iter().any(|logged| logged == line)
+    }
+
+    fn levels_of(&self, start: &str) -> Vec<DiagLevel> {
+        self.logs
+            .lock()
+            .iter()
+            .map(|line| diag_level(line))
+            .filter(|(_, text)| text.starts_with(start))
+            .map(|(level, _)| level)
+            .collect()
     }
 }
 
@@ -1055,6 +1069,100 @@ fn a_closed_control_channel_fails_the_attempt_and_retries() {
 }
 
 #[test]
+fn an_iphone_that_never_connects_after_the_start_asks_once_for_the_unlock_and_retries_quietly() {
+    let harness = Harness::new(FakeParts::saved(), 20);
+    harness.bootstrap.start_timeout_millis.store(50, Ordering::Relaxed);
+    harness.bootstrap.start();
+    wait_until("the third bring-up's start", || {
+        harness
+            .parts
+            .reached
+            .lock()
+            .iter()
+            .filter(|stage| **stage == Stage::StartSent)
+            .count()
+            >= 3
+    });
+    wait_until("the third locked bring-up", || {
+        harness.events.levels_of("wired start: no AirPlay connection").len() >= 3
+    });
+    harness.stop_and_check_released();
+
+    assert_eq!(
+        harness.events.statuses(),
+        [
+            LinkStatus::Starting,
+            LinkStatus::ConnectingControl,
+            LinkStatus::Locked { retry_millis: 20 },
+        ]
+    );
+    assert_eq!(harness.events.levels_of(UNLOCK_THE_IPHONE), [DiagLevel::Info]);
+    let tries = harness.events.levels_of("wired start: no AirPlay connection");
+    assert_eq!(tries[0], DiagLevel::Info);
+    assert!(tries[1..].iter().all(|level| *level == DiagLevel::Debug), "{tries:?}");
+}
+
+#[test]
+fn an_iphone_that_connects_but_never_starts_still_fails_on_time() {
+    let harness = Harness::new(FakeParts::saved(), 60_000);
+    harness.bootstrap.start_timeout_millis.store(1_000, Ordering::Relaxed);
+    harness.bootstrap.start();
+    wait_until("carplay-start-session", || harness.parts.reached(Stage::StartSent));
+    let _phone = harness.phone();
+    wait_until("the failure", || harness.events.failure().is_some());
+    assert_eq!(
+        harness.events.failure().as_deref(),
+        Some("The iPhone did not open CarPlay over USB in time")
+    );
+    assert!(!harness.events.logged(UNLOCK_THE_IPHONE));
+    harness.stop_and_check_released();
+}
+
+#[test]
+fn lockdown_refusing_a_locked_iphone_asks_for_the_unlock_until_a_session_goes_active() {
+    let parts = FakeParts::saved();
+    parts.script.password_protected.store(true, Ordering::SeqCst);
+    let harness = Harness::new(parts, 20);
+    harness.bootstrap.start();
+    wait_until("a quiet retry", || harness.parts.attaches() >= 3);
+    assert_eq!(
+        harness.events.statuses(),
+        [
+            LinkStatus::Starting,
+            LinkStatus::ConnectingControl,
+            LinkStatus::Locked { retry_millis: 20 },
+        ]
+    );
+    assert!(harness.events.logged(UNLOCK_THE_IPHONE));
+
+    harness.parts.script.password_protected.store(false, Ordering::SeqCst);
+    wait_until("carplay-start-session", || harness.parts.reached(Stage::StartSent));
+    let mut phone = harness.active_phone();
+    phone.close();
+    wait_until("the next carplay-start-session", || {
+        harness
+            .parts
+            .reached
+            .lock()
+            .iter()
+            .filter(|stage| **stage == Stage::StartSent)
+            .count()
+            == 2
+    });
+    harness.stop_and_check_released();
+    assert_eq!(
+        harness.events.statuses(),
+        [
+            LinkStatus::Starting,
+            LinkStatus::ConnectingControl,
+            LinkStatus::Locked { retry_millis: 20 },
+            LinkStatus::Starting,
+            LinkStatus::ConnectingControl,
+        ]
+    );
+}
+
+#[test]
 fn missing_mfi_fails_before_listening() {
     let parts = Arc::new(FakeParts {
         mfi: false,
@@ -1155,6 +1263,22 @@ fn rejected_pair_record_error_reads_the_lockdown_error_codes() {
     assert_eq!(rejected_pair_record_error(&other), None);
     let wrapped = SessionError::Usb(host);
     assert_eq!(rejected_pair_record_error(&wrapped), Some("InvalidHostID"));
+}
+
+#[test]
+fn iphone_locked_reads_password_protected_from_any_lockdown_step() {
+    let service = SessionError::Usb(UsbError::Protocol(
+        "Lockdown StartService failed: PasswordProtected".into(),
+    ));
+    let pairing = SessionError::Usb(UsbError::Pairing(cars_usb::LockdownPairingError::PasswordProtected));
+    let host = SessionError::Usb(UsbError::Protocol("Lockdown StartSession failed: InvalidHostID".into()));
+    let timeout = SessionError::Usb(UsbError::TimedOut(
+        "The iPhone did not open CarPlay over USB in time".into(),
+    ));
+    assert!(iphone_locked(&service));
+    assert!(iphone_locked(&pairing));
+    assert!(!iphone_locked(&host));
+    assert!(!iphone_locked(&timeout));
 }
 
 struct FakeEthernet {

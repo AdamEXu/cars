@@ -21,6 +21,9 @@ pub enum LinkStatus {
     ConnectingControl,
     /// The bring-up failed for `message`; the next one starts after `retry_millis`.
     Failed { message: String, retry_millis: u64 },
+    /// Wired: the iPhone will not start CarPlay until it is unlocked. Bring-ups go on every `retry_millis`
+    /// without reporting [`LinkStatus::Starting`] or [`LinkStatus::ConnectingControl`] again.
+    Locked { retry_millis: u64 },
 }
 
 /// One finger on the picture: `x` and `y` in 0..1 of it, `down` while it touches.

@@ -59,6 +59,9 @@ const CONNECTION_DIAGNOSTIC_PREFIX: &str = "CONNECTION_DIAGNOSTIC";
 const CARKIT_SEND_CHUNK_BYTES: usize = 256;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
+const UNLOCK_THE_IPHONE: &str =
+    "wired: the iPhone is locked; unlock it to start CarPlay. cars keeps trying quietly until then";
+
 const NO_SYSTEM_PAIR_RECORD: &str = "The system usbmuxd has no pair record for this iPhone, and cars cannot pair \
      through it: unlock the iPhone, trust this computer, then reconnect it";
 
@@ -83,6 +86,20 @@ pub fn rejected_pair_record_error(error: &(dyn std::error::Error + 'static)) -> 
         cause = current.source();
     }
     None
+}
+
+/// Whether `error` is Lockdown turning a locked iPhone away: `PasswordProtected` from StartSession, StartService
+/// or Pair.
+pub fn iphone_locked(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        let message = current.to_string().to_ascii_lowercase();
+        if message.contains("passwordprotected") || message.contains("password protected") {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
 }
 
 fn mac_string(mac: &[u8; 6]) -> String {
@@ -129,6 +146,7 @@ struct WiredStack {
     owned: Mutex<Vec<Arc<dyn Closeable>>>,
     active: Mutex<HashSet<SessionId>>,
     session_active: AtomicBool,
+    phone_connected: AtomicBool,
     start_sent_at_nanos: Mutex<Option<u64>>,
     watchdog: Mutex<Option<Arc<WiredStartWatchdog>>>,
 }
@@ -140,6 +158,7 @@ impl WiredStack {
             owned: Mutex::new(Vec::new()),
             active: Mutex::new(HashSet::new()),
             session_active: AtomicBool::new(false),
+            phone_connected: AtomicBool::new(false),
             start_sent_at_nanos: Mutex::new(None),
             watchdog: Mutex::new(None),
         })
@@ -186,6 +205,7 @@ struct State {
     closed: bool,
     // Counts stops: a failed bring-up's retry runs only if none came while it waited.
     stops: u64,
+    locked: bool,
 }
 
 /// The wired bring-up: attach, Lockdown pairing, carkit iAP2 and the AirPlay session, retried until stopped.
@@ -212,6 +232,8 @@ pub struct WiredBootstrap {
     attempts: AtomicU64,
     #[cfg(test)]
     listeners: Mutex<Vec<Weak<AirPlayListener>>>,
+    #[cfg(test)]
+    start_timeout_millis: AtomicU64,
 }
 
 impl WiredBootstrap {
@@ -253,12 +275,31 @@ impl WiredBootstrap {
             attempts: AtomicU64::new(0),
             #[cfg(test)]
             listeners: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            start_timeout_millis: AtomicU64::new(WiredStartWatchdog::TIMEOUT_MILLIS),
         })
     }
 
+    /// While the iPhone is locked, the retries' progress goes unsaid and the window keeps asking for the unlock.
     fn status(&self, status: LinkStatus) {
+        {
+            let guard = self.state.lock();
+            let mut state = guard.borrow_mut();
+            match status {
+                LinkStatus::Starting | LinkStatus::ConnectingControl if state.locked => return,
+                LinkStatus::Starting | LinkStatus::ConnectingControl => {}
+                LinkStatus::Locked { .. } if state.locked => return,
+                LinkStatus::Locked { .. } => state.locked = true,
+                _ => state.locked = false,
+            }
+        }
         let listener = self.on_status.read().clone();
         listener(status);
+    }
+
+    fn unlocked(&self) {
+        let guard = self.state.lock();
+        guard.borrow_mut().locked = false;
     }
 
     /// A stack stopped meanwhile says nothing more: the app shows it idle.
@@ -332,19 +373,51 @@ impl WiredBootstrap {
         self.start();
     }
 
-    /// Unlike a session end, a failure waits before retrying: most recur at once (pairing, MFi, no iPhone).
     fn failed(&self, stack: &Arc<WiredStack>, error: SessionError) {
+        let line = format!("wired bring-up failed: {error}");
+        if iphone_locked(&error) {
+            self.wait_for_unlock(stack, &line);
+        } else {
+            self.settle(
+                stack,
+                &line,
+                LinkStatus::Failed {
+                    message: error.to_string(),
+                    retry_millis: self.retry_millis,
+                },
+            );
+        }
+    }
+
+    /// Only the first of a run of locked bring-ups logs at info.
+    fn wait_for_unlock(&self, stack: &Arc<WiredStack>, why: &str) {
+        self.settle(
+            stack,
+            why,
+            LinkStatus::Locked {
+                retry_millis: self.retry_millis,
+            },
+        );
+    }
+
+    /// Unlike a session end, a failure waits before retrying: most recur at once (pairing, MFi, no iPhone).
+    fn settle(&self, stack: &Arc<WiredStack>, line: &str, status: LinkStatus) {
         let stops_before = {
             let guard = self.state.lock();
             if !self.is_current(stack) {
                 return;
             }
-            self.log(&format!("wired bring-up failed: {error}"));
+            let still_locked = guard.borrow().locked && matches!(status, LinkStatus::Locked { .. });
+            if still_locked {
+                at_debug(self.diag())(line);
+            } else {
+                self.log(line);
+                if matches!(status, LinkStatus::Locked { .. }) {
+                    self.log(UNLOCK_THE_IPHONE);
+                }
+            }
             self.retire_current();
-            self.status(LinkStatus::Failed {
-                message: error.to_string(),
-                retry_millis: self.retry_millis,
-            });
+            self.status(status);
             guard.borrow().stops
         };
         self.wait_for_retry();
@@ -504,7 +577,14 @@ impl WiredBootstrap {
             stack: stack.clone(),
             listener: self.listener.clone(),
         });
-        let factory = self.session_factory(link.net.clone(), air_play.clone(), mfi.clone(), sessions, media);
+        let factory = {
+            let open = self.session_factory(link.net.clone(), air_play.clone(), mfi.clone(), sessions, media);
+            let stack = stack.clone();
+            Arc::new(move |conn: Box<dyn TcpConn>| {
+                stack.phone_connected.store(true, Ordering::Release);
+                open(conn)
+            }) as SessionFactory
+        };
         let on_error: AcceptErrorHandler = {
             let bootstrap = self.this.clone();
             let stack = stack.clone();
@@ -623,6 +703,19 @@ impl WiredBootstrap {
                     || "null".to_owned(),
                     |at| (nano_time().saturating_sub(at) / NANOS_PER_SECOND).to_string(),
                 );
+                if !stack.phone_connected.load(Ordering::Acquire) {
+                    // A locked iPhone accepts the request, then its airplayd finds the USB network ineligible
+                    // ("No Network Interface") and never connects; Lockdown and iAP2 report nothing amiss.
+                    bootstrap.wait_for_unlock(
+                        &stack,
+                        &format!(
+                            "wired start: no AirPlay connection {waited} s after carplay-start-session, as from a \
+                             locked iPhone; NCM {}",
+                            summary()
+                        ),
+                    );
+                    return;
+                }
                 bootstrap.log(&format!(
                     "wired start: no AirPlay session {waited} s after carplay-start-session; NCM {}",
                     summary()
@@ -650,8 +743,18 @@ impl WiredBootstrap {
             on_timeout,
             Arc::new(move || start_again() != StartAgain::Done),
             on_hold,
-            WiredStartWatchdog::TIMEOUT_MILLIS,
+            self.start_timeout_millis(),
         )
+    }
+
+    #[cfg(not(test))]
+    fn start_timeout_millis(&self) -> u64 {
+        WiredStartWatchdog::TIMEOUT_MILLIS
+    }
+
+    #[cfg(test)]
+    fn start_timeout_millis(&self) -> u64 {
+        self.start_timeout_millis.load(Ordering::Relaxed)
     }
 
     fn session_factory(
@@ -767,6 +870,7 @@ impl PhoneConnection for WiredBootstrap {
 
     fn restart(&self) {
         let _guard = self.state.lock();
+        self.unlocked();
         self.retire_current();
         self.start();
     }
@@ -774,6 +878,7 @@ impl PhoneConnection for WiredBootstrap {
     fn stop(&self) {
         let guard = self.state.lock();
         guard.borrow_mut().stops += 1;
+        self.unlocked();
         self.retire_current();
         self.wake_waiters();
     }
@@ -814,6 +919,7 @@ impl AirPlaySessionListener for WiredSessions {
         }
         self.listener.on_session_active(session);
         if let Some(bootstrap) = self.bootstrap.upgrade() {
+            bootstrap.unlocked();
             bootstrap.links.active(session);
         }
     }
