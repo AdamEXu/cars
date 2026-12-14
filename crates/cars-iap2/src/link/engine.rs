@@ -528,7 +528,16 @@ impl Iap2LinkEngine {
             self.synchronization_deadline_millis = None;
             self.set_writable(true);
         }
-        self.last_sent_acknowledged = Some(acknowledgement);
+        // Every data packet piggybacks an acknowledgement, and a zero-acknowledgement sender already
+        // counts each packet acknowledged as it leaves, so a peer's acknowledgement routinely trails
+        // last_sent_acknowledged. Rewinding to it would close the send window with no later
+        // acknowledgement guaranteed to reopen it.
+        if self.last_sent_acknowledged.is_none()
+            || sequence_distance(self.sent_sequence, Some(acknowledgement))
+                <= sequence_distance(self.sent_sequence, self.last_sent_acknowledged)
+        {
+            self.last_sent_acknowledged = Some(acknowledgement);
+        }
 
         let window = u32::from(self.peer_synchronization.max_acknowledgements) + ACK_SLACK;
         let mut rearmed = false;
@@ -1597,6 +1606,105 @@ mod tests {
             assert_eq!(side.engine.next_deadline_millis(), None);
             assert!(side.engine.unacknowledged.is_empty());
         }
+    }
+
+    fn zero_acknowledgement_peer() -> SynchronizationPayload {
+        local_synchronization(&wired_config())
+    }
+
+    #[test]
+    fn stale_or_future_acknowledgements_never_close_a_zero_acknowledgement_window() {
+        let mut engine = negotiated(wired_config(), &zero_acknowledgement_peer());
+        let mut peer_sequence = 1u8;
+        for index in 0..300usize {
+            let sequence = engine.sent_sequence.wrapping_add(1);
+            engine.send_control(&[index as u8], 2).unwrap();
+            assert!(
+                engine.writable(),
+                "send {index} at sequence {sequence} closed the window"
+            );
+            let data: Vec<_> = split_frames(&engine.take_output())
+                .into_iter()
+                .filter(|frame| is_data(frame))
+                .collect();
+            assert_eq!(data.len(), 1, "send {index} at sequence {sequence} was queued");
+            assert_eq!(data[0][5], sequence);
+            for acknowledgement in [sequence.wrapping_sub(6), sequence.wrapping_add(3)] {
+                peer_sequence = peer_sequence.wrapping_add(1);
+                engine.feed(
+                    &packet(
+                        0x40,
+                        peer_sequence,
+                        acknowledgement,
+                        Iap2LinkEngine::CONTROL_SESSION_ID,
+                        &[0],
+                    ),
+                    3,
+                );
+            }
+            assert_eq!(drain_events(&mut engine).len(), 2);
+        }
+        assert_eq!(engine.state(), State::Normal);
+        assert!(engine.queued.is_empty());
+    }
+
+    #[test]
+    fn a_stale_acknowledgement_does_not_rewind_an_acknowledged_window_across_a_wrap() {
+        let peer = scripted_synchronization(4096);
+        let mut engine = negotiated(Iap2LinkConfig::default(), &peer);
+        let mut peer_sequence = 1u8;
+        for _ in 0..(252 - usize::from(INITIAL_SEQUENCE)) {
+            engine.send_control(&[0], 2).unwrap();
+            let sent = engine.sent_sequence;
+            peer_sequence = peer_sequence.wrapping_add(1);
+            engine.feed(&ack_only(peer_sequence, sent), 3);
+        }
+        engine.take_output();
+        drain_events(&mut engine);
+        assert_eq!(engine.sent_sequence, 252);
+        for _ in 0..4 {
+            engine.send_control(&[1], 4).unwrap();
+        }
+        assert_eq!(engine.sent_sequence, 0);
+        engine.feed(&ack_only(peer_sequence.wrapping_add(1), 255), 5);
+        engine.feed(&ack_only(peer_sequence.wrapping_add(2), 253), 5);
+        assert_eq!(engine.last_sent_acknowledged, Some(255));
+        assert_eq!(
+            engine
+                .unacknowledged
+                .iter()
+                .map(|packet| packet.sequence)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn two_zero_acknowledgement_engines_stream_both_ways_at_once() {
+        const COUNT: usize = 600;
+        let mut harness = Harness::new(wired_config(), wired_config(), 11);
+        harness.negotiate(true, false);
+        let mut next = [0usize; 2];
+        let limit = harness.now + 20_000;
+        while harness.sides.iter().any(|side| side.received.len() < COUNT) && harness.now < limit {
+            for (side, offset) in [(ACCESSORY, 0), (DEVICE, 10_000)] {
+                if next[side] < COUNT && harness.sides[side].engine.writable() {
+                    let now = harness.now;
+                    harness
+                        .engine(side)
+                        .send_control(&payload(next[side] + offset), now)
+                        .unwrap();
+                    next[side] += 1;
+                }
+            }
+            harness.collect();
+            harness.now += 1;
+            harness.deliver();
+        }
+        harness.collect();
+        let received: Vec<_> = harness.sides.iter().map(|side| side.received.len()).collect();
+        assert_eq!(received, [COUNT, COUNT], "stalled after sending {next:?}");
+        harness.assert_exchanged(COUNT);
     }
 
     #[test]
