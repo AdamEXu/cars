@@ -337,9 +337,9 @@ impl Inner {
     // the queue when one read carries more frames than the consumer has drained.
     //
     // Limits of pacing by not reading:
-    // - In acknowledged (wireless) mode the peer's acknowledgements arrive on the same unread stream,
-    //   so while feeding is paused our sends stall and retransmission timers keep running; a consumer
-    //   stalled past the peer's retransmission limit fails the link with an unacknowledged packet.
+    // - In acknowledged (wireless) mode, acknowledgements can wait in the transport or in unfed input
+    //   while the receive queue is full. Retransmission timers still run, and either side can fail the
+    //   link when it reaches its retransmission limit.
     // - If both ends pace on full received queues and each consumer waits on the other, neither reads
     //   again; nothing here breaks that cycle. Transports that acknowledge on arrival instead buffer
     //   below us until their own limit (the USBMUX connection resets at its receive cap).
