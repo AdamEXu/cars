@@ -95,6 +95,7 @@ fn system_interfaces() -> Vec<NicSnapshot> {
             mac: nic.mac_addr.map(|mac| mac.octets()),
             index: nic.index,
             up: nic.is_up(),
+            is_p2p: nic.is_point_to_point(),
             name: nic.name,
         })
         .collect()
@@ -265,6 +266,7 @@ mod tests {
             mac,
             index,
             up: true,
+            is_p2p: false,
         }
     }
 

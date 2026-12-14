@@ -3,11 +3,13 @@
 
 mod accept;
 mod os;
+mod scoped_address;
 
 use std::net::{IpAddr, SocketAddr};
 
 pub use accept::{accept_from, is_internal_air_play_peer};
 pub use os::OsNetStack;
+pub use scoped_address::ScopedAddress;
 
 pub trait NetStack: Send + Sync {
     fn tcp_listen(&self, addr: SocketAddr) -> std::io::Result<Box<dyn TcpListen>>;
