@@ -196,6 +196,7 @@ pub trait AirPlaySessionListener: Send + Sync {
         true
     }
 
+    /// The session does not log these lines itself, so the listener is their only log.
     fn on_debug_log(&self, message: &str) {
         let _ = message;
     }
@@ -1109,8 +1110,8 @@ impl AirPlaySession {
     }
 
     fn debug_log(&self, message: &str, ui_visible: bool) {
-        tracing::info!("{message}");
         if !ui_visible {
+            tracing::info!("{message}");
             return;
         }
         if catch_unwind(AssertUnwindSafe(|| self.listener.on_debug_log(message))).is_err() {

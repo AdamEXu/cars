@@ -264,16 +264,12 @@ impl WiredBootstrap {
     }
 
     fn log(&self, message: &str) {
-        tracing::info!("{message}");
         self.listener.on_debug_log(message);
     }
 
     fn diag(&self) -> Diag {
         let listener = self.listener.clone();
-        Arc::new(move |message: &str| {
-            tracing::info!("{message}");
-            listener.on_debug_log(message);
-        })
+        Arc::new(move |message: &str| listener.on_debug_log(message))
     }
 
     fn wake_waiters(&self) {

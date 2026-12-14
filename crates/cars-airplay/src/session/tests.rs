@@ -17,6 +17,7 @@ use crate::AirPlayDisplayConfig;
 use crate::display::cluster::{CarPlayClusterDisplay, Content};
 
 mod event_close;
+mod log_once;
 
 struct DetachedConn;
 
