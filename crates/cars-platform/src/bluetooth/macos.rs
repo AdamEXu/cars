@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/platform/macos/MacPlatform.kt).
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::io;
@@ -13,7 +12,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send, sel};
 use objc2_foundation::NSString;
 use objc2_io_bluetooth::{
     BluetoothDeviceAddress, BluetoothRFCOMMChannelID, IOBluetoothDevice, IOBluetoothHostController,
@@ -627,44 +626,56 @@ fn open_channel(
     service: Uuid,
     delegate: &RfcommDelegate,
 ) -> io::Result<(Retained<IOBluetoothRFCOMMChannel>, usize)> {
-    tracing::info!("querying the SDP records of {label}");
-    delegate.ivars().sdp_status.set(None);
-    // SAFETY: the delegate implements sdpQueryComplete:status: and outlives the query.
-    let status = unsafe { device.performSDPQuery(Some(delegate.as_any())) };
-    if status != K_IO_RETURN_SUCCESS {
-        return Err(status_error(
-            status,
-            &format!("SDP query on {label}"),
-            io::ErrorKind::ConnectionRefused,
-        ));
-    }
-    let deadline = Instant::now() + SDP_TIMEOUT;
-    let status = loop {
-        if let Some(status) = delegate.ivars().sdp_status.get() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("SDP query on {label} did not finish in {} s", SDP_TIMEOUT.as_secs()),
-            ));
-        }
-        run_loop_once(0.1);
-    };
-    if status != K_IO_RETURN_SUCCESS {
-        return Err(status_error(
-            status,
-            &format!("SDP query on {label}"),
-            io::ErrorKind::ConnectionRefused,
-        ));
-    }
-
     let bytes = service.as_bytes();
     // SAFETY: `bytes` points at 16 readable bytes.
     let uuid = unsafe { IOBluetoothSDPUUID::uuidWithBytes_length(bytes.as_ptr().cast(), 16) }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid service UUID {service}")))?;
-    // SAFETY: lookup in the records the finished query stored on the device.
-    let Some(record) = (unsafe { device.getServiceRecordForUUID(Some(&uuid)) }) else {
+    let cached = service_channel(device, label, service, &uuid).ok();
+    if let Some(channel_id) = cached {
+        tracing::info!("the cached SDP records of {label} put {service} on RFCOMM channel {channel_id}");
+    }
+    open_service_channel(
+        cached,
+        |channel_id| open_rfcomm(device, label, channel_id, delegate),
+        || {
+            query_sdp(device, label, delegate)?;
+            service_channel(device, label, service, &uuid)
+        },
+    )
+}
+
+/// Opens the cached channel if there is one, and only queries SDP when there is none or it no longer opens.
+fn open_service_channel<T>(
+    cached: Option<BluetoothRFCOMMChannelID>,
+    mut open: impl FnMut(BluetoothRFCOMMChannelID) -> io::Result<T>,
+    query: impl FnOnce() -> io::Result<BluetoothRFCOMMChannelID>,
+) -> io::Result<T> {
+    let Some(cached) = cached else {
+        return open(query()?);
+    };
+    let stale = match open(cached) {
+        Ok(opened) => return Ok(opened),
+        Err(error) => error,
+    };
+    tracing::warn!("the cached RFCOMM channel {cached} did not open: {stale}; querying SDP again");
+    match query() {
+        Ok(fresh) if fresh != cached => open(fresh),
+        Ok(_) => Err(stale),
+        Err(error) => {
+            tracing::warn!("{error}");
+            Err(stale)
+        }
+    }
+}
+
+fn service_channel(
+    device: &IOBluetoothDevice,
+    label: &str,
+    service: Uuid,
+    uuid: &IOBluetoothSDPUUID,
+) -> io::Result<BluetoothRFCOMMChannelID> {
+    // SAFETY: lookup in the SDP records stored on the device.
+    let Some(record) = (unsafe { device.getServiceRecordForUUID(Some(uuid)) }) else {
         // SAFETY: plain getter on a live device.
         let count = unsafe { device.services() }.map_or(0, |services| services.count());
         return Err(io::Error::new(
@@ -684,7 +695,58 @@ fn open_channel(
             ),
         ));
     }
+    Ok(channel_id)
+}
 
+fn query_sdp(device: &IOBluetoothDevice, label: &str, delegate: &RfcommDelegate) -> io::Result<()> {
+    tracing::info!("querying the SDP records of {label}");
+    delegate.ivars().sdp_status.lock().take();
+    // IOBluetooth answers sdpQueryComplete:status: on the main run loop whichever thread asked, so the query
+    // starts there too; the window's event loop is what turns that run loop.
+    // SAFETY: the delegate implements startSdpQuery:, and performSelectorOnMainThread retains it and the
+    // device until it has run.
+    unsafe {
+        let _: () = msg_send![
+            delegate,
+            performSelectorOnMainThread: sel!(startSdpQuery:),
+            withObject: device,
+            waitUntilDone: false
+        ];
+    }
+    let deadline = Instant::now() + SDP_TIMEOUT;
+    let status = loop {
+        if let Some(status) = *delegate.ivars().sdp_status.lock() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // IOBluetooth may still call sdpQueryComplete:status: after this, so the delegate must outlive it.
+            std::mem::forget(delegate.retain());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "SDP query on {label} did not finish in {} s (its answer arrives on the main run loop)",
+                    SDP_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        run_loop_once(0.1);
+    };
+    if status != K_IO_RETURN_SUCCESS {
+        return Err(status_error(
+            status,
+            &format!("SDP query on {label}"),
+            io::ErrorKind::ConnectionRefused,
+        ));
+    }
+    Ok(())
+}
+
+fn open_rfcomm(
+    device: &IOBluetoothDevice,
+    label: &str,
+    channel_id: BluetoothRFCOMMChannelID,
+    delegate: &RfcommDelegate,
+) -> io::Result<(Retained<IOBluetoothRFCOMMChannel>, usize)> {
     tracing::info!("opening RFCOMM channel {channel_id} on {label}");
     let mut channel: Option<Retained<IOBluetoothRFCOMMChannel>> = None;
     // SAFETY: `channel` is a valid out slot and the delegate stays alive while the channel is
@@ -760,7 +822,7 @@ fn close_link(link: OpenLink) {
 
 struct DelegateIvars {
     shared: Arc<LinkShared>,
-    sdp_status: Cell<Option<IOReturn>>,
+    sdp_status: Mutex<Option<IOReturn>>,
 }
 
 define_class!(
@@ -796,9 +858,19 @@ define_class!(
     }
 
     impl RfcommDelegate {
+        #[unsafe(method(startSdpQuery:))]
+        fn start_sdp_query(&self, device: &IOBluetoothDevice) {
+            // SAFETY: the delegate implements sdpQueryComplete:status:, and the worker keeps it alive until
+            // that has run or leaks it on a timeout.
+            let status = unsafe { device.performSDPQuery(Some(self.as_any())) };
+            if status != K_IO_RETURN_SUCCESS {
+                *self.ivars().sdp_status.lock() = Some(status);
+            }
+        }
+
         #[unsafe(method(sdpQueryComplete:status:))]
         fn sdp_query_complete(&self, _device: Option<&IOBluetoothDevice>, status: IOReturn) {
-            self.ivars().sdp_status.set(Some(status));
+            *self.ivars().sdp_status.lock() = Some(status);
         }
     }
 );
@@ -807,7 +879,7 @@ impl RfcommDelegate {
     fn new(shared: Arc<LinkShared>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
             shared,
-            sdp_status: Cell::new(None),
+            sdp_status: Mutex::new(None),
         });
         // SAFETY: NSObject's init on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
@@ -1112,6 +1184,107 @@ mod tests {
         let current = authorization();
         assert_ne!(current, Authorization::Unknown, "CBManager is missing");
         println!("CBManager.authorization: {current:?}");
+    }
+
+    fn refused(channel: u8) -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionRefused, format!("channel {channel} refused"))
+    }
+
+    #[test]
+    fn a_cached_channel_opens_without_an_sdp_query() {
+        let mut opened = Vec::new();
+        let result = open_service_channel(
+            Some(1),
+            |channel| {
+                opened.push(channel);
+                Ok(channel)
+            },
+            || panic!("queried SDP although the channel was cached"),
+        );
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(opened, [1]);
+    }
+
+    #[test]
+    fn without_a_cached_record_the_query_finds_the_channel() {
+        let mut opened = Vec::new();
+        let result = open_service_channel(
+            None,
+            |channel| {
+                opened.push(channel);
+                Ok(channel)
+            },
+            || Ok(3),
+        );
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(opened, [3]);
+    }
+
+    #[test]
+    fn a_stale_cached_channel_is_replaced_by_a_fresh_query() {
+        let mut opened = Vec::new();
+        let result = open_service_channel(
+            Some(1),
+            |channel| {
+                opened.push(channel);
+                if channel == 1 {
+                    Err(refused(channel))
+                } else {
+                    Ok(channel)
+                }
+            },
+            || Ok(4),
+        );
+        assert_eq!(result.unwrap(), 4);
+        assert_eq!(opened, [1, 4]);
+    }
+
+    #[test]
+    fn a_query_that_confirms_the_cached_channel_keeps_its_error() {
+        let mut opened = Vec::new();
+        let error = open_service_channel(
+            Some(1),
+            |channel| -> io::Result<u8> {
+                opened.push(channel);
+                Err(refused(channel))
+            },
+            || Ok(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "channel 1 refused");
+        assert_eq!(opened, [1]);
+    }
+
+    #[test]
+    fn a_failed_query_after_a_stale_channel_reports_the_channel_error() {
+        let error = open_service_channel(
+            Some(1),
+            |channel| -> io::Result<u8> { Err(refused(channel)) },
+            || Err(io::Error::new(io::ErrorKind::TimedOut, "SDP timed out")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn a_failed_query_without_a_cache_reports_the_query_error() {
+        let error = open_service_channel(
+            None,
+            |_| -> io::Result<u8> { panic!("opened a channel without knowing it") },
+            || Err(io::Error::new(io::ErrorKind::TimedOut, "SDP timed out")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn the_delegate_answers_the_sdp_selectors() {
+        let delegate = RfcommDelegate::new(Arc::new(LinkShared::new()));
+        for selector in [sel!(startSdpQuery:), sel!(sdpQueryComplete:status:)] {
+            // SAFETY: respondsToSelector: on a live NSObject.
+            let responds: bool = unsafe { msg_send![&*delegate, respondsToSelector: selector] };
+            assert!(responds, "{selector:?}");
+        }
     }
 
     #[test]
