@@ -211,6 +211,7 @@ fn read_object(
             if count as u128 * ref_size as u128 > (bytes.len() - position) as u128 {
                 return Err(invalid("bplist: array larger than the data"));
             }
+            // Cap the initial capacity: a self-referencing container would otherwise allocate its full count at each nesting level.
             let mut array = Vec::with_capacity(count.min(INITIAL_CAPACITY));
             for item_index in 0..count {
                 let reference = read_reference(bytes, position + item_index * ref_size, ref_size)?;
@@ -223,6 +224,7 @@ fn read_object(
             if count as u128 * 2 * ref_size as u128 > (bytes.len() - position) as u128 {
                 return Err(invalid("bplist: dictionary larger than the data"));
             }
+            // Cap the initial capacity: a self-referencing container would otherwise allocate its full count at each nesting level.
             let mut dict = Dict::with_capacity(count.min(INITIAL_CAPACITY));
             for item_index in 0..count {
                 let key_reference = read_reference(bytes, position + item_index * ref_size, ref_size)?;
@@ -533,7 +535,6 @@ mod tests {
 
     #[test]
     fn decodes_dates() {
-        // The upstream hex omits the "t" in "type"; this is the valid plist the test describes.
         let hex = "62706c6973743030d201020308546974656d5474797065d2040506075f1010436f6e74656e742d4c6f636174696f6e\
             5a53746172742d446174655f101968747470733a2f2f6578616d706c652e636f6d2f762e6d70343341c83698a00000005f1013\
             696e73657274506c617951756575654974656d080d12171c2f3a565f000000000000010100000000000000090000000000000000\
