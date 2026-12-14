@@ -266,4 +266,7 @@ mod tests {
             }
         );
     }
+
+    // Not ported: "the AltScreen goes out at its size, with its areas, margins and view" and "each view asks for its
+    // cluster URL, with the cards placed as set" (the AltScreen and cluster are left out of this port).
 }

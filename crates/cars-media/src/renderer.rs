@@ -383,6 +383,7 @@ mod tests {
         }
     }
 
+    // Not ported: "a call stream feeds its echo reference with what it writes" (echo cancellation is left out).
     #[test]
     fn undecodable_stream_is_dropped_without_throwing() {
         let (logs, log) = logs();

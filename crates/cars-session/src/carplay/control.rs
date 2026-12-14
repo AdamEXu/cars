@@ -345,6 +345,8 @@ mod tests {
         assert_eq!(*wire.sent.lock(), vec![Sent::Siri]);
     }
 
+    // Not ported: "map zoom calls the session once per step in the direction of the sign" and "map zoom reports a
+    // phone that has no map" (map zoom is left out of this port).
     #[test]
     fn a_touch_point_keeps_its_id_position_and_state() {
         let (wire, control) = rig();
