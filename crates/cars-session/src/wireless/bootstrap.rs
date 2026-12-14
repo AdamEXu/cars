@@ -429,6 +429,8 @@ impl WirelessBootstrap {
                 location_provider: None,
                 vehicle_status_provider: None,
                 on_ready: Arc::new(|| {}),
+                before_start_session: Arc::new(|| Ok(())),
+                on_start_session_sent: Arc::new(|_| {}),
                 // keepBluetoothControlAlive: until a handoff, Bluetooth is the only iAP2 channel.
                 keep_alive_after_deadline: Arc::new(move || alive.rendered() && alive.has_active()),
                 on_incoming: self.data_from(stack, DataLink::Bluetooth),
@@ -566,6 +568,8 @@ impl WirelessBootstrap {
             location_provider: location,
             vehicle_status_provider: None,
             on_ready: Arc::new(move || ready_stack.on_tunnel_ready(&ready_log)),
+            before_start_session: Arc::new(|| Ok(())),
+            on_start_session_sent: Arc::new(|_| {}),
             keep_alive_after_deadline: Arc::new(|| false),
             on_incoming: self.data_from(stack, DataLink::Wifi),
             on_progress: log.clone(),
