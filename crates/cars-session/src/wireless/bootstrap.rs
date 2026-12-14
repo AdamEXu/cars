@@ -41,6 +41,7 @@ pub const RETRY_DELAY_MILLIS: u64 = 5_000;
 pub type StatusCallback = Arc<dyn Fn(LinkStatus) + Send + Sync>;
 pub type LinkCallback = Arc<dyn Fn(Option<Arc<dyn PhoneLink>>) + Send + Sync>;
 pub type NewLocation = Arc<dyn Fn() -> Option<Arc<dyn Iap2LocationProvider>> + Send + Sync>;
+pub type ReadConfig = Arc<dyn Fn() -> Result<SessionConfig, SessionError> + Send + Sync>;
 
 /// What the bring-up takes from the app's CarPlay mapping: CarPlayConfig, the screens' keyframe request for each
 /// live link (CarPlayLinks) and the saved pairings.
@@ -114,6 +115,7 @@ pub struct WirelessBootstrap {
     on_status: RwLock<StatusCallback>,
     on_link: RwLock<LinkCallback>,
     new_location: RwLock<NewLocation>,
+    read_config: RwLock<ReadConfig>,
     state: ReentrantMutex<RefCell<State>>,
     wakes: Mutex<u64>,
     woken: Condvar,
@@ -149,6 +151,10 @@ impl WirelessBootstrap {
             let log: Diag = Arc::new(move |message: &str| logger.on_debug_log(message));
             Self {
                 this: this.clone(),
+                read_config: RwLock::new({
+                    let started = config.clone();
+                    Arc::new(move || Ok(started.clone()))
+                }),
                 config,
                 sink,
                 listener,
@@ -176,6 +182,12 @@ impl WirelessBootstrap {
     /// Makes the iPhone's location for each runtime tunnel; None offers none. The Bluetooth bootstrap never offers it.
     pub fn set_new_location(&self, f: NewLocation) {
         *self.new_location.write() = f;
+    }
+
+    /// Reads the settings as each bring-up starts, so a network or screen changed meanwhile applies with the next
+    /// connection; by default, the settings the bootstrap was made with.
+    pub fn set_read_config(&self, f: ReadConfig) {
+        *self.read_config.write() = f;
     }
 
     fn log(&self, message: &str) {
@@ -327,7 +339,7 @@ impl WirelessBootstrap {
     }
 
     fn try_bring_up(&self, stack: &Arc<BringUpStack>) -> Result<(), BringUpError> {
-        let now = self.config.clone();
+        let now = (self.read_config.read().clone())()?;
         let parts = stack.make_parts()?;
         let network: Arc<dyn WirelessHotspotManager> = Arc::from(parts.network(&now)?);
         let closer = network.clone();
@@ -373,7 +385,7 @@ impl WirelessBootstrap {
         self.log(&format!("AirPlay listening on {host} port {}", advertised.port));
         network.validate_ready()?;
         let advertisement: Arc<dyn Closeable> =
-            Arc::from(parts.advertise(&advertised, &now.identity, &info.host_addresses)?);
+            Arc::from(parts.advertise(&advertised, &self.config.identity, &info.host_addresses)?);
         stack.own(move || advertisement.close())?;
 
         // A stack stopped meanwhile says nothing more: the app shows it idle.
@@ -397,9 +409,15 @@ impl WirelessBootstrap {
         let bootstrap_resource = stack.hand_over(rfcomm_resource, move || CsmSession::close(closer.as_ref()))?;
         stack.set_bootstrap(bootstrap_resource);
         let wireless = Iap2WirelessIdentification::new(&radio, &info.ssid)?;
-        let identification = desktop_identification(&radio, &now.device_name, false)?;
+        let identification = desktop_identification(&radio, &self.config.device_name, false)?;
         let runtime_identification = identification.for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless);
-        let endpoint = build_endpoint(&info, host.address(), advertised.port, &advertised, &now.identity);
+        let endpoint = build_endpoint(
+            &info,
+            host.address(),
+            advertised.port,
+            &advertised,
+            &self.config.identity,
+        );
         media.set_iap_tunnel_handler(Some(self.tunnel_handler(
             stack,
             runtime_identification,
@@ -410,7 +428,7 @@ impl WirelessBootstrap {
 
         network.validate_ready()?;
         let join_timeout = if known {
-            now.join_timeout_millis
+            self.config.join_timeout_millis
         } else {
             CONTROL_LOOP_TIMEOUT_MILLIS
         };

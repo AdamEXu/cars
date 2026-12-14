@@ -150,29 +150,73 @@ fn the_bring_up_reports_its_progress() {
     assert_eq!(harness.status(), Some(LinkStatus::Joining { known_phone: false }));
 }
 
-// The settings are one reading per bootstrap here; each bring-up still advertises what the mapping makes of them.
+fn changing_settings() -> (Arc<Mutex<SessionConfig>>, ReadConfig) {
+    let settings = Arc::new(Mutex::new(session_config(30_000)));
+    let reading = settings.clone();
+    (settings, Arc::new(move || Ok(reading.lock().clone())))
+}
+
 // Not ported: "a game's display taken after the reading reaches the app as the iPhone connects" (AltScreen and game
 // displays are left out of this port).
 #[test]
-fn each_bring_up_advertises_the_screens_the_settings_have() {
-    let harness = Harness::new();
+fn each_bring_up_advertises_the_screens_the_settings_have_as_it_starts() {
+    let (settings, read_config) = changing_settings();
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(read_config),
+        ..HarnessOptions::default()
+    });
     let first: AirPlayConfig = harness.advertised.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(first.main.width_pixels, 1280);
     assert_eq!(first.bt_mac, RADIO);
     assert_ne!(first.port, 0);
 
+    settings.lock().screen.width = 1920;
+    settings.lock().screen.height = 1080;
     harness.restart();
 
     let next = harness.advertised.recv_timeout(TIMEOUT).unwrap();
-    assert_eq!((next.main.width_pixels, next.main.height_pixels), (1280, 720));
+    assert_eq!((next.main.width_pixels, next.main.height_pixels), (1920, 1080));
 }
 
 #[test]
 fn a_bring_up_takes_the_network_from_its_reading_of_the_settings() {
-    let harness = Harness::new();
-    let parts = harness.first_parts();
-    await_true(|| !parts.networks.lock().is_empty());
-    assert_eq!(*parts.networks.lock(), vec!["Home".to_owned()]);
+    let (settings, read_config) = changing_settings();
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(read_config),
+        ..HarnessOptions::default()
+    });
+    let first = harness.first_parts();
+    await_true(|| !first.networks.lock().is_empty());
+    assert_eq!(*first.networks.lock(), vec!["Home".to_owned()]);
+
+    if let Some(wifi) = settings.lock().wifi.as_mut() {
+        wifi.ssid = "Office".to_owned();
+    }
+    harness.restart();
+
+    await_true(|| harness.parts.lock().len() == 2);
+    let next = harness.last_parts();
+    await_true(|| !next.networks.lock().is_empty());
+    assert_eq!(*next.networks.lock(), vec!["Office".to_owned()]);
+}
+
+#[test]
+fn settings_that_cannot_be_read_fail_the_bring_up_with_the_reason() {
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(Arc::new(|| {
+            Err(SessionError::InvalidArgument("screen.width must be even".to_owned()))
+        })),
+        ..HarnessOptions::default()
+    });
+
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+    assert_eq!(
+        harness.status(),
+        Some(LinkStatus::Failed {
+            message: "screen.width must be even".to_owned(),
+            retry_millis: RETRY_DELAY_MILLIS,
+        })
+    );
 }
 
 fn failing_bootstrap(

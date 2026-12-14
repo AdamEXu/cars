@@ -22,7 +22,7 @@ use cars_plist::Dict;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 
-use super::{LinkCallback, WirelessBootstrap, WirelessCarPlay};
+use super::{LinkCallback, ReadConfig, WirelessBootstrap, WirelessCarPlay};
 use crate::data::feed::{NoPhoneDataTap, PhoneDataTap};
 use crate::phone::{Dock, Insets, TouchMode};
 use crate::{
@@ -445,6 +445,7 @@ pub struct HarnessOptions {
     pub on_link: LinkCallback,
     pub gate: Option<Arc<Gate>>,
     pub retry_millis: u64,
+    pub read_config: Option<ReadConfig>,
 }
 
 impl Default for HarnessOptions {
@@ -458,6 +459,7 @@ impl Default for HarnessOptions {
             on_link: Arc::new(|_| {}),
             gate: None,
             retry_millis: super::RETRY_DELAY_MILLIS,
+            read_config: None,
         }
     }
 }
@@ -539,6 +541,9 @@ impl Harness {
             let _ = status_tx.send(status);
         }));
         bootstrap.set_on_link(options.on_link.clone());
+        if let Some(read_config) = options.read_config.clone() {
+            bootstrap.set_read_config(read_config);
+        }
         bootstrap.start();
         Self {
             logs,

@@ -24,11 +24,11 @@ use cars_session::carplay::config::CarPlayConfig;
 use cars_session::data::feed::NoPhoneDataTap;
 use cars_session::phone::{Dock, Insets, TouchMode};
 use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
-use cars_session::wireless::bootstrap::WirelessCarPlay;
+use cars_session::wireless::bootstrap::{ReadConfig, WirelessCarPlay};
 use cars_session::wireless::parts::DesktopParts;
 use cars_session::{
-    KnobInput, LinkStatus, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig, TouchPoint, WiredBootstrap,
-    WiredParts, WirelessBootstrap, WirelessParts,
+    KnobInput, LinkStatus, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig, SessionError, TouchPoint,
+    WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
 };
 use cars_usb::UsbHost;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -121,7 +121,8 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
     let volume = Arc::new(Volume::new(Volume::MAX, false));
     let sink = media_sink(Arc::new(window.clone()), lines, microphone, volume.clone())?;
     let listener: Arc<dyn AirPlaySessionListener> = Arc::new(AppSessions);
-    let connection = plan.connection(&session, &sink, &listener, &mfi, &usb, &config_dir)?;
+    let read_config = settings_reader(&config_path, &session);
+    let connection = plan.connection(&session, read_config, &sink, &listener, &mfi, &usb, &config_dir)?;
     let core = AppCore::start(CoreParts {
         window: Arc::new(window.clone()),
         sink,
@@ -438,9 +439,11 @@ impl TransportPlan {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connection(
         self,
         session: &SessionConfig,
+        read_config: ReadConfig,
         sink: &Arc<CarPlayMediaSink>,
         listener: &Arc<dyn AirPlaySessionListener>,
         mfi: &Arc<dyn MfiAuthenticator>,
@@ -451,7 +454,7 @@ impl TransportPlan {
             let parts = wired_parts(mfi, usb, config_dir)?;
             Ok(wired_connection(session, sink, listener, parts))
         };
-        let wireless = || wireless_connection(session, sink, listener, mfi);
+        let wireless = || wireless_connection(session, read_config.clone(), sink, listener, mfi);
         Ok(match self {
             Self::Wired => wired()?,
             Self::Wireless => wireless(),
@@ -516,13 +519,14 @@ fn wired_connection(
 
 fn wireless_connection(
     session: &SessionConfig,
+    read_config: ReadConfig,
     sink: &Arc<CarPlayMediaSink>,
     listener: &Arc<dyn AirPlaySessionListener>,
     mfi: &Arc<dyn MfiAuthenticator>,
 ) -> Arc<dyn PhoneConnection> {
     let parts_config = session.clone();
     let mfi = mfi.clone();
-    WirelessBootstrap::new(
+    let connection = WirelessBootstrap::new(
         session.clone(),
         sink.clone() as Arc<dyn MediaSink>,
         listener.clone(),
@@ -533,7 +537,20 @@ fn wireless_connection(
             let parts = DesktopParts::new(parts_config.clone(), mfi.clone(), logging::diag())?;
             Ok(Arc::new(parts) as Arc<dyn WirelessParts>)
         }),
-    )
+    );
+    connection.set_read_config(read_config);
+    connection
+}
+
+/// The settings file as it is now, with this start's identity and pairings.
+fn settings_reader(config_path: &Path, started: &SessionConfig) -> ReadConfig {
+    let path = config_path.to_owned();
+    let identity = started.identity.clone();
+    let pairings = started.pairings.clone();
+    Arc::new(move || {
+        let config = Config::load_or_create(&path).map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
+        Ok(session_config(&config, identity.clone(), pairings.clone()))
+    })
 }
 
 type StatusCallback = Arc<dyn Fn(LinkStatus) + Send + Sync>;
@@ -1795,6 +1812,30 @@ mod tests {
             config_path,
         });
         (core, advertised, identity)
+    }
+
+    #[test]
+    fn each_reading_takes_the_settings_file_as_it_is_now_with_the_started_identity() {
+        let dir = TempDir::new();
+        let config_path = write_config(dir.path(), "");
+        let identity = stores::load_identity(dir.path()).unwrap();
+        let pairings = stores::load_pairings(dir.path()).unwrap();
+        let started = session_config(&Config::load_or_create(&config_path).unwrap(), identity, pairings);
+        let read = settings_reader(&config_path, &started);
+        assert_eq!(read().unwrap().wifi.unwrap().ssid, "Home");
+
+        std::fs::write(
+            &config_path,
+            format!("[wifi]\nssid = \"Office\"\npassphrase = \"{PASSPHRASE}\"\n"),
+        )
+        .unwrap();
+        let now = read().unwrap();
+        assert_eq!(now.wifi.unwrap().ssid, "Office");
+        assert_eq!(now.identity, started.identity);
+        assert!(Arc::ptr_eq(&now.pairings, &started.pairings));
+
+        std::fs::write(&config_path, "[screen]\nwidth = \"wide\"\n").unwrap();
+        assert!(matches!(read(), Err(SessionError::InvalidArgument(_))));
     }
 
     fn next_command(phone: &FakePhone, command_type: &str) -> cars_testkit::fake_phone::EventCommand {
