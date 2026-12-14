@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use cars_airplay::{AirPlayIdentity, AirPlaySession, AirPlaySessionListener, MediaSink, PairingStore};
@@ -15,7 +15,7 @@ use cars_media::mixer::{AudioDevices, CpalMixer};
 use cars_media::renderer::AudioRenderer;
 use cars_media::video::screens::{ScreenDecoders, supports_hevc};
 use cars_media::volume::Volume;
-use cars_media::{CarPlayMediaSink, MediaError, PcmLine, PcmLineFactory, ScreenKind, VideoOutput};
+use cars_media::{CarPlayMediaSink, MediaError, PcmLine, PcmLineFactory, ScreenKind, VideoFrame, VideoOutput};
 use cars_mfi::ch341::encoder::Ch341I2cSpeed;
 use cars_mfi::ch341::transport::Ch341I2cTransport;
 use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
@@ -40,6 +40,7 @@ use crate::config::{AudioConfig, Config, NightMode, Transport};
 use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyControls, Knob, KnobOwners, Modifiers};
 use crate::input::touch_queue::TouchQueue;
 use crate::logging::{self, LogFile};
+use crate::screenshot;
 use crate::stores;
 use crate::window::input::{InputEvent, PointerContact, PointerPhase};
 use crate::window::{self, SystemFonts, WindowConfig, WindowOutput};
@@ -146,6 +147,8 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
         controls: ControlsConfig::default(),
         picture,
         config_path,
+        config_dir: config_dir.clone(),
+        edit_file: Arc::new(open_in_editor),
     });
 
     let closer = window.clone();
@@ -955,6 +958,8 @@ impl PhoneConnection for AutoConnection {
 pub(crate) trait AppWindow: Send + Sync {
     fn set_title(&self, title: &str);
     fn clear_picture(&self);
+    fn toggle_fullscreen(&self);
+    fn picture(&self) -> Option<VideoFrame>;
 }
 
 impl AppWindow for WindowOutput {
@@ -965,6 +970,32 @@ impl AppWindow for WindowOutput {
     fn clear_picture(&self) {
         WindowOutput::clear_picture(self);
     }
+
+    fn toggle_fullscreen(&self) {
+        WindowOutput::toggle_fullscreen(self);
+    }
+
+    fn picture(&self) -> Option<VideoFrame> {
+        WindowOutput::picture(self)
+    }
+}
+
+/// Opens `file` in the system's text editor without waiting for the editor to close.
+fn open_in_editor(file: &Path) -> std::io::Result<()> {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut open = std::process::Command::new("open");
+        open.arg("-t");
+        open
+    } else if cfg!(windows) {
+        std::process::Command::new("notepad")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let mut child = command.arg(file).spawn()?;
+    std::thread::Builder::new()
+        .name("editor".to_owned())
+        .spawn(move || child.wait())?;
+    Ok(())
 }
 
 fn main_window_title(size: (u32, u32), status: Option<&str>) -> String {
@@ -1155,6 +1186,8 @@ pub(crate) struct CoreParts {
     pub(crate) controls: ControlsConfig,
     pub(crate) picture: (u32, u32),
     pub(crate) config_path: PathBuf,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) edit_file: Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>,
 }
 
 /// The running app without its window loop: the connection's status in the title and the log, the live link that
@@ -1170,6 +1203,8 @@ pub(crate) struct AppCore {
     system_dark: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
     last_night: Mutex<Option<bool>>,
     config_path: PathBuf,
+    config_dir: PathBuf,
+    edit_file: Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>,
     active: RwLock<Option<Arc<dyn PhoneLink>>>,
     pending: TouchQueue,
     input: Mutex<InputState>,
@@ -1202,6 +1237,8 @@ impl AppCore {
             system_dark: parts.system_dark,
             last_night: Mutex::new(None),
             config_path: parts.config_path,
+            config_dir: parts.config_dir,
+            edit_file: parts.edit_file,
             active: RwLock::new(None),
             pending: TouchQueue::new(),
             input: Mutex::new(InputState {
@@ -1389,6 +1426,35 @@ impl AppCore {
         });
     }
 
+    fn edit_settings(&self) {
+        let path = self.config_path.display();
+        match (self.edit_file)(&self.config_path) {
+            Ok(()) => tracing::info!("settings: {path} opened in the text editor; restart cars to apply changes"),
+            Err(error) => tracing::warn!("settings: {path} did not open ({error}); edit it and restart cars"),
+        }
+    }
+
+    fn screenshot(&self) {
+        let Some(frame) = self.window.picture() else {
+            tracing::info!("screenshot not saved: there is no CarPlay picture yet");
+            return;
+        };
+        let unix_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        let file = screenshot::screenshot_file(&self.config_dir, unix_seconds);
+        let saving = std::thread::Builder::new()
+            .name("screenshot".to_owned())
+            .spawn(move || match screenshot::save(&frame, &file) {
+                Ok(()) => tracing::info!("screenshot {}x{}: {}", frame.width, frame.height, file.display()),
+                Err(error) => tracing::warn!("screenshot not saved: {error:#}"),
+            });
+        if let Err(error) = saving {
+            tracing::warn!("screenshot not saved: {error}");
+        }
+    }
+
     /// The app's own controls act at once; the rest go to the live session through the input sender.
     fn send(&self, control: Option<Control>) {
         let Some(control) = control else {
@@ -1396,21 +1462,9 @@ impl AppCore {
         };
         match control {
             Control::Reconnect => return self.reconnect(),
-            Control::Settings => {
-                tracing::info!(
-                    "cars has no settings screen: edit {} and restart",
-                    self.config_path.display()
-                );
-                return;
-            }
-            Control::Screenshot => {
-                tracing::info!("screenshots are not available in cars");
-                return;
-            }
-            Control::Fullscreen => {
-                tracing::info!("full screen is F11");
-                return;
-            }
+            Control::Settings => return self.edit_settings(),
+            Control::Screenshot => return self.screenshot(),
+            Control::Fullscreen => return self.window.toggle_fullscreen(),
             Control::VolumeStep(steps) => {
                 self.volume.change(steps);
                 tracing::info!("volume {}", self.volume.level());
@@ -1705,7 +1759,6 @@ mod tests {
     use cars_core::net::{OsNetStack, ScopedAddress};
     use cars_crypto::OsRandom;
     use cars_iap2::{CsmSession, Iap2WirelessControlResult, WirelessControlArgs};
-    use cars_media::VideoFrame;
     use cars_mfi::MfiError;
     use cars_session::{
         MediaKey, PhoneControl, SessionError, WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager,
@@ -1775,6 +1828,8 @@ mod tests {
     struct RecordingWindow {
         titles: Mutex<Vec<String>>,
         clears: AtomicU64,
+        fullscreen_toggles: AtomicU64,
+        picture: Mutex<Option<VideoFrame>>,
     }
 
     impl RecordingWindow {
@@ -1790,6 +1845,14 @@ mod tests {
 
         fn clear_picture(&self) {
             self.clears.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn toggle_fullscreen(&self) {
+            self.fullscreen_toggles.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn picture(&self) -> Option<VideoFrame> {
+            self.picture.lock().clone()
         }
     }
 
@@ -1984,7 +2047,9 @@ mod tests {
             system_dark: Arc::new(|| None),
             controls: ControlsConfig::default(),
             picture: (config.screen.width, config.screen.height),
+            config_dir: dir.path().to_owned(),
             config_path,
+            edit_file: Arc::new(|_| Ok(())),
         });
         (core, advertised, identity)
     }
@@ -2313,11 +2378,19 @@ mod tests {
     }
 
     fn fake_core(night_mode: NightMode, dark: bool) -> (Arc<AppCore>, Arc<FakeConnection>, Arc<RecordingWindow>) {
+        core_with(night_mode, dark, |parts| parts)
+    }
+
+    fn core_with(
+        night_mode: NightMode,
+        dark: bool,
+        adjust: impl FnOnce(CoreParts) -> CoreParts,
+    ) -> (Arc<AppCore>, Arc<FakeConnection>, Arc<RecordingWindow>) {
         let window = Arc::new(RecordingWindow::default());
         let volume = Arc::new(Volume::new(Volume::MAX, false));
         let sink = media_sink(window.clone(), Arc::new(NullLines), None, volume.clone()).unwrap();
         let connection = Arc::new(FakeConnection::default());
-        let core = AppCore::start(CoreParts {
+        let core = AppCore::start(adjust(CoreParts {
             window: window.clone(),
             sink,
             volume,
@@ -2327,8 +2400,66 @@ mod tests {
             controls: ControlsConfig::default(),
             picture: (800, 480),
             config_path: PathBuf::from("config.toml"),
-        });
+            config_dir: PathBuf::from("."),
+            edit_file: Arc::new(|_| Ok(())),
+        }));
         (core, connection, window)
+    }
+
+    #[test]
+    fn the_default_fullscreen_screenshot_and_settings_keys_act_without_a_session() {
+        let dir = TempDir::new();
+        let edited = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let opened = edited.clone();
+        let config_path = dir.path().join("config.toml");
+        let (core, _connection, window) = core_with(NightMode::Phone, false, |parts| CoreParts {
+            config_path: config_path.clone(),
+            config_dir: dir.path().to_owned(),
+            edit_file: Arc::new(move |file| {
+                opened.lock().push(file.to_owned());
+                Ok(())
+            }),
+            ..parts
+        });
+        let press = |key: WinitKey| {
+            for pressed in [true, false] {
+                core.input(InputEvent::Key {
+                    key: key.clone(),
+                    pressed,
+                    repeat: false,
+                });
+            }
+        };
+
+        press(WinitKey::Character("f".into()));
+        assert_eq!(window.fullscreen_toggles.load(Ordering::SeqCst), 1);
+
+        press(WinitKey::Named(NamedKey::F1));
+        assert_eq!(*edited.lock(), [config_path]);
+
+        let shots = dir.path().join(screenshot::SCREENSHOT_DIR);
+        press(WinitKey::Named(NamedKey::F12));
+        assert!(!shots.exists(), "no picture, no screenshot");
+        *window.picture.lock() = Some(screenshot::tests::i420(4, 2, 235, 128, 128));
+        press(WinitKey::Named(NamedKey::F12));
+        let saved = || {
+            std::fs::read_dir(&shots)
+                .map(|entries| entries.flatten().map(|entry| entry.path()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        await_true("the screenshot", || {
+            saved().first().is_some_and(|file| png_complete(file))
+        });
+        let files = saved();
+        assert_eq!(files.len(), 1);
+        let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("carplay-") && name.ends_with(".png"), "{name}");
+        assert_eq!(screenshot::tests::decode(&files[0]), (4, 2, vec![255; 24]));
+        assert!(core.close_within(CLOSE_BUDGET));
+    }
+
+    fn png_complete(file: &Path) -> bool {
+        std::fs::read(file).is_ok_and(|bytes| bytes.ends_with(&[0xae, 0x42, 0x60, 0x82]))
     }
 
     #[test]

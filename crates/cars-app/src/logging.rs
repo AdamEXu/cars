@@ -173,7 +173,7 @@ fn rotate(dir: &Path, prefix: &str) -> io::Result<()> {
 }
 
 /// `yyyy-MM-dd-HHmmss` in UTC.
-fn file_time(unix_seconds: u64) -> String {
+pub(crate) fn file_time(unix_seconds: u64) -> String {
     let days = i64::try_from(unix_seconds / 86_400).unwrap_or_default();
     let of_day = unix_seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
