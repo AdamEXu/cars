@@ -201,19 +201,18 @@ fn an_event_connection_accepted_after_close_is_refused() {
 }
 
 #[test]
-fn a_reconnected_event_connection_replaces_and_shuts_down_the_earlier_one() {
+fn a_second_event_connection_does_not_replace_the_first() {
     let session = detached(config(), Arc::new(Recorder::default()), Arc::new(Media::default()));
     let first = Arc::new(StalledSocket::default());
     let second = Arc::new(StalledSocket::default());
     let first_conn: Arc<dyn TcpConn> = first.clone();
     let second_conn: Arc<dyn TcpConn> = second.clone();
     assert!(session.install_event_conn(&first_conn));
-    assert!(session.install_event_conn(&second_conn));
-    assert!(first.is_shut());
-    assert!(!second.is_shut());
+    assert!(!session.install_event_conn(&second_conn));
+    assert!(!first.is_shut());
     assert!(!session.is_closed());
     session.close();
-    assert!(second.is_shut());
+    assert!(first.is_shut());
 }
 
 const LINK_LOCAL_SCOPE: u32 = 7;
@@ -339,7 +338,7 @@ fn the_control_connections_scopes_reach_the_handle_and_the_timing_peer() {
     assert_eq!(session.local_address(), Some(IpAddr::V6(link_local(2))));
 
     assert_eq!(session.open_timing(7010).unwrap(), 6001);
-    assert_eq!(session.open_timing(7010).unwrap(), 6001);
+    assert!(matches!(session.open_timing(7011), Err(AirPlayError::IllegalState(_))));
     assert!(wait_until(2_000, || !net.sends.lock().is_empty()));
     let expected = SocketAddr::V6(SocketAddrV6::new(link_local(1), 7010, 0, LINK_LOCAL_SCOPE));
     assert_eq!(net.sends.lock()[0], expected);
@@ -381,30 +380,11 @@ fn the_keep_alive_loop_stops_after_persistent_receive_errors_instead_of_spinning
     let socket: Arc<dyn UdpSock> = failing.clone();
     *session.keep_alive_socket.lock() = Some(socket.clone());
     let weak = Arc::downgrade(&session);
-    let loop_thread = std::thread::spawn(move || run_keep_alive(&weak, &socket));
+    let loop_thread = std::thread::spawn(move || run_keep_alive(&weak, socket.as_ref()));
     assert!(wait_until(5_000, || loop_thread.is_finished()));
     assert_eq!(
         failing.receives.load(Ordering::Acquire),
         KEEP_ALIVE_MAX_FAILURES as usize
     );
     assert!(!session.is_closed());
-}
-
-#[test]
-fn a_replaced_keep_alive_socket_ends_its_loop() {
-    let session = detached(config(), Arc::new(Recorder::default()), Arc::new(Media::default()));
-    let quiet = || -> Arc<dyn UdpSock> {
-        Arc::new(RecordingUdp {
-            sends: Arc::default(),
-            closed: AtomicBool::new(false),
-        })
-    };
-    let first = quiet();
-    *session.keep_alive_socket.lock() = Some(first.clone());
-    let weak = Arc::downgrade(&session);
-    let loop_thread = std::thread::spawn(move || run_keep_alive(&weak, &first));
-    std::thread::sleep(Duration::from_millis(30));
-    assert!(!loop_thread.is_finished());
-    *session.keep_alive_socket.lock() = Some(quiet());
-    assert!(wait_until(500, || loop_thread.is_finished()));
 }

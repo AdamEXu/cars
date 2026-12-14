@@ -269,7 +269,6 @@ pub struct AirPlaySession {
     touch_send_failure_logged: AtomicBool,
     touch_slots: Mutex<AirPlayTouchSlots>,
     ntp: NtpClock,
-    timing_port: Mutex<Option<u16>>,
     keep_alive_socket: Mutex<Option<Arc<dyn UdpSock>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     host: String,
@@ -306,7 +305,6 @@ impl AirPlaySession {
                 peer_address,
                 conn,
                 ntp: NtpClock::new(net.clone()),
-                timing_port: Mutex::new(None),
                 net,
                 pairing: Mutex::new(Pairing {
                     setup: PairSetup::new(identity.clone(), pairings.clone(), rng.clone()),
@@ -1130,23 +1128,13 @@ impl AirPlaySession {
         }
     }
 
-    /// A repeated session SETUP gets the running clock's port; the clock keeps its first peer.
     fn open_timing(&self, peer_port: i32) -> Result<u16, AirPlayError> {
-        let mut timing_port = self.timing_port.lock();
-        let port = match *timing_port {
-            Some(port) => port,
-            None => {
-                let port = self.ntp.listen()?;
-                if self.closed.load(Ordering::Acquire) {
-                    self.ntp.close();
-                    return Err(AirPlayError::Closed("session closed".into()));
-                }
-                *timing_port = Some(port);
-                port
-            }
-        };
+        let port = self.ntp.listen()?;
+        if self.closed.load(Ordering::Acquire) {
+            self.ntp.close();
+            return Err(AirPlayError::Closed("session closed".into()));
+        }
         if peer_port > 0
-            && !self.ntp.started()
             && let Some(peer) = self.peer_address
         {
             let peer_port = u16::try_from(peer_port)
@@ -1162,18 +1150,18 @@ impl AirPlaySession {
                 .udp_bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))?,
         );
         let port = socket.local_addr()?.port();
-        let previous = self.keep_alive_socket.lock().replace(socket.clone());
-        if let Some(previous) = previous {
-            previous.close();
-        }
-        if self.closed.load(Ordering::Acquire) {
-            if let Some(current) = self.keep_alive_socket.lock().take() {
-                current.close();
+        {
+            let mut current = self.keep_alive_socket.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(AirPlayError::Closed("session closed".into()));
             }
-            return Err(AirPlayError::Closed("session closed".into()));
+            if current.is_some() {
+                return Err(AirPlayError::IllegalState("keep-alive socket is already open".into()));
+            }
+            *current = Some(socket.clone());
         }
         let session = self.this.clone();
-        self.spawn("airplay-keepalive", move || run_keep_alive(&session, &socket));
+        self.spawn("airplay-keepalive", move || run_keep_alive(&session, socket.as_ref()));
         Ok(port)
     }
 
@@ -1206,18 +1194,13 @@ impl AirPlaySession {
     }
 }
 
-/// Drains the iPhone's low-power keep-alives. Ends with the session, when a repeated SETUP replaces the socket,
-/// or after persistent receive errors, pausing between them instead of spinning.
-fn run_keep_alive(session: &Weak<AirPlaySession>, socket: &Arc<dyn UdpSock>) {
+/// Drains low-power keep-alives. Persistent receive errors end the loop after a bounded number
+/// of retries, with a delay between failures to avoid spinning.
+fn run_keep_alive(session: &Weak<AirPlaySession>, socket: &dyn UdpSock) {
     let active = || {
-        session.upgrade().is_some_and(|session| {
-            !session.closed.load(Ordering::Acquire)
-                && session
-                    .keep_alive_socket
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, socket))
-        })
+        session
+            .upgrade()
+            .is_some_and(|session| !session.closed.load(Ordering::Acquire))
     };
     let mut buffer = [0u8; 512];
     let mut failures = 0u32;

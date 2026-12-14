@@ -122,23 +122,21 @@ impl AirPlaySession {
         sent
     }
 
-    /// A repeated session SETUP replaces the listener; the connection it accepts then replaces the earlier one.
     pub(super) fn open_event(&self) -> Result<u16, AirPlayError> {
         let server: Arc<dyn TcpListen> = Arc::from(
             self.net
                 .tcp_listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))?,
         );
         let port = server.local_addr()?.port();
-        let previous = self.event_server.lock().replace(server.clone());
-        if let Some(previous) = previous {
-            previous.close();
-        }
-        if self.closed.load(Ordering::Acquire) {
-            if let Some(current) = self.event_server.lock().take() {
-                current.close();
+        {
+            let mut current = self.event_server.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(AirPlayError::Closed("session closed".into()));
             }
-            server.close();
-            return Err(AirPlayError::Closed("session closed".into()));
+            if current.is_some() {
+                return Err(AirPlayError::IllegalState("event listener is already open".into()));
+            }
+            *current = Some(server.clone());
         }
         if let Some(session) = self.arc() {
             self.spawn("airplay-event-accept", move || session.accept_event(server));
@@ -150,32 +148,18 @@ impl AirPlaySession {
         if let Err(error) = self.accept_and_read_event(server.as_ref())
             && !self.closed.load(Ordering::Acquire)
         {
-            let replaced = !self
-                .event_server
-                .lock()
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &server));
-            if replaced {
-                return;
-            }
             tracing::error!("airplay event accept failed: {error}");
             self.close();
         }
     }
 
-    /// False once the session is closed; close() then never sees this socket, so the caller shuts it down.
+    /// The caller shuts down a socket that cannot be installed.
     pub(super) fn install_event_conn(&self, socket: &Arc<dyn TcpConn>) -> bool {
-        let previous = {
-            let mut current = self.event_conn.lock();
-            if self.closed.load(Ordering::Acquire) {
-                return false;
-            }
-            current.replace(socket.clone())
-        };
-        if let Some(previous) = previous {
-            self.debug_log("airplay event connection replaced by a reconnect", true);
-            previous.shutdown();
+        let mut current = self.event_conn.lock();
+        if self.closed.load(Ordering::Acquire) || current.is_some() {
+            return false;
         }
+        *current = Some(socket.clone());
         true
     }
 
@@ -227,6 +211,9 @@ impl AirPlaySession {
             return Ok(());
         };
         self.finish_event_send(sent);
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let video_delivery = self.video_playback_availability.set_event_ready(true);
         self.debug_log(
             &format!(
