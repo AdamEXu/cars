@@ -2406,6 +2406,26 @@ mod tests {
     }
 
     #[test]
+    fn the_systems_media_commands_reach_the_phone_once_each() {
+        use crate::window::media_keys::MediaCommand;
+
+        let (core, connection, _window) = fake_core(NightMode::Phone, false);
+        let link = Arc::new(FakeLink::default());
+        connection.link(Some(link.clone()));
+        for command in [MediaCommand::PlayPause, MediaCommand::Next, MediaCommand::Previous] {
+            for event in command.key_events() {
+                core.input(event);
+            }
+        }
+        assert!(core.sender.flush(TIMEOUT));
+        assert_eq!(
+            *link.control.sent.lock(),
+            ["media PlayPause", "media Next", "media Previous"]
+        );
+        assert!(core.close_within(CLOSE_BUDGET));
+    }
+
+    #[test]
     fn reconnect_retires_the_session_and_restarts_off_the_input_thread() {
         let (core, connection, window) = fake_core(NightMode::Light, false);
         let link = Arc::new(FakeLink::default());
