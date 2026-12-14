@@ -50,6 +50,7 @@ const RECONNECTING: &str = "Reconnecting…";
 const NOT_CONNECTED: &str = "Not connected";
 const IPHONE_JOIN_MILLIS: u64 = 30_000;
 const CLOSE_BUDGET: Duration = Duration::from_secs(3);
+const INTERRUPTED_EXIT: i32 = 130;
 const SENDER_FLUSH: Duration = Duration::from_secs(1);
 const THEME_POLL: Duration = Duration::from_secs(5);
 const CABLE_POLL: Duration = Duration::from_secs(2);
@@ -147,16 +148,14 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
         config_path,
     });
 
-    let interrupts = Arc::new(AtomicU64::new(0));
     let closer = window.clone();
-    if let Err(error) = ctrlc::set_handler(move || {
-        if interrupts.fetch_add(1, Ordering::SeqCst) == 0 {
-            tracing::info!("closing: interrupted");
-            closer.close();
-        } else {
-            std::process::exit(130);
-        }
-    }) {
+    let interrupts = Interrupts::new(
+        core.clone(),
+        Box::new(move || closer.close()),
+        Arc::new(|code| std::process::exit(code)),
+    );
+    let handler = interrupts.clone();
+    if let Err(error) = ctrlc::set_handler(move || handler.interrupted()) {
         tracing::warn!("Ctrl-C is not handled: {error}");
     }
     let input = core.clone();
@@ -174,10 +173,85 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
 
     let result = run_window();
     tracing::info!("closing: the main window closed");
+    if !interrupts.window_closed() {
+        loop {
+            std::thread::park();
+        }
+    }
     if !core.close_within(CLOSE_BUDGET) {
         tracing::warn!("closing took longer than {} s; leaving now", CLOSE_BUDGET.as_secs());
     }
     result
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaving {
+    No,
+    Interrupted,
+    WindowClosed,
+}
+
+/// Ctrl-C closes the core at once and leaves with 130, as the JVM's shutdown hook does, without waiting for the
+/// window loop: that can be stuck for seconds opening the window. Exactly one of the two ways out ends the process.
+struct Interrupts {
+    core: Arc<AppCore>,
+    close_window: Box<dyn Fn() + Send + Sync>,
+    exit: Arc<dyn Fn(i32) + Send + Sync>,
+    leaving: Mutex<Leaving>,
+}
+
+impl Interrupts {
+    fn new(
+        core: Arc<AppCore>,
+        close_window: Box<dyn Fn() + Send + Sync>,
+        exit: Arc<dyn Fn(i32) + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            core,
+            close_window,
+            exit,
+            leaving: Mutex::new(Leaving::No),
+        })
+    }
+
+    /// The first closes on a thread of its own, so a second one still leaves at once.
+    fn interrupted(self: &Arc<Self>) {
+        {
+            let mut leaving = self.leaving.lock();
+            match *leaving {
+                Leaving::No => *leaving = Leaving::Interrupted,
+                Leaving::Interrupted => return (self.exit)(INTERRUPTED_EXIT),
+                Leaving::WindowClosed => return,
+            }
+        }
+        tracing::info!("closing: interrupted");
+        (self.close_window)();
+        let this = self.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("interrupted".to_owned())
+            .spawn(move || this.close_and_exit())
+        {
+            tracing::error!("closing did not start: {error}");
+            (self.exit)(INTERRUPTED_EXIT);
+        }
+    }
+
+    fn close_and_exit(&self) {
+        if !self.core.close_within(CLOSE_BUDGET) {
+            tracing::warn!("closing took longer than {} s; leaving now", CLOSE_BUDGET.as_secs());
+        }
+        (self.exit)(INTERRUPTED_EXIT);
+    }
+
+    /// False when an interrupt is already closing and will end the process itself.
+    fn window_closed(&self) -> bool {
+        let mut leaving = self.leaving.lock();
+        if *leaving == Leaving::Interrupted {
+            return false;
+        }
+        *leaving = Leaving::WindowClosed;
+        true
+    }
 }
 
 /// One bring-up's reading of the settings, the identity and the pairings.
@@ -1104,6 +1178,15 @@ pub(crate) struct AppCore {
     closed: Mutex<bool>,
     closing: Condvar,
     theme_watch: Mutex<Option<JoinHandle<()>>>,
+    shutdown: Mutex<Shutdown>,
+    shut: Condvar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shutdown {
+    Open,
+    Closing,
+    Closed,
 }
 
 impl AppCore {
@@ -1130,6 +1213,8 @@ impl AppCore {
             closed: Mutex::new(false),
             closing: Condvar::new(),
             theme_watch: Mutex::new(None),
+            shutdown: Mutex::new(Shutdown::Open),
+            shut: Condvar::new(),
         });
         let this = core.this.clone();
         core.connection.set_on_status(Arc::new(move |status| {
@@ -1419,21 +1504,27 @@ impl AppCore {
         }
     }
 
-    /// Closes on its own thread; false when that took longer than `budget`.
+    /// Closes once, on its own thread; every caller waits for that close, and gets false when it outlasted `budget`.
     pub(crate) fn close_within(&self, budget: Duration) -> bool {
-        let Some(core) = self.this.upgrade() else {
-            return true;
-        };
-        let (done_tx, done) = crossbeam_channel::bounded(1);
-        let spawned = std::thread::Builder::new().name("closing".to_owned()).spawn(move || {
-            core.close_in_steps();
-            let _ = done_tx.send(());
-        });
-        if let Err(error) = spawned {
-            tracing::error!("closing did not start: {error}");
-            return false;
+        let mut shutdown = self.shutdown.lock();
+        if *shutdown == Shutdown::Open {
+            let Some(core) = self.this.upgrade() else {
+                return true;
+            };
+            let spawned = std::thread::Builder::new().name("closing".to_owned()).spawn(move || {
+                core.close_in_steps();
+                *core.shutdown.lock() = Shutdown::Closed;
+                core.shut.notify_all();
+            });
+            if let Err(error) = spawned {
+                tracing::error!("closing did not start: {error}");
+                return false;
+            }
+            *shutdown = Shutdown::Closing;
         }
-        done.recv_timeout(budget).is_ok()
+        self.shut
+            .wait_while_for(&mut shutdown, |shutdown| *shutdown != Shutdown::Closed, budget);
+        *shutdown == Shutdown::Closed
     }
 }
 
@@ -2333,6 +2424,68 @@ mod tests {
         connection.link(None);
         assert_eq!(window.clears.load(Ordering::SeqCst), 1);
         assert!(core.close_within(CLOSE_BUDGET));
+    }
+
+    #[test]
+    fn closing_twice_runs_the_shutdown_once() {
+        let (core, connection, _window) = fake_core(NightMode::Phone, false);
+        let other = core.clone();
+        let racing = std::thread::spawn(move || other.close_within(CLOSE_BUDGET));
+        assert!(core.close_within(CLOSE_BUDGET));
+        assert!(racing.join().unwrap());
+        assert!(core.close_within(CLOSE_BUDGET));
+        assert_eq!(connection.calls(), ["start", "stop", "close"]);
+    }
+
+    fn fake_interrupts(core: &Arc<AppCore>) -> (Arc<Interrupts>, Arc<AtomicU64>, Receiver<i32>) {
+        let window_closes = Arc::new(AtomicU64::new(0));
+        let (exit_tx, exits) = crossbeam_channel::unbounded();
+        let closes = window_closes.clone();
+        let interrupts = Interrupts::new(
+            core.clone(),
+            Box::new(move || {
+                closes.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(move |code| exit_tx.send(code).unwrap()),
+        );
+        (interrupts, window_closes, exits)
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_bring_up_and_leaves_without_the_window_loop() {
+        let (core, connection, window) = fake_core(NightMode::Phone, false);
+        let (interrupts, window_closes, exits) = fake_interrupts(&core);
+        connection.status(LinkStatus::Joining { known_phone: true });
+        let start = Instant::now();
+        interrupts.interrupted();
+        assert_eq!(exits.recv_timeout(CLOSE_BUDGET), Ok(INTERRUPTED_EXIT));
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        assert_eq!(connection.calls(), ["start", "stop", "close"]);
+        assert_eq!(window_closes.load(Ordering::SeqCst), 1);
+        assert_eq!(window.title(), "cars · 800×480 · Not connected");
+        assert!(
+            !interrupts.window_closed(),
+            "the interrupt ends the process, not the window loop"
+        );
+    }
+
+    #[test]
+    fn a_second_interrupt_leaves_at_once_and_one_after_the_window_closed_is_left_to_it() {
+        let (core, _connection, _window) = fake_core(NightMode::Phone, false);
+        let (interrupts, _window_closes, exits) = fake_interrupts(&core);
+        interrupts.interrupted();
+        interrupts.interrupted();
+        assert_eq!(exits.recv_timeout(CLOSE_BUDGET), Ok(INTERRUPTED_EXIT));
+        assert_eq!(exits.recv_timeout(CLOSE_BUDGET), Ok(INTERRUPTED_EXIT));
+
+        let (core, connection, _window) = fake_core(NightMode::Phone, false);
+        let (interrupts, window_closes, exits) = fake_interrupts(&core);
+        assert!(interrupts.window_closed());
+        interrupts.interrupted();
+        assert_eq!(window_closes.load(Ordering::SeqCst), 0);
+        assert!(exits.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(core.close_within(CLOSE_BUDGET));
+        assert_eq!(connection.calls(), ["start", "stop", "close"]);
     }
 
     #[test]
