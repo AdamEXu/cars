@@ -18,6 +18,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const NCM_DATA_CLASSES: [&str; 2] = ["AppleUSBNCMData", "AppleUSBNCM11Data"];
 const AQM_CLASS: &str = "AppleUSBEthernetHostAQM";
 const RESTRICTED_MARKER: &str = "Restricted";
+const OBJECT_MARKER: &str = "+-o ";
+/// What getifaddrs reports as every AF_LINK address on recent macOS to callers without a private
+/// entitlement (ifconfig has one), so the real MAC comes from the I/O Registry instead.
+const MASKED_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0];
 
 type IoregSource = Box<dyn Fn() -> Result<String, UsbError> + Send + Sync>;
 type InterfaceSource = Box<dyn Fn() -> Vec<NicSnapshot> + Send + Sync>;
@@ -42,10 +46,10 @@ impl SystemNcmLookup for MacosNcmLookup {
         let timeout = Duration::from_millis(timeout_millis);
         loop {
             let output = (self.ioreg)()?;
-            let missing = match ncm_interface_name(&output, udid) {
+            let missing = match ncm_interface(&output, udid) {
                 None => format!("no NCM interface for iPhone {udid} in the I/O Registry"),
-                Some(name) => match resolve_interface(&name, &(self.interfaces)()) {
-                    Some(found) => {
+                Some(entry) => match resolve_interface(&entry, &(self.interfaces)()) {
+                    Ok(found) => {
                         tracing::debug!(
                             "iPhone {udid} NCM interface {} index {} address {}",
                             found.name,
@@ -54,12 +58,12 @@ impl SystemNcmLookup for MacosNcmLookup {
                         );
                         return Ok(found);
                     }
-                    None => format!("NCM interface {name} of iPhone {udid} has no link-local address or MAC yet"),
+                    Err(what) => format!("NCM interface {} of iPhone {udid} has {what} yet", entry.name),
                 },
             };
             let elapsed = started.elapsed();
             if elapsed >= timeout {
-                return Err(UsbError::TimedOut(format!("{missing} after {timeout_millis} ms")));
+                return Err(UsbError::TimedOut(missing));
             }
             std::thread::sleep(self.poll_interval.min(timeout - elapsed));
         }
@@ -85,7 +89,12 @@ fn system_interfaces() -> Vec<NicSnapshot> {
     crate::pc_network().interfaces().unwrap_or_default()
 }
 
-fn ncm_interface_name(ioreg: &str, udid: &str) -> Option<String> {
+struct NcmEntry {
+    name: String,
+    mac: Option<[u8; 6]>,
+}
+
+fn ncm_interface(ioreg: &str, udid: &str) -> Option<NcmEntry> {
     let wanted = normalize_serial(udid);
     if wanted.is_empty() {
         return None;
@@ -99,23 +108,52 @@ fn ncm_interface_name(ioreg: &str, udid: &str) -> Option<String> {
                 .find_map(|line| property(line, "USB Serial Number"))
                 .is_some_and(|serial| normalize_serial(serial) == wanted)
         })
-        .and_then(ncm_bsd_name)
+        .and_then(ncm_entry)
 }
 
-fn ncm_bsd_name(device_block: &str) -> Option<String> {
+fn ncm_entry(device_block: &str) -> Option<NcmEntry> {
     let mut in_ncm_data = false;
+    let mut ncm_mac = None;
+    let mut object_is_ncm_data = false;
+    let mut object_mac = None;
     for line in device_block.lines() {
-        if let Some(class) = property(line, "IOClass") {
+        if line.contains(OBJECT_MARKER) {
+            object_is_ncm_data = false;
+            object_mac = None;
+        } else if let Some(class) = property(line, "IOClass") {
             if class.contains(RESTRICTED_MARKER) || class == AQM_CLASS {
                 in_ncm_data = false;
+                ncm_mac = None;
             } else if NCM_DATA_CLASSES.contains(&class) {
                 in_ncm_data = true;
+                object_is_ncm_data = true;
+                ncm_mac = object_mac;
+            }
+        } else if let Some(value) = property(line, "IOMACAddress") {
+            object_mac = parse_io_data_mac(value);
+            if object_is_ncm_data {
+                ncm_mac = object_mac;
             }
         } else if in_ncm_data && let Some(name) = property(line, "BSD Name") {
-            return Some(name.to_string());
+            return Some(NcmEntry {
+                name: name.to_string(),
+                mac: ncm_mac,
+            });
         }
     }
     None
+}
+
+fn parse_io_data_mac(value: &str) -> Option<[u8; 6]> {
+    let hex = value.strip_prefix('<')?.strip_suffix('>')?;
+    if hex.len() != 12 || !hex.is_ascii() {
+        return None;
+    }
+    let mut mac = [0; 6];
+    for (byte, pair) in mac.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(mac)
 }
 
 fn property<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -137,11 +175,21 @@ fn normalize_serial(serial: &str) -> String {
         .collect()
 }
 
-fn resolve_interface(name: &str, interfaces: &[NicSnapshot]) -> Option<SystemNcmInterface> {
-    let nic = interfaces.iter().find(|nic| nic.name == name)?;
-    let host_mac = nic.mac?;
-    let host_address = nic.addresses.iter().find_map(link_local)?;
-    Some(SystemNcmInterface {
+fn resolve_interface(entry: &NcmEntry, interfaces: &[NicSnapshot]) -> Result<SystemNcmInterface, &'static str> {
+    let nic = interfaces
+        .iter()
+        .find(|nic| nic.name == entry.name)
+        .ok_or("no getifaddrs entry")?;
+    let host_mac = entry
+        .mac
+        .or(nic.mac.filter(|mac| *mac != MASKED_MAC))
+        .ok_or("no MAC address")?;
+    let host_address = nic
+        .addresses
+        .iter()
+        .find_map(link_local)
+        .ok_or("no IPv6 link-local address")?;
+    Ok(SystemNcmInterface {
         name: nic.name.clone(),
         scope_id: nic.index,
         host_address,
@@ -255,22 +303,58 @@ mod tests {
     }
 
     const MAC: [u8; 6] = [0x6a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f];
+    const OTHER_MAC: [u8; 6] = [0x46, 0x63, 0xb6, 0x4d, 0xf2, 0x16];
+
+    fn ncm_name(ioreg: &str, udid: &str) -> Option<String> {
+        ncm_interface(ioreg, udid).map(|entry| entry.name)
+    }
+
+    fn entry(name: &str, mac: Option<[u8; 6]>) -> NcmEntry {
+        NcmEntry { name: name.into(), mac }
+    }
+
+    const NCM11_MAC_BEFORE_CLASS: &str = r#"  +-o AppleUSBEthernetHostAQM  <class AppleUSBEthernetHostAQM, id 0x1004a0400, registered, matched, active, busy 0 (2 ms), retain 7>
+  | | {
+  | |   "IOMACAddress" = <4663b64df2e9>
+  | |   "IOClass" = "AppleUSBEthernetHostAQM"
+  | | }
+  | |
+  | +-o en8  <class IOEthernetInterface, id 0x1004a0410, registered, matched, active, busy 0 (2 ms), retain 9>
+  |     {
+  |       "BSD Name" = "en8"
+  |     }
+  |
+  +-o AppleUSBNCM11Control  <class AppleUSBNCM11Control, id 0x1004a0469, registered, matched, active, busy 0 (66 ms), retain 8>
+  |   | {
+  |   |   "IOClass" = "AppleUSBNCM11Control"
+  |   | }
+  |   |
+  |   +-o AppleUSBNCM11Data  <class AppleUSBNCM11Data, id 0x1004a0479, registered, matched, active, busy 0 (61 ms), retain 7>
+  |     | {
+  |     |   "InputSize" = 32764
+  |     |   "IOMACAddress" = <4663b64df216>
+  |     |   "idProduct" = 4776
+  |     |   "IOClass" = "AppleUSBNCM11Data"
+  |     | }
+  |     |
+  |     +-o en9  <class IOEthernetInterface, id 0x1004a047c, registered, matched, active, busy 0 (66 ms), retain 11>
+  |       | {
+  |       |   "BSD Name" = "en9"
+  |       | }
+"#;
 
     #[test]
     fn one_iphone() {
         let output = iphone("01100000", SERIAL_A, &ncm(5, "AppleUSBNCMData", "en7"));
-        assert_eq!(ncm_interface_name(&output, UDID_A).as_deref(), Some("en7"));
-        assert_eq!(ncm_interface_name(&output, SERIAL_A).as_deref(), Some("en7"));
-        assert_eq!(
-            ncm_interface_name(&output, &UDID_A.to_lowercase()).as_deref(),
-            Some("en7")
-        );
+        assert_eq!(ncm_name(&output, UDID_A).as_deref(), Some("en7"));
+        assert_eq!(ncm_name(&output, SERIAL_A).as_deref(), Some("en7"));
+        assert_eq!(ncm_name(&output, &UDID_A.to_lowercase()).as_deref(), Some("en7"));
     }
 
     #[test]
     fn ncm11_data_class() {
         let output = iphone("01100000", SERIAL_A, &ncm(5, "AppleUSBNCM11Data", "en12"));
-        assert_eq!(ncm_interface_name(&output, UDID_A).as_deref(), Some("en12"));
+        assert_eq!(ncm_name(&output, UDID_A).as_deref(), Some("en12"));
     }
 
     #[test]
@@ -280,17 +364,17 @@ mod tests {
             iphone("01100000", SERIAL_A, &ncm(5, "AppleUSBNCMData", "en7")),
             iphone("02200000", SERIAL_B, &ncm(5, "AppleUSBNCMData", "en9")),
         );
-        assert_eq!(ncm_interface_name(&output, UDID_A).as_deref(), Some("en7"));
-        assert_eq!(ncm_interface_name(&output, UDID_B).as_deref(), Some("en9"));
-        assert_eq!(ncm_interface_name(&output, "00008101-000000000000001E"), None);
-        assert_eq!(ncm_interface_name(&output, "-"), None);
+        assert_eq!(ncm_name(&output, UDID_A).as_deref(), Some("en7"));
+        assert_eq!(ncm_name(&output, UDID_B).as_deref(), Some("en9"));
+        assert_eq!(ncm_name(&output, "00008101-000000000000001E"), None);
+        assert_eq!(ncm_name(&output, "-"), None);
     }
 
     #[test]
     fn no_ncm_interface() {
         let output = iphone("01100000", SERIAL_A, "");
-        assert_eq!(ncm_interface_name(&output, UDID_A), None);
-        assert_eq!(ncm_interface_name("", UDID_A), None);
+        assert_eq!(ncm_name(&output, UDID_A), None);
+        assert_eq!(ncm_name("", UDID_A), None);
     }
 
     #[test]
@@ -301,16 +385,16 @@ mod tests {
             ncm(7, "AppleUSBNCMData", "en10")
         );
         let output = iphone("01100000", SERIAL_A, &interfaces);
-        assert_eq!(ncm_interface_name(&output, UDID_A).as_deref(), Some("en10"));
+        assert_eq!(ncm_name(&output, UDID_A).as_deref(), Some("en10"));
 
         let only_restricted = iphone("01100000", SERIAL_A, &ncm(5, "AppleUSBNCMRestrictedData", "en8"));
-        assert_eq!(ncm_interface_name(&only_restricted, UDID_A), None);
+        assert_eq!(ncm_name(&only_restricted, UDID_A), None);
     }
 
     #[test]
     fn aqm_resets_the_match() {
         let output = iphone("01100000", SERIAL_A, &ncm(5, "AppleUSBEthernetHostAQM", "en11"));
-        assert_eq!(ncm_interface_name(&output, UDID_A), None);
+        assert_eq!(ncm_name(&output, UDID_A), None);
     }
 
     #[test]
@@ -324,7 +408,7 @@ mod tests {
                 Some(MAC),
             ),
         ];
-        let found = resolve_interface("en7", &interfaces).unwrap();
+        let found = resolve_interface(&entry("en7", None), &interfaces).unwrap();
         assert_eq!(found.name, "en7");
         assert_eq!(found.scope_id, 23);
         assert_eq!(
@@ -335,10 +419,46 @@ mod tests {
     }
 
     #[test]
+    fn mac_comes_from_the_registry_not_getifaddrs() {
+        let ioreg = iphone("01100000", SERIAL_A, &ncm(5, "AppleUSBNCMData", "en7"));
+        let found = ncm_interface(&ioreg, UDID_A).unwrap();
+        assert_eq!(found.mac, Some(MAC));
+        let nics = [snapshot("en7", 23, &["fe80::2"], Some(MASKED_MAC))];
+        assert_eq!(resolve_interface(&found, &nics).unwrap().host_mac, MAC);
+    }
+
+    #[test]
+    fn registry_mac_listed_before_the_class() {
+        let ioreg = iphone("01100000", SERIAL_A, NCM11_MAC_BEFORE_CLASS);
+        let found = ncm_interface(&ioreg, UDID_A).unwrap();
+        assert_eq!(found.name, "en9");
+        assert_eq!(found.mac, Some(OTHER_MAC));
+    }
+
+    #[test]
+    fn parses_registry_mac_data() {
+        assert_eq!(parse_io_data_mac("<6a1b2c3d4e5f>"), Some(MAC));
+        assert_eq!(parse_io_data_mac("<6a1b2c3d4e>"), None);
+        assert_eq!(parse_io_data_mac("6a1b2c3d4e5f"), None);
+        assert_eq!(parse_io_data_mac("<6a1b2c3d4e5g>"), None);
+    }
+
+    #[test]
     fn unresolved_without_link_local_address_or_mac() {
-        assert!(resolve_interface("en7", &[snapshot("en7", 23, &["fd00::5"], Some(MAC))]).is_none());
-        assert!(resolve_interface("en7", &[snapshot("en7", 23, &["fe80::1"], None)]).is_none());
-        assert!(resolve_interface("en7", &[snapshot("en8", 24, &["fe80::1"], Some(MAC))]).is_none());
+        let no_link_local = resolve_interface(&entry("en7", None), &[snapshot("en7", 23, &["fd00::5"], Some(MAC))]);
+        assert_eq!(no_link_local.err(), Some("no IPv6 link-local address"));
+        let no_mac = resolve_interface(&entry("en7", None), &[snapshot("en7", 23, &["fe80::1"], None)]);
+        assert_eq!(no_mac.err(), Some("no MAC address"));
+        let masked = resolve_interface(
+            &entry("en7", None),
+            &[snapshot("en7", 23, &["fe80::1"], Some(MASKED_MAC))],
+        );
+        assert_eq!(masked.err(), Some("no MAC address"));
+        let absent = resolve_interface(
+            &entry("en7", Some(MAC)),
+            &[snapshot("en8", 24, &["fe80::1"], Some(MAC))],
+        );
+        assert!(absent.is_err());
     }
 
     #[test]
@@ -370,7 +490,7 @@ mod tests {
         };
         let error = lookup.find(UDID_A, 20).err().unwrap();
         assert!(matches!(error, UsbError::TimedOut(_)), "{error:?}");
-        assert!(error.to_string().contains("after 20 ms"), "{error}");
+        assert!(error.to_string().contains("no NCM interface"), "{error}");
     }
 
     #[test]
@@ -398,7 +518,7 @@ mod tests {
                 .to_string()
         });
         println!("udid: {udid}");
-        println!("ioreg interface: {:?}", ncm_interface_name(&output, &udid));
+        println!("ioreg interface: {:?}", ncm_name(&output, &udid));
         let found = open().find(&udid, 10_000);
         match &found {
             Ok(found) => println!(

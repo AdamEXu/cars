@@ -150,4 +150,13 @@ mod tests {
                 .any(|nic| nic.addresses.iter().any(|address| address.is_loopback()))
         );
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_lists_ipv6_link_local_addresses() {
+        let link_local: IpAddr = "fe80::1".parse().unwrap();
+        let nics = open().interfaces().unwrap();
+        let lo0 = nics.iter().find(|nic| nic.name == "lo0").unwrap();
+        assert!(lo0.addresses.contains(&link_local), "{lo0:?}");
+    }
 }
