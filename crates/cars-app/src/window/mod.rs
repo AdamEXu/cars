@@ -47,11 +47,13 @@ impl Default for WindowConfig {
 enum UserEvent {
     Wake,
     Title(String),
+    ToggleFullscreen,
     Close,
 }
 
 struct Shared {
     latest: Mutex<Option<VideoFrame>>,
+    shown: Mutex<Option<VideoFrame>>,
     clear: AtomicBool,
     wake_pending: AtomicBool,
     proxy: Mutex<EventLoopProxy<UserEvent>>,
@@ -81,6 +83,15 @@ impl WindowOutput {
         self.shared.send(UserEvent::Title(title.into()));
     }
 
+    pub fn toggle_fullscreen(&self) {
+        self.shared.send(UserEvent::ToggleFullscreen);
+    }
+
+    /// The picture the window draws now, as it last reached it; None while it shows the placeholder.
+    pub fn picture(&self) -> Option<VideoFrame> {
+        self.shared.shown.lock().clone()
+    }
+
     /// Closes the window; the event loop then returns.
     pub fn close(&self) {
         self.shared.send(UserEvent::Close);
@@ -89,6 +100,7 @@ impl WindowOutput {
     /// Drops the picture shown, back to the placeholder until the next frame.
     pub fn clear_picture(&self) {
         self.shared.latest.lock().take();
+        self.shared.shown.lock().take();
         self.shared.clear.store(true, Ordering::Release);
         self.shared.wake();
     }
@@ -158,6 +170,7 @@ pub fn run_window(
     event_loop.set_control_flow(ControlFlow::Wait);
     let shared = Arc::new(Shared {
         latest: Mutex::new(None),
+        shown: Mutex::new(None),
         clear: AtomicBool::new(false),
         wake_pending: AtomicBool::new(false),
         proxy: Mutex::new(event_loop.create_proxy()),
@@ -243,11 +256,15 @@ impl App {
         };
         if self.shared.clear.swap(false, Ordering::AcqRel) {
             renderer.clear_picture();
+            self.shared.shown.lock().take();
         }
         let fresh = self.shared.latest.lock().take();
         if let Some(frame) = fresh {
             match renderer.upload(&frame) {
-                Ok(()) => self.upload_failed = false,
+                Ok(()) => {
+                    self.upload_failed = false;
+                    *self.shared.shown.lock() = Some(frame);
+                }
                 Err(error) => {
                     if !self.upload_failed {
                         tracing::warn!("window dropped a frame: {error:#}");
@@ -307,6 +324,7 @@ impl ApplicationHandler<UserEvent> for App {
                     window.set_title(&title);
                 }
             }
+            UserEvent::ToggleFullscreen => self.toggle_fullscreen(),
             UserEvent::Close => event_loop.exit(),
         }
     }

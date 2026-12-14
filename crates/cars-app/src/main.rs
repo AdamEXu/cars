@@ -7,6 +7,7 @@ mod config;
 #[allow(dead_code)]
 mod input;
 mod logging;
+mod screenshot;
 mod stores;
 mod window;
 
