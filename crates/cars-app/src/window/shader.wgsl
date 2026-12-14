@@ -10,6 +10,9 @@ struct Params {
     srgb_target: u32,
     padding: vec2<u32>,
     color: vec4<f32>,
+    yuv_to_r: vec4<f32>,
+    yuv_to_g: vec4<f32>,
+    yuv_to_b: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -32,12 +35,9 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
-// BT.709, limited (studio) range: Y 16..235, Cb/Cr 16..240.
-fn bt709_limited(y: f32, u: f32, v: f32) -> vec3<f32> {
-    let luma = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    let cb = (u - 128.0 / 255.0) * (255.0 / 224.0);
-    let cr = (v - 128.0 / 255.0) * (255.0 / 224.0);
-    return vec3<f32>(luma + 1.5748 * cr, luma - 0.1873 * cb - 0.4681 * cr, luma + 1.8556 * cb);
+fn yuv_to_rgb(y: f32, u: f32, v: f32) -> vec3<f32> {
+    let yuv = vec4<f32>(y, u, v, 1.0);
+    return vec3<f32>(dot(params.yuv_to_r, yuv), dot(params.yuv_to_g, yuv), dot(params.yuv_to_b, yuv));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -54,10 +54,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var rgb: vec3<f32>;
     switch params.mode {
         case MODE_I420: {
-            rgb = bt709_limited(s0.r, s1.r, s2.r);
+            rgb = yuv_to_rgb(s0.r, s1.r, s2.r);
         }
         case MODE_NV12: {
-            rgb = bt709_limited(s0.r, s1.r, s1.g);
+            rgb = yuv_to_rgb(s0.r, s1.r, s1.g);
         }
         case MODE_RGBA: {
             rgb = s0.rgb;

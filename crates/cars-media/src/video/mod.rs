@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/media/VideoDecoder.kt).
 
+pub mod color;
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
 pub mod nal;
 pub mod openh264;
 pub mod screens;
+pub mod sps;
 
 use cars_airplay::VideoCodec;
+pub use color::{ColorMatrix, ColorRange, ColorSpace};
 
 use crate::MediaError;
 
@@ -26,6 +29,7 @@ pub struct VideoFrame {
     pub planes: Vec<Vec<u8>>,
     pub strides: Vec<usize>,
     pub sender_nanos: u64,
+    pub color: ColorSpace,
 }
 
 pub trait VideoDecoder: Send {

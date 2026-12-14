@@ -5,7 +5,8 @@ use cars_airplay::VideoCodec;
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 
-use super::{PixelFormat, VideoDecoder, VideoFrame};
+use super::sps::h264_video_signal;
+use super::{ColorSpace, PixelFormat, VideoDecoder, VideoFrame};
 use crate::MediaError;
 
 /// Software H.264 through the bundled OpenH264: Annex B in, tightly packed I420 out.
@@ -13,11 +14,23 @@ use crate::MediaError;
 pub struct Openh264Decoder {
     decoder: Option<Decoder>,
     parameter_sets: Vec<u8>,
+    color: ColorSpace,
 }
 
 impl Openh264Decoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn follow_color(&mut self, annex_b: &[u8]) {
+        let Some(signal) = h264_video_signal(annex_b) else {
+            return;
+        };
+        let color = signal.color_space();
+        if color != self.color {
+            tracing::info!("H264 video signal {signal:?}, drawn as {color:?}");
+        }
+        self.color = color;
     }
 
     fn fresh() -> Result<Decoder, MediaError> {
@@ -41,16 +54,19 @@ impl VideoDecoder for Openh264Decoder {
         }
         self.decoder = Some(decoder);
         self.parameter_sets = annex_b_parameter_sets.to_vec();
+        self.color = ColorSpace::default();
+        self.follow_color(annex_b_parameter_sets);
         Ok(())
     }
 
     fn decode(&mut self, annex_b: &[u8]) -> Result<Vec<VideoFrame>, MediaError> {
+        self.follow_color(annex_b);
         let decoder = match &mut self.decoder {
             Some(decoder) => decoder,
             empty => empty.insert(Self::fresh()?),
         };
         match decoder.decode(annex_b) {
-            Ok(Some(picture)) => Ok(vec![copy_i420(&picture)?]),
+            Ok(Some(picture)) => Ok(vec![copy_i420(&picture, self.color)?]),
             Ok(None) => Ok(Vec::new()),
             Err(error) => {
                 let failure = MediaError::Decode(format!("decode failed: {error}"));
@@ -65,7 +81,7 @@ impl VideoDecoder for Openh264Decoder {
     }
 }
 
-fn copy_i420(picture: &impl YUVSource) -> Result<VideoFrame, MediaError> {
+fn copy_i420(picture: &impl YUVSource, color: ColorSpace) -> Result<VideoFrame, MediaError> {
     let (width, height) = picture.dimensions();
     let (y_stride, u_stride, v_stride) = picture.strides();
     let chroma_width = width.div_ceil(2);
@@ -82,6 +98,7 @@ fn copy_i420(picture: &impl YUVSource) -> Result<VideoFrame, MediaError> {
         planes,
         strides: vec![width, chroma_width, chroma_width],
         sender_nanos: 0,
+        color,
     })
 }
 
@@ -120,6 +137,27 @@ mod tests {
             assert_eq!(frame.planes[1].len(), 160 * 120);
             assert_eq!(frame.planes[2].len(), 160 * 120);
         }
+    }
+
+    #[test]
+    fn frames_carry_the_color_their_sps_signals() {
+        let mut decoder = Openh264Decoder::new();
+        let units = annex_b_units(&read("h264/carplay-home.h264"));
+        let iphone = ColorSpace {
+            range: crate::ColorRange::Full,
+            matrix: crate::ColorMatrix::Bt601,
+        };
+        decoder.configure(VideoCodec::H264, &units[..2].concat()).unwrap();
+        assert_eq!(decoder.decode(&units[2]).unwrap()[0].color, iphone);
+
+        decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        assert_eq!(
+            decoder.decode(&avc_frame(0)).unwrap()[0].color,
+            ColorSpace::BT709_LIMITED
+        );
+
+        decoder.configure(VideoCodec::H264, &[]).unwrap();
+        assert_eq!(decoder.decode(&units[..3].concat()).unwrap()[0].color, iphone);
     }
 
     #[test]

@@ -543,7 +543,7 @@ mod tests {
     use std::time::Instant;
 
     use super::super::nal::fixtures::*;
-    use super::super::{PixelFormat, VideoFrame};
+    use super::super::{ColorSpace, PixelFormat, VideoFrame};
     use super::*;
 
     #[derive(Default)]
@@ -599,6 +599,7 @@ mod tests {
                 planes: vec![vec![0; 4], vec![0], vec![0]],
                 strides: vec![2, 1, 1],
                 sender_nanos: 0,
+                color: ColorSpace::default(),
             }])
         }
     }
