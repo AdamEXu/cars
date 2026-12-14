@@ -636,11 +636,10 @@ impl OutEndpoint {
             ));
         }
         if completion.actual_len != data.len() {
-            return Err(UsbError::Protocol(format!(
-                "USB write to endpoint 0x{address:02x} transferred {} of {} bytes",
-                completion.actual_len,
-                data.len()
-            )));
+            return Err(UsbError::ShortWrite {
+                transferred: completion.actual_len,
+                total: data.len(),
+            });
         }
         Ok(())
     }

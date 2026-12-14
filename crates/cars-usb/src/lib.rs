@@ -33,6 +33,8 @@ pub enum UsbError {
     TimedOut(String),
     #[error("{0}")]
     Protocol(String),
+    #[error("USB write transferred {transferred} of {total} bytes")]
+    ShortWrite { transferred: usize, total: usize },
     #[error("{0}")]
     Unsupported(String),
     #[error(transparent)]
