@@ -56,6 +56,7 @@ pub struct CarPlayMediaSink {
     /// Each screen's codec, which tells how to read its configuration (avcC or hvcC).
     codecs: Mutex<HashMap<ScreenKind, VideoCodec>>,
     on_ducked: Mutex<DuckListener>,
+    main_screen_dump: Option<Mutex<std::fs::File>>,
 }
 
 impl CarPlayMediaSink {
@@ -92,6 +93,7 @@ impl CarPlayMediaSink {
             microphones: Mutex::new(HashMap::new()),
             codecs: Mutex::new(HashMap::new()),
             on_ducked: Mutex::new(Arc::new(|_| {})),
+            main_screen_dump: open_main_screen_dump(),
         }
     }
 
@@ -141,6 +143,18 @@ impl CarPlayMediaSink {
         self.audio.fade_out();
     }
 
+    fn dump(&self, screen: ScreenKind, annex_b: &[u8]) {
+        if screen != ScreenKind::Main {
+            return;
+        }
+        if let Some(file) = &self.main_screen_dump {
+            use std::io::Write;
+            if let Err(error) = file.lock().write_all(annex_b) {
+                (self.log)(&format!("video dump: {error}"));
+            }
+        }
+    }
+
     fn stops_of(&self, stream: &VoiceStream) -> u64 {
         self.stops.lock().get(stream).copied().unwrap_or(0)
     }
@@ -172,13 +186,15 @@ impl MediaSink for CarPlayMediaSink {
             return;
         };
         let codec = self.codecs.lock().get(&screen).copied().unwrap_or(VideoCodec::H264);
-        self.screens
-            .configure(screen, &annex_b_parameter_sets(codec_data, codec));
+        let parameter_sets = annex_b_parameter_sets(codec_data, codec);
+        self.dump(screen, &parameter_sets);
+        self.screens.configure(screen, &parameter_sets);
     }
 
     // CarPlayMediaEngine hands the frames over as Annex B already.
     fn on_video_frame(&self, stream_type: i32, annex_b: Vec<u8>, sender_nanos: u64, _arrival_nanos: u64) {
         if let Some(screen) = screen(stream_type) {
+            self.dump(screen, &annex_b);
             self.screens.decode(screen, annex_b, sender_nanos);
         }
     }
@@ -318,6 +334,19 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         text.clone()
     } else {
         "panic".to_owned()
+    }
+}
+
+/// CARS_DUMP_H264 names a file that receives the main screen's Annex B elementary stream exactly as it is handed to
+/// the decoder, parameter sets included, for offline checks with ffprobe or ffmpeg.
+fn open_main_screen_dump() -> Option<Mutex<std::fs::File>> {
+    let path = std::env::var_os("CARS_DUMP_H264")?;
+    match std::fs::File::create(&path) {
+        Ok(file) => Some(Mutex::new(file)),
+        Err(error) => {
+            tracing::warn!("cannot create the video dump {}: {error}", path.to_string_lossy());
+            None
+        }
     }
 }
 
