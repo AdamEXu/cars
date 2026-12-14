@@ -149,6 +149,9 @@ pub trait PairRecordSource: Send + Sync {
     fn can_pair(&self) -> bool;
 }
 
+/// The pair records of the iPhone with a UDID, or of one that gave none.
+pub type PairRecordsFor = dyn Fn(Option<&str>) -> Result<Arc<dyn PairRecordSource>, UsbError> + Send + Sync;
+
 /// Ethernet frames over NCM (NcmUsbBridge implements it).
 pub trait EthernetLink: Send + Sync {
     fn host_mac(&self) -> Option<[u8; 6]>;

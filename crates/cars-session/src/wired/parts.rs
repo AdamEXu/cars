@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/orchestration/CarPlayController.kt).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use cars_airplay::{AirPlayMediaHandler, CarPlayMediaEngine, MediaSink};
@@ -10,11 +9,12 @@ use cars_iap2::{
     CsmSession, Iap2MfiAuthenticationClient, Iap2WiredControlClient, Iap2WiredControlResult, WiredControlArgs,
 };
 use cars_mfi::MfiAuthenticator;
-use cars_usb::direct::{DirectAttachOptions, attach_direct_with};
+use cars_usb::direct::{DirectAttachOptions, attach_direct_using};
 use cars_usb::lockdown::carkit::{TlsConnect, default_tls_connect};
 use cars_usb::system::{NCM_APPEAR_TIMEOUT_MILLIS, attach_system_within};
 use cars_usb::{
-    DeviceConnector, LockdownPairRecord, LockdownPairingClient, SystemNcmLookup, UsbHost, UsbmuxdAddr, WiredAttachment,
+    DeviceConnector, LockdownPairRecord, LockdownPairingClient, PairRecordsFor, SystemNcmLookup, UsbHost, UsbmuxdAddr,
+    WiredAttachment,
 };
 
 use crate::SessionError;
@@ -71,25 +71,30 @@ pub trait WiredParts: Send + Sync {
 /// The DirectUsb strategy: this process switches the iPhone to CarPlay and runs USBMUX and NCM itself.
 pub struct DirectUsbParts {
     host: Arc<dyn UsbHost>,
-    store_dir: PathBuf,
+    pair_records: Arc<PairRecordsFor>,
     mfi: Option<Arc<dyn MfiAuthenticator>>,
     options: DirectAttachOptions,
 }
 
 impl DirectUsbParts {
-    pub fn new(host: Arc<dyn UsbHost>, store_dir: PathBuf, mfi: Option<Arc<dyn MfiAuthenticator>>) -> Self {
-        Self::with_options(host, store_dir, mfi, DirectAttachOptions::default())
+    /// Each iPhone's Lockdown pair record is kept in the source `pair_records` gives for its UDID.
+    pub fn new(
+        host: Arc<dyn UsbHost>,
+        pair_records: Arc<PairRecordsFor>,
+        mfi: Option<Arc<dyn MfiAuthenticator>>,
+    ) -> Self {
+        Self::with_options(host, pair_records, mfi, DirectAttachOptions::default())
     }
 
     pub fn with_options(
         host: Arc<dyn UsbHost>,
-        store_dir: PathBuf,
+        pair_records: Arc<PairRecordsFor>,
         mfi: Option<Arc<dyn MfiAuthenticator>>,
         options: DirectAttachOptions,
     ) -> Self {
         Self {
             host,
-            store_dir,
+            pair_records,
             mfi,
             options,
         }
@@ -110,9 +115,9 @@ impl WiredParts for DirectUsbParts {
         on_progress: &Diag,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<WiredAttachment, SessionError> {
-        Ok(attach_direct_with(
+        Ok(attach_direct_using(
             self.host.clone(),
-            &self.store_dir,
+            self.pair_records.as_ref(),
             self.options.clone(),
             on_progress.clone(),
             is_cancelled,

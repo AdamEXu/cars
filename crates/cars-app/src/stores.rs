@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cars_airplay::{AirPlayIdentity, PairingStore};
 use cars_core::bytes::{from_hex, to_hex_string};
 use cars_crypto::{OsRandom, RandomSource, ed25519_generate};
-use cars_usb::{LockdownPairRecord, PairRecordSource, UsbError};
+use cars_session::wired::bootstrap::HostIds;
+use cars_usb::{LockdownPairRecord, PairRecordSource, PairRecordsFor, UsbError};
 use toml::{Table, Value};
 
 pub(crate) const IDENTITY_FILE: &str = "identity.toml";
@@ -201,13 +202,6 @@ fn load_identity_with(dir: &Path, rng: &dyn RandomSource) -> Result<AirPlayIdent
     Ok(identity)
 }
 
-/// The host's Lockdown identity: one host id and system BUID for every iPhone this computer pairs with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostIds {
-    pub(crate) host_id: String,
-    pub(crate) system_buid: String,
-}
-
 const HOST_REMEDY: &str = "Delete it to make a new one; every iPhone then asks to trust this computer again";
 
 pub(crate) fn load_host_ids(dir: &Path) -> Result<HostIds, StoreError> {
@@ -354,6 +348,16 @@ pub(crate) fn load_pairings(config_dir: &Path) -> io::Result<Arc<PairingStore>> 
     Ok(Arc::new(store))
 }
 
+/// Each wired iPhone's Lockdown pair record in `lockdown/`, keyed by its UDID; an iPhone that gives none shares one.
+pub(crate) fn pair_records(config_dir: &Path) -> Arc<PairRecordsFor> {
+    let config_dir = config_dir.to_owned();
+    Arc::new(move |udid: Option<&str>| {
+        let file = PairRecordFile::for_udid(&config_dir, udid.unwrap_or(UNKNOWN_IPHONE))?;
+        Ok(Arc::new(file) as Arc<dyn PairRecordSource>)
+    })
+}
+
+const UNKNOWN_IPHONE: &str = "iphone";
 const PAIR_RECORD_REMEDY: &str = "Delete it to pair the iPhone again";
 const PAIR_RECORD_FIELDS: [&str; 6] = [
     "device_public_key",
@@ -771,6 +775,24 @@ pub(crate) mod tests {
         assert_eq!(second.load().unwrap(), None);
         assert!(PairRecordFile::for_udid(dir.path(), "../escape").is_err());
         assert!(PairRecordFile::for_udid(dir.path(), "").is_err());
+    }
+
+    #[test]
+    fn wired_pair_records_are_the_udids_files() {
+        let dir = TempDir::new();
+        let records = pair_records(dir.path());
+        records(Some("AAAA")).unwrap().save(&record("FIRST")).unwrap();
+        records(None).unwrap().save(&record("UNKNOWN")).unwrap();
+        let lockdown = dir.path().join(LOCKDOWN_DIR);
+        assert_eq!(
+            files_in(&lockdown),
+            vec![lockdown.join("AAAA.toml"), lockdown.join("iphone.toml")]
+        );
+        assert_eq!(
+            PairRecordFile::for_udid(dir.path(), "AAAA").unwrap().load().unwrap(),
+            Some(record("FIRST"))
+        );
+        assert!(records(Some("../escape")).is_err());
     }
 
     #[test]

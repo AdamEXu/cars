@@ -19,8 +19,8 @@ use cars_core::time::nano_time;
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_crypto::OsRandom;
 use cars_iap2::{
-    CsmSession, Iap2IdentificationConfig, Iap2Session, Iap2WiredCarPlayEndpoint, Iap2WiredControlClient,
-    Iap2WiredControlTerminal, StartAgain, WiredControlArgs,
+    CsmSession, Iap2Session, Iap2WiredCarPlayEndpoint, Iap2WiredControlClient, Iap2WiredControlTerminal, StartAgain,
+    WiredControlArgs,
 };
 use cars_mfi::MfiAuthenticator;
 use cars_plist::Dict;
@@ -61,10 +61,11 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const NO_SYSTEM_PAIR_RECORD: &str = "The system usbmuxd has no pair record for this iPhone, and cars cannot pair \
      through it: unlock the iPhone, trust this computer, then reconnect it";
 
-/// The values the wired link identifies with, under `name` and keyed to the host MAC of the USB network.
-pub fn wired_identification(name: &str, host_mac: &[u8; 6]) -> Iap2IdentificationConfig {
-    let serial: String = host_mac.iter().map(|byte| format!("{byte:02X}")).collect();
-    Iap2IdentificationConfig::new(name, "cars", "cars", &format!("CARS-{serial}"), "0.1.0", "1.0", 3)
+/// The host's Lockdown identity: the host id and system BUID it pairs every iPhone under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostIds {
+    pub host_id: String,
+    pub system_buid: String,
 }
 
 /// Which Lockdown rejection of a saved pair record calls for a new pairing, if `error` is one.
@@ -197,8 +198,7 @@ pub struct WiredBootstrap {
     listener: Arc<dyn AirPlaySessionListener>,
     retry_millis: u64,
     parts: Arc<dyn WiredParts>,
-    host_id: String,
-    system_buid: String,
+    host_ids: HostIds,
     on_status: RwLock<StatusListener>,
     on_link: RwLock<LinkListener>,
     links: Arc<CarPlayLinks>,
@@ -219,6 +219,7 @@ impl WiredBootstrap {
         listener: Arc<dyn AirPlaySessionListener>,
         retry_millis: u64,
         parts: Arc<dyn WiredParts>,
+        host_ids: HostIds,
         keyframes: Keyframes,
     ) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| Self {
@@ -228,6 +229,7 @@ impl WiredBootstrap {
             listener,
             retry_millis,
             parts,
+            host_ids,
             links: Arc::new(CarPlayLinks::new(keyframes, {
                 let reporter = this.clone();
                 Arc::new(move |link| {
@@ -237,8 +239,6 @@ impl WiredBootstrap {
                     }
                 })
             })),
-            host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
-            system_buid: uuid::Uuid::new_v4().to_string().to_uppercase(),
             on_status: RwLock::new(Arc::new(|_| {})),
             on_link: RwLock::new(Arc::new(|_| {})),
             state: ReentrantMutex::new(RefCell::new(State::default())),
@@ -380,8 +380,8 @@ impl WiredBootstrap {
         let record = self.parts.pair(
             connector.clone(),
             LOCKDOWN_LABEL,
-            &self.host_id,
-            &self.system_buid,
+            &self.host_ids.host_id,
+            &self.host_ids.system_buid,
             PAIR_TIMEOUT_MILLIS,
             &move || pairing.is_closed(),
         )?;
@@ -520,7 +520,8 @@ impl WiredBootstrap {
         let terminating = watchdog.clone();
         stack.own(Arc::new(CloseWith(move || terminating.terminate())))?;
 
-        let identification = wired_identification(&self.config.device_name, &link.host_mac);
+        let identification =
+            CarPlayConfig::identification(&self.config.device_name, &mac_string(&link.host_mac).to_uppercase());
         self.log(&format!(
             "wired iAP2 runtime control starting location={} vehicleStatus={}",
             identification.location_information_enabled, identification.vehicle_status_enabled

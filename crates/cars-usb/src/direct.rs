@@ -102,6 +102,20 @@ pub fn attach_direct_with(
     diag: Diag,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<WiredAttachment, UsbError> {
+    let pair_records = |udid: Option<&str>| {
+        DirectPairRecords::new(store_dir, udid).map(|records| Arc::new(records) as Arc<dyn PairRecordSource>)
+    };
+    attach_direct_using(host, &pair_records, options, diag, is_cancelled)
+}
+
+/// [`attach_direct_with`] that keeps each iPhone's Lockdown pair record in the source `pair_records` gives for it.
+pub fn attach_direct_using(
+    host: Arc<dyn UsbHost>,
+    pair_records: &dyn Fn(Option<&str>) -> Result<Arc<dyn PairRecordSource>, UsbError>,
+    options: DirectAttachOptions,
+    diag: Diag,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<WiredAttachment, UsbError> {
     check_cancelled(is_cancelled)?;
     let iphone_host = IphoneUsbHost::new(host, IphoneUsbMatcher::apple_vendor(), diag.clone())
         .with_session_memory(options.session_memory.clone());
@@ -116,7 +130,7 @@ pub fn attach_direct_with(
         net: None,
         closed: AtomicBool::new(false),
     };
-    match open_data_paths(&mut parts, &device, store_dir, &diag, is_cancelled) {
+    match open_data_paths(&mut parts, &device, pair_records, &diag, is_cancelled) {
         Ok(opened) => {
             let sessions = Arc::new(DirectSessionRecorder {
                 memory: options.session_memory,
@@ -213,12 +227,12 @@ impl OpenedDataPaths {
 fn open_data_paths(
     parts: &mut DirectAttachmentParts,
     device: &IphoneCarPlayDevice,
-    store_dir: &Path,
+    pair_records: &dyn Fn(Option<&str>) -> Result<Arc<dyn PairRecordSource>, UsbError>,
     diag: &Diag,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<OpenedDataPaths, UsbError> {
     let udid = device.serial.as_deref().map(udid_from_serial);
-    let pair_records = Arc::new(DirectPairRecords::new(store_dir, udid.as_deref())?);
+    let pair_records = pair_records(udid.as_deref())?;
 
     check_cancelled(is_cancelled)?;
     let ncm = open_ncm(device, diag)?;
@@ -1557,6 +1571,51 @@ mod tests {
         attachment.link.closer.close();
         fake.assert_everything_released();
         fake.assert_quiet();
+    }
+
+    #[test]
+    fn injected_pair_records_are_asked_for_by_udid() {
+        let fake = FakeIphone::new(Scenario::Normal);
+        let store = TempDir::new();
+        let memory = Arc::new(WiredSessionMemory::new());
+        let asked = Mutex::new(Vec::new());
+        let pair_records = |udid: Option<&str>| {
+            asked.lock().push(udid.map(str::to_owned));
+            DirectPairRecords::new(store.path(), Some("injected"))
+                .map(|records| Arc::new(records) as Arc<dyn PairRecordSource>)
+        };
+
+        let attachment = attach_direct_using(fake.host(), &pair_records, options(10_000, &memory), no_diag(), &|| {
+            false
+        })
+        .unwrap();
+
+        assert_eq!(*asked.lock(), [Some(UDID.to_owned())]);
+        attachment
+            .pair_records
+            .save(crate::lockdown::plist_channel::scripted::pair_record())
+            .unwrap();
+        assert!(store.path().join("injected.pairrecord").exists());
+        attachment.link.closer.close();
+        fake.assert_everything_released();
+    }
+
+    #[test]
+    fn a_failing_pair_record_source_releases_the_iphone() {
+        let fake = FakeIphone::new(Scenario::Normal);
+        let memory = Arc::new(WiredSessionMemory::new());
+        let pair_records = |_: Option<&str>| -> Result<Arc<dyn PairRecordSource>, UsbError> {
+            Err(UsbError::InvalidArgument("no records".to_string()))
+        };
+
+        let error = attach_direct_using(fake.host(), &pair_records, options(10_000, &memory), no_diag(), &|| {
+            false
+        })
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, UsbError::InvalidArgument(_)), "{error}");
+        fake.assert_everything_released();
     }
 
     #[test]

@@ -692,6 +692,13 @@ fn session_config() -> SessionConfig {
     }
 }
 
+fn host_ids() -> HostIds {
+    HostIds {
+        host_id: "PERSISTED-HOST".into(),
+        system_buid: "PERSISTED-BUID".into(),
+    }
+}
+
 struct Harness {
     bootstrap: Arc<WiredBootstrap>,
     parts: Arc<FakeParts>,
@@ -709,6 +716,7 @@ impl Harness {
             Arc::new(Listener(events.clone())),
             retry_millis,
             parts.clone(),
+            host_ids(),
             Arc::new(|_| {}),
         );
         let statuses = events.clone();
@@ -847,8 +855,8 @@ fn a_new_record_is_paired_and_saved_when_none_is_stored() {
     assert_eq!(harness.parts.records.saves.load(Ordering::SeqCst), 1);
     assert!(harness.events.logged("wired created a new Lockdown pair record"));
     let saved = harness.parts.records.record.lock().clone().unwrap();
-    assert_eq!(saved.host_id(), harness.bootstrap.host_id);
-    assert_eq!(saved.system_buid(), harness.bootstrap.system_buid);
+    assert_eq!(saved.host_id(), "PERSISTED-HOST");
+    assert_eq!(saved.system_buid(), "PERSISTED-BUID");
     harness.stop_and_check_released();
 }
 
@@ -864,7 +872,7 @@ fn a_rejected_saved_pair_record_leads_to_exactly_one_re_pair() {
     assert_eq!(harness.parts.records.saves.load(Ordering::SeqCst), 1);
     assert_eq!(
         *harness.parts.script.start_sessions.lock(),
-        vec!["OLD-HOST".to_owned(), harness.bootstrap.host_id.clone()]
+        vec!["OLD-HOST".to_owned(), "PERSISTED-HOST".to_owned()]
     );
     assert!(
         harness
@@ -1047,18 +1055,6 @@ fn rejected_pair_record_error_reads_the_lockdown_error_codes() {
     assert_eq!(rejected_pair_record_error(&other), None);
     let wrapped = SessionError::Usb(host);
     assert_eq!(rejected_pair_record_error(&wrapped), Some("InvalidHostID"));
-}
-
-#[test]
-fn wired_identification_is_keyed_to_the_host_mac() {
-    let identification = wired_identification("Test Car", &HOST_MAC);
-    assert_eq!(identification.name, "Test Car");
-    assert_eq!(identification.model_identifier, "cars");
-    assert_eq!(identification.manufacturer, "cars");
-    assert_eq!(identification.serial_number, "CARS-020000000002");
-    assert_eq!(identification.car_play_usb_interface_number, 3);
-    assert!(identification.wireless.is_none());
-    identification.validate().unwrap();
 }
 
 struct FakeEthernet {

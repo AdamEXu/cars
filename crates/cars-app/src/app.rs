@@ -22,6 +22,7 @@ use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticationClient, MfiAuthenticator};
 use cars_session::data::feed::NoPhoneDataTap;
 use cars_session::phone::{Dock, Insets, TouchMode};
+use cars_session::wired::bootstrap::HostIds;
 use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
 use cars_session::wireless::bootstrap::WirelessCarPlay;
 use cars_session::wireless::parts::DesktopParts;
@@ -447,7 +448,8 @@ impl TransportPlan {
     ) -> anyhow::Result<Arc<dyn PhoneConnection>> {
         let wired = || -> anyhow::Result<Arc<dyn PhoneConnection>> {
             let parts = wired_parts(mfi, usb, config_dir)?;
-            Ok(wired_connection(session, sink, listener, parts))
+            let host_ids = stores::load_host_ids(config_dir)?;
+            Ok(wired_connection(session, sink, listener, parts, host_ids))
         };
         let wireless = || wireless_connection(session, sink, listener, mfi);
         Ok(match self {
@@ -482,7 +484,7 @@ fn wired_parts(
         .ok_or_else(|| anyhow::anyhow!("wired CarPlay needs USB"))?;
     Ok(Arc::new(DirectUsbParts::new(
         host,
-        config_dir.join(stores::LOCKDOWN_DIR),
+        stores::pair_records(config_dir),
         Some(mfi.clone()),
     )))
 }
@@ -501,6 +503,7 @@ fn wired_connection(
     sink: &Arc<CarPlayMediaSink>,
     listener: &Arc<dyn AirPlaySessionListener>,
     parts: Arc<dyn WiredParts>,
+    host_ids: HostIds,
 ) -> Arc<dyn PhoneConnection> {
     WiredBootstrap::new(
         session.clone(),
@@ -508,6 +511,7 @@ fn wired_connection(
         listener.clone(),
         cars_session::wired::bootstrap::RETRY_DELAY_MILLIS,
         parts,
+        host_ids,
         keyframes(sink),
     )
 }
