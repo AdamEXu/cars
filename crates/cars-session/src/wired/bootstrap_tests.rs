@@ -17,8 +17,8 @@ use cars_core::testing::duplex_pair;
 use cars_core::{Closeable, Diag, DuplexStream, NO_TIMEOUT_MILLIS};
 use cars_crypto::OsRandom;
 use cars_iap2::{
-    CsmSession, Iap2WiredCarPlayEndpoint, Iap2WiredControlResult, Iap2WiredControlStage, Iap2WiredControlTerminal,
-    StartAgain, WiredControlArgs,
+    CsmSession, Iap2Session, Iap2WiredCarPlayEndpoint, Iap2WiredControlResult, Iap2WiredControlStage,
+    Iap2WiredControlTerminal, StartAgain, WiredControlArgs,
 };
 use cars_mfi::{MfiAuthenticator, MfiError};
 use cars_testkit::fake_phone::FakePhone;
@@ -446,6 +446,8 @@ struct FakeParts {
     endpoints: Mutex<Vec<Iap2WiredCarPlayEndpoint>>,
     available_currents: Mutex<Vec<u16>>,
     start_again: Mutex<Option<Arc<dyn Fn() -> StartAgain + Send + Sync>>>,
+    on_artwork: Mutex<Option<ArtworkSink>>,
+    on_incoming: Mutex<Option<Arc<dyn Fn(&Iap2Frame) + Send + Sync>>>,
 }
 
 impl FakeParts {
@@ -469,7 +471,21 @@ impl FakeParts {
             endpoints: Mutex::new(Vec::new()),
             available_currents: Mutex::new(Vec::new()),
             start_again: Mutex::new(None),
+            on_artwork: Mutex::new(None),
+            on_incoming: Mutex::new(None),
         })
+    }
+
+    fn send_phone_data(&self) {
+        if let Some(on_incoming) = self.on_incoming.lock().clone() {
+            on_incoming(&Iap2Frame::new(POWER_UPDATE, Vec::new()).unwrap());
+        }
+        if let Some(on_artwork) = self.on_artwork.lock().clone() {
+            on_artwork(Iap2ArtworkTransfer {
+                id: ARTWORK_ID,
+                bytes: vec![1, 2, 3],
+            });
+        }
     }
 
     fn saved() -> Arc<Self> {
@@ -584,6 +600,11 @@ impl WiredParts for FakeParts {
         )?)
     }
 
+    fn iap2(&self, carkit: Arc<dyn DuplexStream>, on_trace: Diag, on_artwork: ArtworkSink) -> Arc<dyn CsmSession> {
+        *self.on_artwork.lock() = Some(on_artwork.clone());
+        Iap2Session::open(carkit, "wired", on_trace, on_artwork)
+    }
+
     fn control(
         &self,
         session: Arc<dyn CsmSession>,
@@ -606,6 +627,8 @@ impl WiredParts for FakeParts {
         progress("iap2 rx=0x4300 carplay-availability");
         progress("iap2 tx=0x4301 carplay-start-session");
         progress(START_SESSION_AGAIN_PROGRESS);
+        *self.on_incoming.lock() = Some(args.on_incoming.clone());
+        self.send_phone_data();
         self.reached.lock().push(Stage::StartSent);
         while !session.is_closed() {
             thread::sleep(Duration::from_millis(5));
@@ -699,10 +722,35 @@ fn host_ids() -> HostIds {
     }
 }
 
+const POWER_UPDATE: u16 = 0xae01;
+const ARTWORK_ID: u8 = 0x81;
+
+#[derive(Default)]
+struct RecordingTap {
+    frames: Mutex<Vec<(DataLink, u16)>>,
+    artwork: Mutex<Vec<(DataLink, u8, Vec<u8>)>>,
+    ends: AtomicUsize,
+}
+
+impl PhoneDataTap for RecordingTap {
+    fn on_frame(&self, link: DataLink, frame: &Iap2Frame) {
+        self.frames.lock().push((link, frame.message_id()));
+    }
+
+    fn on_artwork(&self, link: DataLink, transfer: &Iap2ArtworkTransfer) {
+        self.artwork.lock().push((link, transfer.id, transfer.bytes.clone()));
+    }
+
+    fn on_session_ended(&self) {
+        self.ends.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 struct Harness {
     bootstrap: Arc<WiredBootstrap>,
     parts: Arc<FakeParts>,
     events: Arc<Events>,
+    tap: Arc<RecordingTap>,
     config: SessionConfig,
 }
 
@@ -710,10 +758,12 @@ impl Harness {
     fn new(parts: Arc<FakeParts>, retry_millis: u64) -> Self {
         let events = Arc::new(Events::default());
         let config = session_config();
+        let tap = Arc::new(RecordingTap::default());
         let bootstrap = WiredBootstrap::new(
             config.clone(),
             Arc::new(NoSink),
             Arc::new(Listener(events.clone())),
+            tap.clone(),
             retry_millis,
             parts.clone(),
             host_ids(),
@@ -727,6 +777,7 @@ impl Harness {
             bootstrap,
             parts,
             events,
+            tap,
             config,
         }
     }
@@ -755,6 +806,25 @@ impl Harness {
             self.parts.everything_released()
         });
     }
+}
+
+#[test]
+fn iap2_data_and_artwork_reach_the_data_tap_until_the_stack_closes() {
+    let harness = Harness::new(FakeParts::saved(), 60_000);
+    harness.bootstrap.start();
+    wait_until("carplay-start-session", || harness.parts.reached(Stage::StartSent));
+
+    assert_eq!(*harness.tap.frames.lock(), vec![(DataLink::Usb, POWER_UPDATE)]);
+    assert_eq!(
+        *harness.tap.artwork.lock(),
+        vec![(DataLink::Usb, ARTWORK_ID, vec![1, 2, 3])]
+    );
+
+    harness.stop_and_check_released();
+    assert_eq!(harness.tap.ends.load(Ordering::SeqCst), 1);
+    harness.parts.send_phone_data();
+    assert_eq!(harness.tap.frames.lock().len(), 1);
+    assert_eq!(harness.tap.artwork.lock().len(), 1);
 }
 
 #[test]
