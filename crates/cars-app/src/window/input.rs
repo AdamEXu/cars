@@ -10,6 +10,8 @@ const PIXELS_PER_WHEEL_STEP: f64 = 40.0;
 const SCROLL_LINE_SHARE: f64 = 0.1;
 const SCROLL_SLOP_SHARE: f64 = 0.04;
 pub const SCROLL_IDLE: Duration = Duration::from_millis(120);
+const SCROLL_GLIDE: Duration = Duration::from_millis(150);
+const SCROLL_FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
@@ -192,8 +194,10 @@ pub enum ScrollDelta {
 }
 
 /// Scrolls the picture as a finger would: a drag that presses where the pointer is once the scroll has gone
-/// past a tap's reach, follows every delta, and lifts after `SCROLL_IDLE` without one or at the picture's edge.
-/// A line moves a tenth of the picture's height, about a row of a CarPlay list.
+/// past a tap's reach, follows the deltas, and lifts after `SCROLL_IDLE` without one or at the picture's edge.
+/// A line moves a tenth of the picture's height, about a row of a CarPlay list. Pixels move the finger at once,
+/// as a trackpad already sends them a frame apart; a line glides over `SCROLL_GLIDE` in `SCROLL_FRAME` steps and
+/// slows to a stop, because iOS flings a list as fast as the last moves before the lift.
 #[derive(Debug, Default)]
 pub struct ScrollDrag {
     invert: bool,
@@ -205,7 +209,29 @@ struct Drag {
     start: (f64, f64),
     at: (f64, f64),
     pressed: bool,
+    glide: Option<Glide>,
     last: Instant,
+}
+
+#[derive(Debug)]
+struct Glide {
+    from: (f64, f64),
+    to: (f64, f64),
+    began: Instant,
+    next: Instant,
+    past_edge: bool,
+}
+
+impl Glide {
+    fn position(&self, now: Instant) -> ((f64, f64), bool) {
+        let progress = (now.saturating_duration_since(self.began).as_secs_f64() / SCROLL_GLIDE.as_secs_f64()).min(1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let at = (
+            self.from.0 + (self.to.0 - self.from.0) * eased,
+            self.from.1 + (self.to.1 - self.from.1) * eased,
+        );
+        (at, progress >= 1.0)
+    }
 }
 
 impl ScrollDrag {
@@ -225,33 +251,42 @@ impl ScrollDrag {
             return Vec::new();
         };
         let (width, height) = (f64::from(picture.0), f64::from(picture.1));
-        let (dx, dy) = match delta {
-            ScrollDelta::Lines(x, y) => (x * SCROLL_LINE_SHARE * height / width, y * SCROLL_LINE_SHARE),
-            ScrollDelta::Pixels(x, y) => (x / f64::from(rect.width), y / f64::from(rect.height)),
+        let (dx, dy, glides) = match delta {
+            ScrollDelta::Lines(x, y) => (x * SCROLL_LINE_SHARE * height / width, y * SCROLL_LINE_SHARE, true),
+            ScrollDelta::Pixels(x, y) => (x / f64::from(rect.width), y / f64::from(rect.height), false),
         };
         if !dx.is_finite() || !dy.is_finite() {
             return Vec::new();
         }
         let sign = if self.invert { -1.0 } else { 1.0 };
+        let (dx, dy) = (sign * dx, sign * dy);
+        let mut contacts = self.tick(now);
         let mut drag = match self.drag.take() {
             Some(drag) => drag,
             None => {
                 let Some(start) = map_pointer(cursor, surface, picture, false) else {
-                    return Vec::new();
+                    return contacts;
                 };
                 Drag {
                     start,
                     at: start,
                     pressed: false,
+                    glide: None,
                     last: now,
                 }
             }
         };
         drag.last = now;
-        let target = (drag.at.0 + sign * dx, drag.at.1 + sign * dy);
+        if !glides && let Some(glide) = drag.glide.as_mut() {
+            glide.from = (glide.from.0 + dx, glide.from.1 + dy);
+            glide.to = (glide.to.0 + dx, glide.to.1 + dy);
+            self.drag = Some(drag);
+            return contacts;
+        }
+        let goal = drag.glide.as_ref().map_or(drag.at, |glide| glide.to);
+        let target = (goal.0 + dx, goal.1 + dy);
         let inside = (0.0..=1.0).contains(&target.0) && (0.0..=1.0).contains(&target.1);
         let reached = (target.0.clamp(0.0, 1.0), target.1.clamp(0.0, 1.0));
-        let mut contacts = Vec::new();
         if !drag.pressed {
             let reach = ((reached.0 - drag.start.0) * width).hypot((reached.1 - drag.start.1) * height);
             if reach < SCROLL_SLOP_SHARE * height {
@@ -263,6 +298,20 @@ impl ScrollDrag {
             }
             drag.pressed = true;
             contacts.push(scroll_contact(PointerPhase::Down, drag.start));
+            if glides {
+                drag.at = drag.start;
+            }
+        }
+        if glides {
+            drag.glide = Some(Glide {
+                from: drag.at,
+                to: reached,
+                began: now,
+                next: now + SCROLL_FRAME,
+                past_edge: !inside,
+            });
+            self.drag = Some(drag);
+            return contacts;
         }
         drag.at = reached;
         contacts.push(scroll_contact(PointerPhase::Move, reached));
@@ -274,13 +323,44 @@ impl ScrollDrag {
         contacts
     }
 
-    /// Lifts the drag once the scrolling has paused for `SCROLL_IDLE`.
-    pub fn expire(&mut self, now: Instant) -> Option<PointerContact> {
-        if self.deadline().is_some_and(|deadline| now >= deadline) {
-            self.cancel()
-        } else {
-            None
+    /// Moves a gliding drag on by a frame once one is due, and lifts the drag once the scrolling has paused for
+    /// `SCROLL_IDLE`.
+    pub fn tick(&mut self, now: Instant) -> Vec<PointerContact> {
+        let Some(mut drag) = self.drag.take() else {
+            return Vec::new();
+        };
+        let mut contacts = Vec::new();
+        if let Some(glide) = drag.glide.as_mut() {
+            if now < glide.next {
+                self.drag = Some(drag);
+                return contacts;
+            }
+            glide.next = now + SCROLL_FRAME;
+            let (target, done) = glide.position(now);
+            let inside = (0.0..=1.0).contains(&target.0) && (0.0..=1.0).contains(&target.1);
+            let reached = (target.0.clamp(0.0, 1.0), target.1.clamp(0.0, 1.0));
+            if reached != drag.at {
+                drag.at = reached;
+                contacts.push(scroll_contact(PointerPhase::Move, reached));
+            }
+            if done || !inside {
+                let edge = glide.past_edge || !inside;
+                drag.glide = None;
+                drag.last = now;
+                if edge {
+                    contacts.push(scroll_contact(PointerPhase::Up, reached));
+                    return contacts;
+                }
+            }
+            self.drag = Some(drag);
+            return contacts;
         }
+        if now >= drag.last + SCROLL_IDLE {
+            contacts.extend(drag.pressed.then(|| scroll_contact(PointerPhase::Up, drag.at)));
+        } else {
+            self.drag = Some(drag);
+        }
+        contacts
     }
 
     pub fn cancel(&mut self) -> Option<PointerContact> {
@@ -289,7 +369,8 @@ impl ScrollDrag {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.drag.as_ref().map(|drag| drag.last + SCROLL_IDLE)
+        let drag = self.drag.as_ref()?;
+        Some(drag.glide.as_ref().map_or(drag.last + SCROLL_IDLE, |glide| glide.next))
     }
 }
 
@@ -528,20 +609,91 @@ mod tests {
         (value * 1000.0).round() / 1000.0
     }
 
+    fn play(scroll: &mut ScrollDrag, until: Instant) -> Vec<(Instant, PointerContact)> {
+        let mut played = Vec::new();
+        while let Some(deadline) = scroll.deadline().filter(|deadline| *deadline <= until) {
+            played.extend(scroll.tick(deadline).into_iter().map(|contact| (deadline, contact)));
+        }
+        played
+    }
+
+    fn contacts(played: &[(Instant, PointerContact)]) -> Vec<PointerContact> {
+        played.iter().map(|(_, contact)| *contact).collect()
+    }
+
     #[test]
     fn a_wheel_notch_drags_the_list_a_row_from_the_pointer_and_lifts_when_it_stops() {
         let mut scroll = ScrollDrag::default();
         let now = Instant::now();
         let notch = scroll.scroll(ScrollDelta::Lines(0.0, -1.0), (400.0, 240.0), SURFACE, PICTURE, now);
-        assert_eq!(
-            phases(&notch),
-            [(PointerPhase::Down, 0.5, 0.5), (PointerPhase::Move, 0.5, 0.4)]
-        );
-        assert_eq!(scroll.deadline(), Some(now + SCROLL_IDLE));
-        assert_eq!(scroll.expire(now + SCROLL_IDLE / 2), None);
-        let lift = scroll.expire(now + SCROLL_IDLE).unwrap();
-        assert_eq!(phases(&[lift]), [(PointerPhase::Up, 0.5, 0.4)]);
+        assert_eq!(phases(&notch), [(PointerPhase::Down, 0.5, 0.5)]);
+        let glided = play(&mut scroll, now + SCROLL_GLIDE + SCROLL_FRAME);
+        assert_eq!(phases(&contacts(&glided)).last(), Some(&(PointerPhase::Move, 0.5, 0.4)));
+        let rested = glided.last().unwrap().0;
+        assert_eq!(scroll.deadline(), Some(rested + SCROLL_IDLE));
+        assert!(scroll.tick(rested + SCROLL_IDLE / 2).is_empty());
+        let lift = scroll.tick(rested + SCROLL_IDLE);
+        assert_eq!(phases(&lift), [(PointerPhase::Up, 0.5, 0.4)]);
         assert_eq!(scroll.deadline(), None);
+    }
+
+    #[test]
+    fn a_wheel_notch_glides_to_a_stop_so_the_iphone_does_not_fling_the_list() {
+        let mut scroll = ScrollDrag::default();
+        let now = Instant::now();
+        let mut played: Vec<(Instant, PointerContact)> = scroll
+            .scroll(ScrollDelta::Lines(0.0, -1.0), (400.0, 240.0), SURFACE, PICTURE, now)
+            .into_iter()
+            .map(|contact| (now, contact))
+            .collect();
+        played.extend(play(&mut scroll, now + Duration::from_secs(1)));
+        assert_eq!(played.first().unwrap().1.phase, PointerPhase::Down);
+        assert_eq!(played.last().unwrap().1.phase, PointerPhase::Up);
+        assert!(played.len() > 4);
+        for pair in played.windows(2) {
+            let ((was, before), (when, after)) = (pair[0], pair[1]);
+            assert!(
+                when >= was + SCROLL_FRAME,
+                "{after:?} came {:?} after {before:?}",
+                when - was
+            );
+            assert!((after.y - before.y).abs() < SCROLL_LINE_SHARE / 3.0);
+        }
+        let moves: Vec<_> = played
+            .iter()
+            .filter(|(_, contact)| contact.phase == PointerPhase::Move)
+            .collect();
+        let [.., (was, before), (when, after)] = moves[..] else {
+            panic!("the notch glided in fewer than two moves");
+        };
+        let speed = (after.y - before.y).abs() / (*when - *was).as_secs_f64();
+        assert!(
+            speed < 0.01,
+            "the drag still moved {speed} pictures a second as it ended"
+        );
+    }
+
+    #[test]
+    fn notches_in_quick_succession_add_a_row_each_and_glide_on_without_a_jump() {
+        let mut scroll = ScrollDrag::default();
+        let now = Instant::now();
+        scroll.scroll(ScrollDelta::Lines(0.0, -1.0), (400.0, 240.0), SURFACE, PICTURE, now);
+        let second = now + Duration::from_millis(40);
+        let mut played = play(&mut scroll, second);
+        played.extend(
+            scroll
+                .scroll(ScrollDelta::Lines(0.0, -1.0), (400.0, 240.0), SURFACE, PICTURE, second)
+                .into_iter()
+                .map(|contact| (second, contact)),
+        );
+        played.extend(play(&mut scroll, second + SCROLL_GLIDE + SCROLL_FRAME));
+        assert!(played.iter().all(|(_, contact)| contact.phase == PointerPhase::Move));
+        assert_eq!(round(played.last().unwrap().1.y), 0.3);
+        let mut y = 0.5;
+        for (_, contact) in &played {
+            assert!(y - contact.y < SCROLL_LINE_SHARE / 2.0);
+            y = contact.y;
+        }
     }
 
     #[test]
@@ -573,7 +725,7 @@ mod tests {
                 .scroll(ScrollDelta::Pixels(0.0, 5.0), cursor, SURFACE, PICTURE, now)
                 .is_empty()
         );
-        assert_eq!(short.expire(now + SCROLL_IDLE), None);
+        assert!(short.tick(now + SCROLL_IDLE).is_empty());
         assert_eq!(short.deadline(), None);
     }
 
@@ -583,15 +735,22 @@ mod tests {
         let now = Instant::now();
         let cursor = (400.0, 72.0);
         let edge = scroll.scroll(ScrollDelta::Lines(0.0, -3.0), cursor, SURFACE, PICTURE, now);
+        assert_eq!(phases(&edge), [(PointerPhase::Down, 0.5, 0.15)]);
+        let glided = phases(&contacts(&play(&mut scroll, now + Duration::from_secs(1))));
         assert_eq!(
-            phases(&edge),
+            glided[glided.len() - 2..],
+            [(PointerPhase::Move, 0.5, 0.0), (PointerPhase::Up, 0.5, 0.0)]
+        );
+        assert_eq!(scroll.deadline(), None);
+        let flick = scroll.scroll(ScrollDelta::Pixels(0.0, -200.0), cursor, SURFACE, PICTURE, now);
+        assert_eq!(
+            phases(&flick),
             [
                 (PointerPhase::Down, 0.5, 0.15),
                 (PointerPhase::Move, 0.5, 0.0),
                 (PointerPhase::Up, 0.5, 0.0)
             ]
         );
-        assert_eq!(scroll.deadline(), None);
         let again = scroll.scroll(ScrollDelta::Lines(0.0, -1.0), cursor, SURFACE, PICTURE, now);
         assert_eq!(phases(&again)[0], (PointerPhase::Down, 0.5, 0.15));
     }
@@ -618,8 +777,9 @@ mod tests {
     fn an_inverted_scroll_drags_the_other_way_and_cancel_lifts_a_pressed_drag() {
         let mut scroll = ScrollDrag::new(true);
         let now = Instant::now();
-        let notch = scroll.scroll(ScrollDelta::Lines(0.0, -1.0), (400.0, 240.0), SURFACE, PICTURE, now);
-        assert_eq!(phases(&notch)[1], (PointerPhase::Move, 0.5, 0.6));
+        scroll.scroll(ScrollDelta::Lines(0.0, -1.0), (400.0, 240.0), SURFACE, PICTURE, now);
+        let glided = play(&mut scroll, now + SCROLL_GLIDE + SCROLL_FRAME);
+        assert_eq!(phases(&contacts(&glided)).last(), Some(&(PointerPhase::Move, 0.5, 0.6)));
         assert_eq!(phases(&[scroll.cancel().unwrap()]), [(PointerPhase::Up, 0.5, 0.6)]);
         assert_eq!(scroll.cancel(), None);
         assert!(
