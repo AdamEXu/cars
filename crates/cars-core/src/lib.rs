@@ -9,7 +9,7 @@ pub mod testing;
 pub mod time;
 pub mod token;
 
-pub use diag::{Diag, no_diag};
+pub use diag::{DEBUG_MARK, Diag, DiagLevel, TRACE_MARK, at_debug, at_trace, diag_level, no_diag};
 pub use stream::DuplexStream;
 
 pub const NO_TIMEOUT_MILLIS: u64 = u64::MAX;

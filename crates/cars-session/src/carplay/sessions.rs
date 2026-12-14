@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use cars_airplay::{AirPlaySession, AirPlaySessionListener};
+use cars_core::{DiagLevel, diag_level};
 
 use super::control::CarBack;
-
-const TRACE_MARK: &str = "TRACE ";
 
 type Action = Arc<dyn Fn() + Send + Sync>;
 type Switch = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -81,9 +80,10 @@ impl AirPlaySessionListener for CarPlaySessions {
     }
 
     fn on_debug_log(&self, message: &str) {
-        match message.strip_prefix(TRACE_MARK) {
-            Some(trace) => tracing::trace!("{trace}"),
-            None => tracing::info!("{message}"),
+        match diag_level(message) {
+            (DiagLevel::Info, text) => tracing::info!("{text}"),
+            (DiagLevel::Debug, text) => tracing::debug!("{text}"),
+            (DiagLevel::Trace, text) => tracing::trace!("{text}"),
         }
     }
 }

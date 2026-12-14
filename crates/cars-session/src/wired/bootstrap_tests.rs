@@ -14,7 +14,7 @@ use cars_airplay::{
 };
 use cars_core::net::{NetStack, TcpConn, TcpListen, UdpSock};
 use cars_core::testing::duplex_pair;
-use cars_core::{Closeable, Diag, DuplexStream, NO_TIMEOUT_MILLIS};
+use cars_core::{Closeable, Diag, DiagLevel, DuplexStream, NO_TIMEOUT_MILLIS, diag_level};
 use cars_crypto::OsRandom;
 use cars_iap2::{
     CsmSession, Iap2Session, Iap2WiredCarPlayEndpoint, Iap2WiredControlResult, Iap2WiredControlStage,
@@ -855,7 +855,7 @@ fn bring_up_reaches_start_sent_and_the_phone_session_goes_active() {
     let _phone = harness.active_phone();
     assert_eq!(
         harness.events.statuses(),
-        vec![LinkStatus::Starting, LinkStatus::Pairing, LinkStatus::ConnectingControl]
+        vec![LinkStatus::Starting, LinkStatus::ConnectingControl]
     );
     assert_eq!(*harness.events.links.lock(), vec![true]);
     let start_again = harness.parts.start_again.lock().clone().unwrap();
@@ -865,6 +865,37 @@ fn bring_up_reaches_start_sent_and_the_phone_session_goes_active() {
     assert_eq!(*harness.events.sessions.lock(), vec!["active"]);
     assert_eq!(*harness.events.links.lock(), vec![true, false]);
     assert_eq!(harness.parts.attaches(), 1);
+}
+
+#[test]
+fn link_packets_and_iap2_frames_log_below_info() {
+    let harness = Harness::new(FakeParts::saved(), 60_000);
+    harness.bootstrap.start();
+    wait_until("carplay-start-session", || harness.parts.reached(Stage::StartSent));
+    let _phone = harness.active_phone();
+    harness.stop_and_check_released();
+
+    let logs = harness.events.logs.lock().clone();
+    let marked = |level: DiagLevel, start: &str| {
+        logs.iter()
+            .map(|line| diag_level(line))
+            .filter(|(_, text)| text.starts_with(start))
+            .map(|(found, _)| found == level)
+            .collect::<Vec<_>>()
+    };
+    for (level, start) in [
+        (DiagLevel::Debug, "wired link "),
+        (DiagLevel::Debug, "CONNECTION_DIAGNOSTIC "),
+        (DiagLevel::Trace, "IAP2 "),
+    ] {
+        let found = marked(level, start);
+        assert!(!found.is_empty(), "no {start} line in {logs:#?}");
+        assert!(
+            found.iter().all(|at_level| *at_level),
+            "{start} not at {level:?}: {logs:#?}"
+        );
+    }
+    assert!(harness.events.logged("wired using saved Lockdown pair record"));
 }
 
 #[test]
@@ -906,10 +937,8 @@ fn a_session_that_ends_starts_the_next_bring_up() {
         harness.events.statuses(),
         vec![
             LinkStatus::Starting,
-            LinkStatus::Pairing,
             LinkStatus::ConnectingControl,
             LinkStatus::Starting,
-            LinkStatus::Pairing,
             LinkStatus::ConnectingControl,
         ]
     );
@@ -924,6 +953,10 @@ fn a_new_record_is_paired_and_saved_when_none_is_stored() {
     assert_eq!(harness.parts.pairs.load(Ordering::SeqCst), 1);
     assert_eq!(harness.parts.records.saves.load(Ordering::SeqCst), 1);
     assert!(harness.events.logged("wired created a new Lockdown pair record"));
+    assert_eq!(
+        harness.events.statuses()[..3],
+        [LinkStatus::Starting, LinkStatus::Pairing, LinkStatus::ConnectingControl]
+    );
     let saved = harness.parts.records.record.lock().clone().unwrap();
     assert_eq!(saved.host_id(), "PERSISTED-HOST");
     assert_eq!(saved.system_buid(), "PERSISTED-BUID");
@@ -978,10 +1011,7 @@ fn a_source_that_cannot_pair_reports_a_clear_error() {
     assert!(message.contains("trust this computer"), "{message}");
     assert_eq!(harness.parts.pairs.load(Ordering::SeqCst), 0);
     assert!(harness.parts.script.start_sessions.lock().is_empty());
-    assert_eq!(
-        harness.events.statuses()[..2],
-        [LinkStatus::Starting, LinkStatus::Pairing]
-    );
+    assert!(!harness.events.statuses().contains(&LinkStatus::Pairing));
     harness.stop_and_check_released();
 }
 
@@ -1010,10 +1040,9 @@ fn a_closed_control_channel_fails_the_attempt_and_retries() {
     harness.stop_and_check_released();
     let statuses = harness.events.statuses();
     assert_eq!(
-        statuses[..5],
+        statuses[..4],
         [
             LinkStatus::Starting,
-            LinkStatus::Pairing,
             LinkStatus::ConnectingControl,
             LinkStatus::Failed {
                 message: "CarPlay control channel closed".into(),

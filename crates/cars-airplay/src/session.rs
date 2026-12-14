@@ -1111,7 +1111,7 @@ impl AirPlaySession {
 
     fn debug_log(&self, message: &str, ui_visible: bool) {
         if !ui_visible {
-            tracing::info!("{message}");
+            tracing::debug!("{message}");
             return;
         }
         if catch_unwind(AssertUnwindSafe(|| self.listener.on_debug_log(message))).is_err() {
