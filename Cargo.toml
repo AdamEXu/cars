@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/openh264-sys2"]
 
 [workspace.package]
 version = "0.1.0"
@@ -87,3 +88,7 @@ winit = "0.30.13"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 x509-cert = "0.3.1"
 x509-parser = "0.18.1"
+
+# OpenH264 with fixes for the iPhone's long-term references and for a DPB slot leak; see "cars patch" in its sources.
+[patch.crates-io]
+openh264-sys2 = { path = "vendor/openh264-sys2" }

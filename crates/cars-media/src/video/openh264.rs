@@ -12,6 +12,7 @@ use crate::MediaError;
 #[derive(Default)]
 pub struct Openh264Decoder {
     decoder: Option<Decoder>,
+    parameter_sets: Vec<u8>,
 }
 
 impl Openh264Decoder {
@@ -39,6 +40,7 @@ impl VideoDecoder for Openh264Decoder {
                 .map_err(|error| MediaError::Decode(format!("parameter sets rejected: {error}")))?;
         }
         self.decoder = Some(decoder);
+        self.parameter_sets = annex_b_parameter_sets.to_vec();
         Ok(())
     }
 
@@ -50,7 +52,15 @@ impl VideoDecoder for Openh264Decoder {
         match decoder.decode(annex_b) {
             Ok(Some(picture)) => Ok(vec![copy_i420(&picture)?]),
             Ok(None) => Ok(Vec::new()),
-            Err(error) => Err(MediaError::Decode(format!("decode failed: {error}"))),
+            Err(error) => {
+                let failure = MediaError::Decode(format!("decode failed: {error}"));
+                // An error resets OpenH264 and drops the parameter sets, and a repeated configuration keeps this
+                // decoder, so without them again no later keyframe would decode.
+                if !self.parameter_sets.is_empty() {
+                    let _ = decoder.decode(&self.parameter_sets);
+                }
+                Err(failure)
+            }
         }
     }
 }
@@ -118,6 +128,58 @@ mod tests {
         decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
         assert_eq!(decoder.decode(&avc_frame(0)).unwrap().len(), 1);
         decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        assert_eq!(decoder.decode(&avc_frame(0)).unwrap().len(), 1);
+        assert_eq!(decoder.decode(&avc_frame(1)).unwrap().len(), 1);
+    }
+
+    fn fnv1a(planes: &[Vec<u8>]) -> String {
+        let hash = planes.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        format!("{hash:016x}")
+    }
+
+    fn decode_carplay_home(decoder: &mut Openh264Decoder) -> Vec<String> {
+        let units = annex_b_units(&read("h264/carplay-home.h264"));
+        let (parameter_sets, slices) = units.split_at(2);
+        decoder.configure(VideoCodec::H264, &parameter_sets.concat()).unwrap();
+        slices
+            .iter()
+            .enumerate()
+            .flat_map(|(index, slice)| {
+                decoder
+                    .decode(slice)
+                    .unwrap_or_else(|error| panic!("frame {index}: {error}"))
+            })
+            .map(|frame| fnv1a(&frame.planes))
+            .collect()
+    }
+
+    #[test]
+    fn decodes_the_iphones_long_term_references_as_ffmpeg_does() {
+        let expected: Vec<String> = String::from_utf8(read("h264/carplay-home.fnv"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(expected.len(), 34);
+
+        let decoded = decode_carplay_home(&mut Openh264Decoder::new());
+
+        assert_eq!(decoded.len(), expected.len());
+        for (index, (decoded, expected)) in decoded.iter().zip(&expected).enumerate() {
+            assert_eq!(decoded, expected, "frame {index}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_packet_leaves_the_decoder_able_to_start_again_from_a_keyframe() {
+        let mut decoder = Openh264Decoder::new();
+        decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        assert_eq!(decoder.decode(&avc_frame(0)).unwrap().len(), 1);
+
+        assert!(decoder.decode(&[0, 0, 0, 1, 0x65, 0xff, 0xff, 0xff, 0xff]).is_err());
+
         assert_eq!(decoder.decode(&avc_frame(0)).unwrap().len(), 1);
         assert_eq!(decoder.decode(&avc_frame(1)).unwrap().len(), 1);
     }
