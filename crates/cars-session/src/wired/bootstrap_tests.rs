@@ -1055,6 +1055,21 @@ fn a_closed_control_channel_fails_the_attempt_and_retries() {
 }
 
 #[test]
+fn a_failed_bring_up_reaches_the_log_only_through_its_status() {
+    let parts = FakeParts::saved();
+    *parts.mode.lock() = ControlMode::ChannelClosedNow;
+    let harness = Harness::new(parts, 60_000);
+    harness.bootstrap.start();
+    wait_until("the failure", || harness.events.failure().is_some());
+    harness.stop_and_check_released();
+    let logs = harness.events.logs.lock().clone();
+    assert!(
+        !logs.iter().any(|line| line.contains("CarPlay control channel closed")),
+        "{logs:#?}"
+    );
+}
+
+#[test]
 fn missing_mfi_fails_before_listening() {
     let parts = Arc::new(FakeParts {
         mfi: false,

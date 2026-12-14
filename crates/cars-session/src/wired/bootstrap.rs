@@ -339,7 +339,6 @@ impl WiredBootstrap {
             if !self.is_current(stack) {
                 return;
             }
-            self.log(&format!("wired bring-up failed: {error}"));
             self.retire_current();
             self.status(LinkStatus::Failed {
                 message: error.to_string(),
