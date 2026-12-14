@@ -80,6 +80,45 @@ pub fn content_area(surface: (u32, u32), top: u32) -> ContentArea {
     }
 }
 
+/// Moves the window with a pointer held on the band, in screen pixels. AppKit's own drag
+/// (`performWindowDragWithEvent:`) never begins for this borderless window when the press is synthetic, as from
+/// remote control or accessibility tools, so the window follows the pointer by hand.
+#[derive(Debug, Default)]
+pub struct WindowDrag {
+    grab: Option<WindowGrab>,
+}
+
+#[derive(Debug)]
+struct WindowGrab {
+    pointer: (f64, f64),
+    window: (f64, f64),
+}
+
+impl WindowDrag {
+    pub fn start(&mut self, pointer: (f64, f64), window: (f64, f64)) {
+        self.grab = Some(WindowGrab { pointer, window });
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    /// Where the window's top left goes for the pointer at `pointer`; None when no drag is under way.
+    pub fn moved(&self, pointer: (f64, f64)) -> Option<(f64, f64)> {
+        self.grab.as_ref().map(|grab| {
+            (
+                grab.window.0 + pointer.0 - grab.pointer.0,
+                grab.window.1 + pointer.1 - grab.pointer.1,
+            )
+        })
+    }
+
+    /// Ends the drag; true if one was under way.
+    pub fn end(&mut self) -> bool {
+        self.grab.take().is_some()
+    }
+}
+
 /// Fits a `picture` sized picture inside a `surface` sized area at its own aspect ratio, centred. The
 /// renderer and the pointer mapping share it, so the integer rounding of both agrees.
 pub fn letterbox(surface: (u32, u32), picture: (u32, u32)) -> Option<PictureRect> {
@@ -494,6 +533,21 @@ mod tests {
         assert_eq!(map_pointer((400.0, 100.0), tall, picture, false), None);
         assert_eq!(map_pointer((400.0, 700.0), tall, picture, false), None);
         assert_eq!(map_pointer((400.0, 400.0), tall, picture, false), Some((0.5, 0.5)));
+    }
+
+    #[test]
+    fn the_window_follows_a_pointer_held_on_the_band() {
+        let mut drag = WindowDrag::default();
+        assert_eq!(drag.moved((500.0, 300.0)), None);
+        drag.start((800.0, 228.0), (700.0, 200.0));
+        assert!(drag.is_active());
+        assert_eq!(drag.moved((800.0, 228.0)), Some((700.0, 200.0)));
+        assert_eq!(drag.moved((960.0, 348.0)), Some((860.0, 320.0)));
+        assert_eq!(drag.moved((640.0, 128.0)), Some((540.0, 100.0)));
+        assert!(drag.end());
+        assert!(!drag.is_active());
+        assert_eq!(drag.moved((960.0, 348.0)), None);
+        assert!(!drag.end());
     }
 
     #[test]
