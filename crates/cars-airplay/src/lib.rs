@@ -27,6 +27,9 @@ pub mod touch_slots;
 pub mod video_in_car;
 pub mod video_settings_channel;
 
+#[cfg(test)]
+mod vector_json;
+
 pub use audio_stream::{AudioCodecKind, AudioFormat};
 pub use config::{AirPlayConfig, AirPlayDisplayConfig, AirPlayIcon, AirPlayInsets, AirPlayViewArea};
 pub use hid::{AirPlayContact, AirPlayKnobState};
