@@ -832,6 +832,21 @@ fn bring_up_reaches_start_sent_and_the_phone_session_goes_active() {
 }
 
 #[test]
+fn a_retired_stack_is_freed() {
+    let harness = Harness::new(FakeParts::saved(), 60_000);
+    harness.bootstrap.start();
+    wait_until("carplay-start-session", || harness.parts.reached(Stage::StartSent));
+    let stack = {
+        let guard = harness.bootstrap.state.lock();
+        Arc::downgrade(guard.borrow().current.as_ref().unwrap())
+    };
+    let _phone = harness.active_phone();
+    harness.stop_and_check_released();
+    harness.parts.start_again.lock().take();
+    wait_until("the retired stack to be dropped", || stack.upgrade().is_none());
+}
+
+#[test]
 fn a_session_that_ends_starts_the_next_bring_up() {
     let harness = Harness::new(FakeParts::saved(), 60_000);
     harness.bootstrap.start();

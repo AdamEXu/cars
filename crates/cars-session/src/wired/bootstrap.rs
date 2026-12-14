@@ -175,6 +175,8 @@ impl WiredStack {
             self.closed.store(true, Ordering::Release);
             std::mem::take(&mut *owned)
         };
+        // The watchdog's callbacks hold this stack.
+        drop(self.watchdog.lock().take());
         for resource in resources.into_iter().rev() {
             let _ = catch_unwind(AssertUnwindSafe(|| resource.close()));
         }
@@ -524,7 +526,17 @@ impl WiredBootstrap {
             Arc::new(move || start_again(&stack, ethernet.as_deref(), port))
         };
         let watchdog = self.start_watchdog(stack, ethernet, port, start_again.clone());
-        *stack.watchdog.lock() = Some(watchdog.clone());
+        {
+            let mut installed = stack.watchdog.lock();
+            if stack.is_closed() {
+                watchdog.terminate();
+                return Err(SessionError::Closed("The wired bring-up was stopped".into()));
+            }
+            *installed = Some(watchdog.clone());
+            if stack.session_active.load(Ordering::Acquire) {
+                watchdog.session_active();
+            }
+        }
         let terminating = watchdog.clone();
         stack.own(Arc::new(CloseWith(move || terminating.terminate())))?;
 
@@ -775,8 +787,11 @@ impl AirPlaySessionListener for WiredSessions {
             return;
         }
         self.stack.active.lock().insert(session.id());
-        self.stack.session_active.store(true, Ordering::Release);
-        let watchdog = self.stack.watchdog.lock().clone();
+        let watchdog = {
+            let installed = self.stack.watchdog.lock();
+            self.stack.session_active.store(true, Ordering::Release);
+            installed.clone()
+        };
         if let Some(watchdog) = watchdog {
             watchdog.session_active();
         }
