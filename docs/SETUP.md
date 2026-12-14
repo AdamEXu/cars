@@ -178,7 +178,7 @@ Do this once per Mac. No driver changes are needed.
 
 ### Wireless (unverified)
 
-1. Pair the iPhone in System Settings > Bluetooth, and put its address in `[bluetooth] iphone_address` (`cars devices` shows it).
+1. Put the iPhone's address in `[bluetooth] iphone_address` (`cars devices` shows it). An iPhone on the same Apple ID as the Mac is listed there through iCloud without a Bluetooth pairing, which the iAP2 channel needs: on the first wireless start cars pairs it, so keep the iPhone unlocked and tap **Pair** when it asks (the log shows the same code). An iPhone paired in System Settings > Bluetooth needs nothing more.
 2. Allow Bluetooth for the app you start cars from. macOS asks on the first run; if you declined, turn it on in System Settings > Privacy & Security > Bluetooth for Terminal (or iTerm, or your editor's terminal).
 3. Allow Local Network for the same app in System Settings > Privacy & Security > Local Network, or the iPhone can't reach cars over Wi-Fi.
 4. If the macOS firewall is on, allow incoming connections for `cars` when asked.
