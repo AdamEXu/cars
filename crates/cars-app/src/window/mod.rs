@@ -50,7 +50,6 @@ enum UserEvent {
     Close,
 }
 
-/// One window's picture as any thread sees it.
 struct Picture {
     latest: Mutex<Option<VideoFrame>>,
     clear: AtomicBool,
@@ -121,7 +120,6 @@ pub struct WindowOutput {
 }
 
 impl WindowOutput {
-    /// The main window's title.
     pub fn set_title(&self, title: impl Into<String>) {
         self.shared.send(UserEvent::Title(title.into()));
     }
@@ -134,11 +132,6 @@ impl WindowOutput {
     /// Drops the main window's picture, back to the placeholder until the next frame.
     pub fn clear_picture(&self) {
         self.shared.clear(ScreenKind::Main);
-    }
-
-    /// Whether the cluster has a window that is still open.
-    pub fn cluster_open(&self) -> bool {
-        self.shared.picture(ScreenKind::Cluster).is_some()
     }
 }
 
