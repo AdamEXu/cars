@@ -113,6 +113,7 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
     let plan = TransportPlan::choose(&config, &session, usb.host.is_some())?;
 
     let picture = (config.screen.width, config.screen.height);
+    let controls = ControlsConfig::default();
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
     let (window, run_window) = window::run_window(
         WindowConfig {
@@ -120,6 +121,8 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
             width: config.screen.width,
             height: config.screen.height,
             fullscreen: false,
+            wheel: controls.wheel,
+            wheel_invert: controls.wheel_invert,
         },
         events_tx,
     )?;
@@ -136,7 +139,7 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
         connection,
         night_mode: config.screen.night_mode,
         system_dark: Arc::new(system_dark),
-        controls: ControlsConfig::default(),
+        controls,
         picture,
         config_path,
     });
@@ -1613,6 +1616,7 @@ mod tests {
     use crossbeam_channel::{Receiver, Sender};
 
     use super::*;
+    use crate::input::key_controls::WheelAction;
     use crate::stores::tests::TempDir;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -2212,6 +2216,14 @@ mod tests {
     }
 
     fn fake_core(night_mode: NightMode, dark: bool) -> (Arc<AppCore>, Arc<FakeConnection>, Arc<RecordingWindow>) {
+        fake_core_with(night_mode, dark, ControlsConfig::default())
+    }
+
+    fn fake_core_with(
+        night_mode: NightMode,
+        dark: bool,
+        controls: ControlsConfig,
+    ) -> (Arc<AppCore>, Arc<FakeConnection>, Arc<RecordingWindow>) {
         let window = Arc::new(RecordingWindow::default());
         let volume = Arc::new(Volume::new(Volume::MAX, false));
         let sink = media_sink(window.clone(), Arc::new(NullLines), None, volume.clone()).unwrap();
@@ -2223,7 +2235,7 @@ mod tests {
             connection: connection.clone(),
             night_mode,
             system_dark: Arc::new(move || Some(dark)),
-            controls: ControlsConfig::default(),
+            controls,
             picture: (800, 480),
             config_path: PathBuf::from("config.toml"),
         });
@@ -2262,7 +2274,11 @@ mod tests {
 
     #[test]
     fn input_reaches_the_live_link_in_order() {
-        let (core, connection, _window) = fake_core(NightMode::System, true);
+        let knob_wheel = ControlsConfig {
+            wheel: WheelAction::Knob,
+            ..ControlsConfig::default()
+        };
+        let (core, connection, _window) = fake_core_with(NightMode::System, true, knob_wheel);
         let key = |key: WinitKey, pressed: bool| InputEvent::Key {
             key,
             pressed,

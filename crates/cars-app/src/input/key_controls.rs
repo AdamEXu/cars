@@ -151,6 +151,7 @@ impl ControlAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelAction {
+    Scroll,
     Knob,
     None,
 }
@@ -170,7 +171,7 @@ impl ControlsConfig {
         ControlsConfig {
             bindings,
             repeat_every: 3,
-            wheel: WheelAction::Knob,
+            wheel: WheelAction::Scroll,
             wheel_invert: false,
             notches_per_step: 1,
         }
@@ -313,9 +314,9 @@ impl KeyControls {
     }
 
     /// `dy` as the window reports it: 1.0 per mouse notch up, fractions from a touchpad. Down moves focus
-    /// forward.
+    /// forward. Only while the wheel turns the knob: scrolling the picture is the window's drag.
     pub fn scroll(&mut self, dy: f64) -> Option<Control> {
-        if self.config.wheel == WheelAction::None {
+        if self.config.wheel != WheelAction::Knob {
             return None;
         }
         self.scrolled += if self.config.wheel_invert { dy } else { -dy };
@@ -781,9 +782,27 @@ mod tests {
         assert_eq!(None, release(&mut keys, Key::Letter('Q')));
     }
 
+    fn knob_wheel(config: ControlsConfig) -> KeyControls {
+        KeyControls::new(
+            false,
+            ControlsConfig {
+                wheel: WheelAction::Knob,
+                ..config
+            },
+        )
+    }
+
+    #[test]
+    fn by_default_the_wheel_scrolls_the_picture_and_leaves_the_knob_alone() {
+        let mut keys = defaults(false);
+        assert_eq!(WheelAction::Scroll, ControlsConfig::default().wheel);
+        assert_eq!(None, keys.scroll(-1.0));
+        assert_eq!(None, keys.scroll(3.0));
+    }
+
     #[test]
     fn the_wheel_turns_the_knob_and_down_moves_forward() {
-        let mut keys = defaults(false);
+        let mut keys = knob_wheel(ControlsConfig::default());
         assert_eq!(step(1), keys.scroll(-1.0));
         assert_eq!(step(-1), keys.scroll(1.0));
         assert_eq!(None, keys.scroll(-0.4));
@@ -793,21 +812,15 @@ mod tests {
 
     #[test]
     fn the_wheel_can_be_inverted_slowed_or_turned_off() {
-        let mut inverted = KeyControls::new(
-            false,
-            ControlsConfig {
-                wheel_invert: true,
-                ..ControlsConfig::default()
-            },
-        );
+        let mut inverted = knob_wheel(ControlsConfig {
+            wheel_invert: true,
+            ..ControlsConfig::default()
+        });
         assert_eq!(step(1), inverted.scroll(1.0));
-        let mut slow = KeyControls::new(
-            false,
-            ControlsConfig {
-                notches_per_step: 2,
-                ..ControlsConfig::default()
-            },
-        );
+        let mut slow = knob_wheel(ControlsConfig {
+            notches_per_step: 2,
+            ..ControlsConfig::default()
+        });
         assert_eq!(None, slow.scroll(-1.0));
         assert_eq!(step(1), slow.scroll(-1.0));
         let mut off = KeyControls::new(
