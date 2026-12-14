@@ -13,9 +13,11 @@ pub use scoped_address::ScopedAddress;
 
 pub trait NetStack: Send + Sync {
     fn tcp_listen(&self, addr: SocketAddr) -> std::io::Result<Box<dyn TcpListen>>;
+    /// `local` keeps its zone so a link-local source can be bound; a link-local `remote` without a scope id takes
+    /// the scope of `local`.
     fn tcp_connect(
         &self,
-        local: Option<IpAddr>,
+        local: Option<ScopedAddress>,
         remote: SocketAddr,
         timeout_millis: u64,
     ) -> std::io::Result<Box<dyn TcpConn>>;
@@ -55,6 +57,17 @@ pub trait UdpSock: Send + Sync {
     fn close(&self);
 }
 
+/// `remote` with the zone of `local` when `remote` is link-local IPv6 and names none.
+pub fn scoped_remote(local: Option<ScopedAddress>, remote: SocketAddr) -> SocketAddr {
+    match (remote, local) {
+        (SocketAddr::V6(mut v6), Some(local)) if v6.scope_id() == 0 && v6.ip().is_unicast_link_local() => {
+            v6.set_scope_id(local.scope_id());
+            SocketAddr::V6(v6)
+        }
+        _ => remote,
+    }
+}
+
 /// The address with any IPv4-mapped IPv6 form reduced to IPv4; an IPv6 scope id is kept.
 pub fn canonical(addr: SocketAddr) -> SocketAddr {
     match addr {
@@ -63,5 +76,43 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
             None => addr,
         },
         SocketAddr::V4(_) => addr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddrV6;
+
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn an_unscoped_link_local_remote_takes_the_zone_of_the_local_address() {
+        let local = Some(ScopedAddress::new(ip("fe80::1"), 7));
+        let remote: SocketAddr = "[fe80::2]:7000".parse().unwrap();
+
+        assert_eq!(
+            scoped_remote(local, remote),
+            SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 7000, 0, 7))
+        );
+    }
+
+    #[test]
+    fn a_scoped_global_or_ipv4_remote_is_left_as_it_is() {
+        let local = Some(ScopedAddress::new(ip("fe80::1"), 7));
+        let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 7000, 0, 3));
+        let global: SocketAddr = "[2001:db8::2]:7000".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.2:7000".parse().unwrap();
+
+        assert_eq!(scoped_remote(local, scoped), scoped);
+        assert_eq!(scoped_remote(local, global), global);
+        assert_eq!(scoped_remote(local, v4), v4);
+        assert_eq!(
+            scoped_remote(None, "[fe80::2]:7000".parse().unwrap()),
+            "[fe80::2]:7000".parse().unwrap()
+        );
     }
 }

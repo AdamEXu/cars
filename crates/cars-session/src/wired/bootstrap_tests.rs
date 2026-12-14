@@ -3,7 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::thread;
@@ -183,7 +183,7 @@ impl NetStack for MemoryNet {
 
     fn tcp_connect(
         &self,
-        _local: Option<IpAddr>,
+        _local: Option<cars_core::net::ScopedAddress>,
         remote: SocketAddr,
         _timeout_millis: u64,
     ) -> io::Result<Box<dyn TcpConn>> {

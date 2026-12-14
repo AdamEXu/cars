@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use cars_airplay::ntp_clock::NtpClock;
 use cars_airplay::rtsp::HeaderMap;
 use cars_airplay::{AirPlayError, AirPlayIdentity};
-use cars_core::net::{NetStack, TcpConn};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn};
 use cars_crypto::{RandomSource, hkdf_sha512};
 use cars_plist::{Dict, Value, bplist};
 use crossbeam_channel::RecvTimeoutError;
@@ -69,7 +69,7 @@ impl FakePhone {
 
     pub fn connect_with_identity(
         net: Arc<dyn NetStack>,
-        local: Option<IpAddr>,
+        local: Option<ScopedAddress>,
         remote: SocketAddr,
         identity: AirPlayIdentity,
         rng: Arc<dyn RandomSource>,
@@ -314,12 +314,12 @@ impl FakePhone {
 
     fn connect_stream(&self, port: u16) -> Result<Box<dyn TcpConn>, AirPlayError> {
         let local = match self.local {
-            SocketAddr::V6(local) if local.ip().is_unicast_link_local() => None,
-            local => Some(local.ip()),
+            SocketAddr::V6(local) => ScopedAddress::new(IpAddr::V6(*local.ip()), local.scope_id()),
+            local => ScopedAddress::unscoped(local.ip()),
         };
         Ok(self
             .net
-            .tcp_connect(local, self.stream_address(port), REQUEST_TIMEOUT_MILLIS)?)
+            .tcp_connect(Some(local), self.stream_address(port), REQUEST_TIMEOUT_MILLIS)?)
     }
 
     fn stream_address(&self, port: u16) -> SocketAddr {

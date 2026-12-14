@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/session/WirelessParts.kt).
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use cars_airplay::{AirPlayConfig, AirPlayIdentity, AirPlayMediaHandler, CarPlayMediaEngine, MediaSink};
-use cars_core::net::{NetStack, OsNetStack};
+use cars_core::net::{NetStack, OsNetStack, ScopedAddress};
 use cars_core::{Closeable, Diag, DuplexStream};
 use cars_iap2::{
     CsmSession, Iap2MfiAuthenticationClient, Iap2WirelessControlClient, Iap2WirelessControlResult, WirelessControlArgs,
@@ -38,7 +37,7 @@ pub trait WirelessParts: Send + Sync {
         &self,
         config: &AirPlayConfig,
         identity: &AirPlayIdentity,
-        addresses: &[IpAddr],
+        addresses: &[ScopedAddress],
     ) -> Result<Box<dyn Closeable>, SessionError>;
     fn connect_iphone(&self) -> Result<Arc<dyn DuplexStream>, SessionError>;
     fn control(
@@ -135,7 +134,7 @@ impl WirelessParts for DesktopParts {
         &self,
         config: &AirPlayConfig,
         identity: &AirPlayIdentity,
-        addresses: &[IpAddr],
+        addresses: &[ScopedAddress],
     ) -> Result<Box<dyn Closeable>, SessionError> {
         let bonjour = DesktopBonjour::new(
             config.clone(),
@@ -425,7 +424,7 @@ mod tests {
                 cars_airplay::AirPlayDisplayConfig::new(1280, 720),
             ),
             &config().identity,
-            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            &[ScopedAddress::unscoped(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))],
         );
         assert!(advertised.is_err());
     }

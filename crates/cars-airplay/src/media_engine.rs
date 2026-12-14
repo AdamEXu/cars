@@ -2402,7 +2402,7 @@ mod tests {
 
         fn tcp_connect(
             &self,
-            local: Option<IpAddr>,
+            local: Option<cars_core::net::ScopedAddress>,
             remote: SocketAddr,
             timeout_millis: u64,
         ) -> std::io::Result<Box<dyn cars_core::net::TcpConn>> {

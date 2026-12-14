@@ -389,7 +389,7 @@ impl WirelessParts for FakeParts {
         &self,
         config: &AirPlayConfig,
         _identity: &AirPlayIdentity,
-        _addresses: &[IpAddr],
+        _addresses: &[ScopedAddress],
     ) -> Result<Box<dyn Closeable>, SessionError> {
         if let Some(gate) = &self.gate {
             gate.pass(Stage::Advertise);

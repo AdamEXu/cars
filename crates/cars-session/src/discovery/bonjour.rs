@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cars_airplay::{AirPlayConfig, AirPlayIdentity};
-use cars_core::net::{NetStack, TcpConn};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn};
 use cars_core::{Closeable, Diag};
 use cars_platform::{Mdns, MdnsEvent, MdnsService};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -96,7 +96,7 @@ struct ProbeJob {
     name: String,
     address: IpAddr,
     port: u16,
-    source: IpAddr,
+    source: ScopedAddress,
 }
 
 enum ProbeError {
@@ -125,7 +125,7 @@ impl Shared {
         self.closed.load(Ordering::SeqCst)
     }
 
-    fn on_event(&self, event: MdnsEvent, locals: &[IpAddr]) {
+    fn on_event(&self, event: MdnsEvent, locals: &[ScopedAddress]) {
         match event {
             MdnsEvent::Resolved { name, addresses, port } => {
                 for &local in locals {
@@ -135,16 +135,17 @@ impl Shared {
             MdnsEvent::Removed { name } => {
                 let mut seen = self.seen.lock();
                 for local in locals {
-                    seen.remove(&seen_key(&name, *local));
+                    seen.remove(&seen_key(&name, local.address()));
                 }
             }
         }
     }
 
-    fn on_resolved(&self, name: &str, addresses: &[IpAddr], port: u16, local: IpAddr) {
+    fn on_resolved(&self, name: &str, addresses: &[IpAddr], port: u16, source: ScopedAddress) {
         if self.is_closed() {
             return;
         }
+        let local = source.address();
         let ipv4 = local.to_canonical().is_ipv4();
         let address = addresses
             .iter()
@@ -171,7 +172,7 @@ impl Shared {
             name: name.to_owned(),
             address,
             port,
-            source: local,
+            source,
         });
     }
 
@@ -288,7 +289,7 @@ struct Lifecycle {
 pub struct DesktopBonjour {
     shared: Arc<Shared>,
     identity: AirPlayIdentity,
-    addresses: Vec<IpAddr>,
+    addresses: Vec<ScopedAddress>,
     mdns: Arc<dyn Mdns>,
     jobs: Mutex<Option<Receiver<ProbeJob>>>,
     lifecycle: Mutex<Lifecycle>,
@@ -298,7 +299,7 @@ impl DesktopBonjour {
     pub fn new(
         config: AirPlayConfig,
         identity: AirPlayIdentity,
-        addresses: Vec<IpAddr>,
+        addresses: Vec<ScopedAddress>,
         log: Diag,
         mdns: Arc<dyn Mdns>,
         net: Arc<dyn NetStack>,
@@ -346,7 +347,7 @@ impl DesktopBonjour {
                 instance_name: config.device_name.clone(),
                 port: config.port,
                 txt: txt.clone(),
-                addresses: vec![address],
+                addresses: vec![address.address()],
             })?);
         }
         Ok(())
@@ -489,6 +490,7 @@ mod tests {
     const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
     fn bonjour(addresses: Vec<IpAddr>, log: Diag, mdns: Arc<FakeMdns>) -> DesktopBonjour {
+        let addresses = addresses.into_iter().map(ScopedAddress::unscoped).collect();
         DesktopBonjour::new(config(), identity(), addresses, log, mdns, OsNetStack::shared())
     }
 
@@ -788,7 +790,7 @@ mod tests {
             name: "phone".to_owned(),
             address: LOOPBACK,
             port,
-            source: LOOPBACK,
+            source: ScopedAddress::unscoped(LOOPBACK),
         });
         bonjour.close();
         worker.join().unwrap();

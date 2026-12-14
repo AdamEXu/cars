@@ -372,7 +372,8 @@ impl WirelessBootstrap {
         advertised.port = air_play_listener.start()?;
         self.log(&format!("AirPlay listening on {host} port {}", advertised.port));
         network.validate_ready()?;
-        let advertisement: Arc<dyn Closeable> = Arc::from(parts.advertise(&advertised, &now.identity, &addresses)?);
+        let advertisement: Arc<dyn Closeable> =
+            Arc::from(parts.advertise(&advertised, &now.identity, &info.host_addresses)?);
         stack.own(move || advertisement.close())?;
 
         // A stack stopped meanwhile says nothing more: the app shows it idle.

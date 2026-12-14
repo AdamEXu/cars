@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cars_core::NO_TIMEOUT_MILLIS;
-use cars_core::net::{NetStack, OsNetStack, accept_from, is_internal_air_play_peer};
+use cars_core::net::{NetStack, OsNetStack, ScopedAddress, accept_from, is_internal_air_play_peer};
 
 const V4_LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const V6_LOOPBACK: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -73,7 +73,7 @@ fn tcp_bytes_flow_and_end_of_stream_reads_zero() {
     let net = OsNetStack;
     let listener = net.tcp_listen(SocketAddr::new(V4_LOOPBACK, 0)).unwrap();
     let client = net
-        .tcp_connect(Some(V4_LOOPBACK), listener.local_addr().unwrap(), 2_000)
+        .tcp_connect(Some(V4_LOOPBACK.into()), listener.local_addr().unwrap(), 2_000)
         .unwrap();
     let server = listener.accept(2_000).unwrap().unwrap();
     client.set_nodelay(true).unwrap();
@@ -214,4 +214,31 @@ fn loopback_and_own_addresses_are_internal_peers() {
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
         V4_LOOPBACK
     ));
+}
+
+/// macOS gives the loopback interface fe80::1; elsewhere there may be no link-local loopback, and the test passes.
+#[test]
+fn a_link_local_connect_binds_the_scoped_source_and_scopes_the_remote_with_it() {
+    let net = OsNetStack;
+    let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+    let Some((scope_id, listener)) = (1..=32).find_map(|scope_id| {
+        let address = ScopedAddress::new(IpAddr::V6(link_local), scope_id);
+        net.tcp_listen(address.socket_addr(0))
+            .ok()
+            .map(|listener| (scope_id, listener))
+    }) else {
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+
+    let client = net
+        .tcp_connect(
+            Some(ScopedAddress::new(IpAddr::V6(link_local), scope_id)),
+            SocketAddr::new(IpAddr::V6(link_local), port),
+            2_000,
+        )
+        .unwrap();
+    let server = listener.accept(2_000).unwrap().unwrap();
+
+    assert_eq!(server.peer_addr().unwrap(), client.local_addr().unwrap());
 }

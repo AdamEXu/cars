@@ -2,7 +2,7 @@
 // Derived from DiPlay (com/shilapi/xcertplay/network/TcpLiveness.kt) and ChairPlay (com/shilapi/xcertplay/network/TcpLiveness.kt).
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
-use super::{NetStack, TcpConn, TcpListen, UdpSock, canonical};
+use super::{NetStack, ScopedAddress, TcpConn, TcpListen, UdpSock, canonical, scoped_remote};
 use crate::NO_TIMEOUT_MILLIS;
 use crate::time::{deadline_after_millis, nano_time, remaining_millis};
 
@@ -79,13 +79,14 @@ impl NetStack for OsNetStack {
 
     fn tcp_connect(
         &self,
-        local: Option<IpAddr>,
+        local: Option<ScopedAddress>,
         remote: SocketAddr,
         timeout_millis: u64,
     ) -> std::io::Result<Box<dyn TcpConn>> {
+        let remote = scoped_remote(local, remote);
         let socket = Socket::new(Domain::for_address(remote), Type::STREAM, Some(Protocol::TCP))?;
-        if let Some(ip) = local {
-            socket.bind(&SocketAddr::new(ip, 0).into())?;
+        if let Some(local) = local {
+            socket.bind(&local.socket_addr(0).into())?;
         }
         if timeout_millis == 0 || timeout_millis == NO_TIMEOUT_MILLIS {
             socket.connect(&remote.into())?;

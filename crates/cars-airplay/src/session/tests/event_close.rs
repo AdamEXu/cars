@@ -302,7 +302,7 @@ impl NetStack for RecordingNet {
     }
     fn tcp_connect(
         &self,
-        _local: Option<IpAddr>,
+        _local: Option<cars_core::net::ScopedAddress>,
         _remote: SocketAddr,
         _timeout_millis: u64,
     ) -> std::io::Result<Box<dyn TcpConn>> {

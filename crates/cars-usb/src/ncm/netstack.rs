@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cars_core::net::{NetStack, TcpConn, TcpListen, UdpSock};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn, TcpListen, UdpSock};
 use cars_core::time::{deadline_after_millis, remaining_millis};
 use cars_core::{Closeable, Diag, NO_TIMEOUT_MILLIS};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Select, SendTimeoutError, Sender};
@@ -297,15 +297,16 @@ impl NetStack for NcmNetStack {
 
     fn tcp_connect(
         &self,
-        local: Option<IpAddr>,
+        local: Option<ScopedAddress>,
         remote: SocketAddr,
         timeout_millis: u64,
     ) -> std::io::Result<Box<dyn TcpConn>> {
         let inner = &self.inner;
         inner.check_open()?;
+        // The stack has one link, so every zone names it.
         let remote_endpoint = remote_endpoint(remote)?;
-        if let Some(ip) = local {
-            inner.bind_address(ip)?;
+        if let Some(local) = local {
+            inner.bind_address(local.address())?;
         }
         let timeout_millis = match timeout_millis {
             0 | NO_TIMEOUT_MILLIS => CONNECT_DEFAULT_TIMEOUT_MILLIS,
@@ -1462,6 +1463,23 @@ mod tests {
         server.write_all(b"RTSP/1.0 200 OK\r\n\r\n").unwrap();
         let read = client.read(&mut buf).unwrap();
         assert_eq!(&buf[..read], b"RTSP/1.0 200 OK\r\n\r\n");
+    }
+
+    #[test]
+    fn a_connect_from_the_scoped_host_address_reaches_a_scoped_peer() {
+        let pair = pair();
+        let listener = pair.b.tcp_listen(any_port(7001)).unwrap();
+        let local = ScopedAddress::new(IpAddr::V6(pair.a.host_address()), 7);
+        let SocketAddr::V6(mut remote) = at(&pair.b, 7001) else {
+            unreachable!()
+        };
+        remote.set_scope_id(7);
+
+        let client = pair.a.tcp_connect(Some(local), SocketAddr::V6(remote), 10_000).unwrap();
+        let server = listener.accept(10_000).unwrap().unwrap();
+
+        assert_eq!(server.peer_addr().unwrap().ip(), IpAddr::V6(pair.a.host_address()));
+        assert_eq!(client.peer_addr().unwrap(), at(&pair.b, 7001));
     }
 
     #[test]
