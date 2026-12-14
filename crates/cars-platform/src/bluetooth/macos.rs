@@ -501,9 +501,6 @@ fn handle(command: Command, links: &mut HashMap<u64, OpenLink>, next_id: &mut u6
                 links.insert(id, link);
                 id
             });
-            if let Err(error) = &result {
-                tracing::warn!("RFCOMM connect to {} failed: {error}", format_address(&address));
-            }
             if let Err(crossbeam_channel::SendError(Ok(id))) = reply.send(result)
                 && let Some(link) = links.remove(&id)
             {
@@ -694,36 +691,28 @@ fn open_service_channel<T>(
 fn open_paired<T>(
     listed_through_icloud: bool,
     mut open: impl FnMut() -> io::Result<T>,
-    mut pair: impl FnMut() -> io::Result<()>,
+    pair: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<T> {
-    let mut pairing = None;
     if listed_through_icloud {
         tracing::warn!("macOS knows this iPhone only through iCloud, which gives no Bluetooth link key; pairing it");
-        pairing = Some(pair());
+        pair().map_err(unpaired_error)?;
+        return open();
     }
-    let refused = match open() {
-        Ok(opened) => return Ok(opened),
-        Err(error) => error,
-    };
-    match pairing {
-        Some(Err(pair_error)) => Err(unpaired_error(&refused, pair_error)),
-        Some(Ok(())) => Err(refused),
-        None if status_of(&refused) == Some(K_IO_RETURN_ERROR) => {
+    match open() {
+        Err(refused) if status_of(&refused) == Some(K_IO_RETURN_ERROR) => {
             tracing::warn!("{refused}; pairing in case the Mac has no link key for the iPhone");
-            match pair() {
-                Ok(()) => open(),
-                Err(pair_error) => Err(unpaired_error(&refused, pair_error)),
-            }
+            pair().map_err(unpaired_error)?;
+            open()
         }
-        None => Err(refused),
+        result => result,
     }
 }
 
-fn unpaired_error(refused: &io::Error, pair_error: io::Error) -> io::Error {
+fn unpaired_error(pair_error: io::Error) -> io::Error {
     io::Error::new(
         pair_error.kind(),
         format!(
-            "{refused}: the Mac has no Bluetooth pairing with the iPhone, and pairing failed: {pair_error}; \
+            "the Mac has no Bluetooth pairing with the iPhone, and pairing failed: {pair_error}; \
              tap Pair on the iPhone if it asks (keep it unlocked with Settings > Bluetooth open) and start again"
         ),
     )
@@ -1777,26 +1766,37 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let text = error.to_string();
-        assert!(
-            text.contains("RFCOMM channel 1 on AA:BB:CC:DD:EE:FF failed: general error"),
-            "{text}"
-        );
+        assert!(text.contains("no Bluetooth pairing with the iPhone"), "{text}");
         assert!(text.contains("not confirmed"), "{text}");
         assert!(text.contains("tap Pair on the iPhone"), "{text}");
     }
 
     #[test]
-    fn a_failed_pairing_still_tries_the_channel_and_pairs_only_once() {
-        let mut pairings = 0;
-        let mut pair = || {
-            pairings += 1;
-            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "rejected"))
-        };
-        let opened = open_paired(true, || Ok(1), &mut pair);
-        assert_eq!(opened.unwrap(), 1);
-        let error = open_paired(true, || -> io::Result<u8> { Err(general_error(1)) }, &mut pair).unwrap_err();
+    fn a_failed_pairing_of_an_iphone_known_only_through_icloud_fails_without_opening_the_channel() {
+        let error = open_paired(
+            true,
+            || -> io::Result<u8> { panic!("opened a channel the failed pairing left without a link key") },
+            || Err(io::Error::new(io::ErrorKind::ConnectionRefused, "rejected")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
         assert!(error.to_string().contains("rejected"), "{error}");
-        assert_eq!(pairings, 2);
+    }
+
+    #[test]
+    fn a_failed_pairing_after_a_refused_channel_does_not_open_it_again() {
+        let mut opens = 0;
+        let error = open_paired(
+            false,
+            || -> io::Result<u8> {
+                opens += 1;
+                Err(general_error(1))
+            },
+            || Err(io::Error::new(io::ErrorKind::ConnectionRefused, "rejected")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("rejected"), "{error}");
+        assert_eq!(opens, 1);
     }
 
     #[test]
