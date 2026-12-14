@@ -28,6 +28,10 @@ file names the file it was derived from in its header.
 
 cars is a separate project, not affiliated with the authors of these projects.
 
+The HUD's text is set in Inter by The Inter Project Authors
+(https://github.com/rsms/inter), licensed under the SIL Open Font License 1.1;
+see crates/cars-app/assets/fonts/Inter-OFL.txt.
+
 CarPlay, iPhone, AirPlay, Siri and MFi are trademarks of Apple Inc. cars is not
 affiliated with, endorsed by or certified by Apple.
 

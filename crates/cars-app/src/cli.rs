@@ -49,6 +49,25 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "WxH", value_parser = parse_pixels, global = true)]
     pub(crate) cluster_size: Option<(u32, u32)>,
 
+    /// Show the HUD, a small always-on-top window with the next turn while the iPhone navigates, over the config
+    /// file's [hud] enabled.
+    #[arg(long, overrides_with = "no_hud", global = true)]
+    pub(crate) hud: bool,
+
+    /// Do not show the HUD for this run.
+    #[arg(long, overrides_with = "hud", global = true)]
+    pub(crate) no_hud: bool,
+
+    /// Write the phone's data as JSON lines to FILE, or to stdout with -.
+    ///
+    /// One object per line and per change: {"event": ..., "time_ms": ..., ...} where event is route (with the
+    /// next maneuver, distances, roads and arrival), lanes, now_playing, artwork (data_base64 holds the image),
+    /// call, communications, power or cleared (the session ended). Field names are snake_case, enumerations are
+    /// lowercase snake_case strings and missing values are null. The log goes to stderr, so stdout carries only
+    /// these lines.
+    #[arg(long, value_name = "FILE", global = true)]
+    pub(crate) data_json: Option<PathBuf>,
+
     /// The config file; its folder also holds the keys, pairings and logs.
     #[arg(long, value_name = "FILE", global = true)]
     pub(crate) config: Option<PathBuf>,
@@ -97,6 +116,14 @@ impl Cli {
 
     pub(crate) fn transport_or(&self, configured: Transport) -> Transport {
         self.transport.unwrap_or(configured)
+    }
+
+    pub(crate) fn hud_or(&self, configured: bool) -> bool {
+        match (self.hud, self.no_hud) {
+            (_, true) => false,
+            (true, _) => true,
+            _ => configured,
+        }
     }
 
     pub(crate) fn screen_overrides(&self) -> ScreenOverrides {
@@ -486,6 +513,30 @@ mod tests {
             "--cluster-size <WxH>",
         ] {
             assert!(help.contains(flag), "{flag}\n{help}");
+        }
+    }
+
+    #[test]
+    fn the_hud_flags_override_the_config_and_the_last_one_wins() {
+        assert!(parse(&["cars"]).hud_or(true));
+        assert!(!parse(&["cars"]).hud_or(false));
+        assert!(parse(&["cars", "--hud"]).hud_or(false));
+        assert!(!parse(&["cars", "--no-hud"]).hud_or(true));
+        assert!(parse(&["cars", "--no-hud", "--hud"]).hud_or(false));
+        assert!(!parse(&["cars", "--hud", "run", "--no-hud"]).hud_or(true));
+    }
+
+    #[test]
+    fn data_json_takes_a_file_or_stdout() {
+        assert_eq!(parse(&["cars"]).data_json, None);
+        assert_eq!(parse(&["cars", "--data-json", "-"]).data_json, Some(PathBuf::from("-")));
+        assert_eq!(
+            parse(&["cars", "run", "--data-json", "/tmp/cars.jsonl"]).data_json,
+            Some(PathBuf::from("/tmp/cars.jsonl"))
+        );
+        let help = refusal(&["cars", "--help"]);
+        for text in ["--hud", "--no-hud", "--data-json <FILE>", "now_playing", "stdout"] {
+            assert!(help.contains(text), "{text}\n{help}");
         }
     }
 

@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crossbeam_channel::Receiver;
 use parking_lot::Mutex;
 
 use super::types::{
@@ -71,6 +72,16 @@ impl PhoneDataBus {
     /// `listener` hears every change from now on, until the returned handle is closed.
     pub fn add_listener(&self, listener: impl Fn(&PhoneDataEvent) + Send + Sync + 'static) -> Registration {
         self.register(&self.listeners, Arc::new(listener))
+    }
+
+    /// Every change from now on as a channel, for a consumer on a thread of its own: listeners run on the protocol's
+    /// thread, which a slow consumer must not hold up. Closing the registration ends the channel.
+    pub fn subscribe(&self) -> (Registration, Receiver<PhoneDataEvent>) {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let registration = self.add_listener(move |event| {
+            let _ = sender.send(event.clone());
+        });
+        (registration, receiver)
     }
 
     /// `refresh` runs before every snapshot, until the returned handle is closed: a decoder whose values age (the next
@@ -323,6 +334,29 @@ mod tests {
         registration.close();
         bus.route(None);
         assert_eq!(None, bus.snapshot().route);
+    }
+
+    #[test]
+    fn a_subscription_hears_each_change_until_closed() {
+        let bus = PhoneDataBus::new();
+        let (registration, events) = bus.subscribe();
+        let route = RouteGuidance {
+            current_road: Some("Main St".to_owned()),
+            ..RouteGuidance::default()
+        };
+
+        bus.route(Some(route.clone()));
+        bus.clear();
+        registration.close();
+        bus.power(Some(Power::default()));
+
+        assert_eq!(
+            vec![
+                PhoneDataEvent::RouteChanged { route: Some(route) },
+                PhoneDataEvent::Cleared
+            ],
+            events.iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]

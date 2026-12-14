@@ -21,7 +21,7 @@ use cars_mfi::ch341::transport::Ch341I2cTransport;
 use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticationClient, MfiAuthenticator};
 use cars_session::carplay::config::CarPlayConfig;
-use cars_session::data::feed::NoPhoneDataTap;
+use cars_session::data::feed::PhoneDataTap;
 use cars_session::phone::{AltscreenCards, AltscreenContent, Dock, Insets, ScreenArea, TouchMode};
 use cars_session::wired::bootstrap::HostIds;
 use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
@@ -41,6 +41,7 @@ use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyCon
 use crate::input::touch_queue::TouchQueue;
 use crate::instance::{Acquired, InstanceLock};
 use crate::logging::{self, LogFile};
+use crate::phone_data::PhoneData;
 use crate::screenshot;
 use crate::stores;
 use crate::window::input::{InputEvent, PointerContact, PointerPhase};
@@ -71,7 +72,7 @@ pub(crate) fn main(cli: &Cli, log_file: Arc<LogFile>) -> anyhow::Result<()> {
         Command::Run => {
             let fonts = SystemFonts::preload();
             if cli.demo {
-                run_demo(&fonts)
+                run_demo(cli, &fonts)
             } else {
                 run(cli, &log_file, &fonts)
             }
@@ -79,10 +80,14 @@ pub(crate) fn main(cli: &Cli, log_file: Arc<LogFile>) -> anyhow::Result<()> {
     }
 }
 
-fn run_demo(fonts: &SystemFonts) -> anyhow::Result<()> {
+fn run_demo(cli: &Cli, fonts: &SystemFonts) -> anyhow::Result<()> {
     let factory = cars_media::video::screens::default_decoder_factory(Arc::new(|| true));
     let mut decoder = factory(cars_airplay::VideoCodec::H264, logging::diag())?;
-    window::demo::run_demo(
+    let data = PhoneData::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let route = crate::hud::demo::play(data.bus(), stop.clone())?;
+    let json = cli.data_json.as_deref().map(|path| data.write_json(path)).transpose()?;
+    let result = window::demo::run_demo(
         WindowConfig {
             title: format!("{APP_NAME} demo"),
             ..WindowConfig::default()
@@ -90,7 +95,12 @@ fn run_demo(fonts: &SystemFonts) -> anyhow::Result<()> {
         fonts,
         decoder.as_mut(),
         &window::demo::default_fixture_dir(),
-    )
+        cli.hud_or(true).then(|| data.bus()),
+    );
+    stop.store(true, Ordering::Release);
+    let _ = route.join();
+    drop(json);
+    result
 }
 
 /// The receiver: the settings, keys and pairings from the config folder, the MFi identity, the window on this (the
@@ -127,6 +137,10 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     let picture = (config.screen.width, config.screen.height);
     let controls = ControlsConfig::default();
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let phone_data = PhoneData::new();
+    if let Some(path) = &cli.data_json {
+        phone_data.write_json(path)?;
+    }
     let (window, run_window) = window::run_window(
         WindowConfig {
             title: MainTitle::opening(picture),
@@ -145,12 +159,24 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
         fonts,
         events_tx,
     )?;
+    if cli.hud_or(config.hud.enabled) {
+        window.show_hud(phone_data.bus());
+    }
     let microphone = config.audio.microphone.then(|| audio.microphone());
     let volume = Arc::new(Volume::new(Volume::MAX, false));
     let sink = media_sink(Arc::new(window.clone()), audio, microphone, volume.clone())?;
     let listener: Arc<dyn AirPlaySessionListener> = Arc::new(AppSessions);
     let read_config = settings_reader(&config_path, &session, screen_overrides, cluster_overrides);
-    let connection = plan.connection(&session, read_config, &sink, &listener, &mfi, &usb, &config_dir)?;
+    let connection = plan.connection(
+        &session,
+        read_config,
+        &sink,
+        &listener,
+        &phone_data.tap(),
+        &mfi,
+        &usb,
+        &config_dir,
+    )?;
     let core = AppCore::start(CoreParts {
         window: Arc::new(window.clone()),
         sink,
@@ -663,6 +689,7 @@ impl TransportPlan {
         read_config: ReadConfig,
         sink: &Arc<CarPlayMediaSink>,
         listener: &Arc<dyn AirPlaySessionListener>,
+        data: &Arc<dyn PhoneDataTap>,
         mfi: &Arc<dyn MfiAuthenticator>,
         usb: &UsbProbe,
         config_dir: &Path,
@@ -670,9 +697,9 @@ impl TransportPlan {
         let wired = || -> anyhow::Result<Arc<dyn PhoneConnection>> {
             let parts = wired_parts(mfi, usb, config_dir)?;
             let host_ids = stores::load_host_ids(config_dir)?;
-            Ok(wired_connection(session, sink, listener, parts, host_ids))
+            Ok(wired_connection(session, sink, listener, data, parts, host_ids))
         };
-        let wireless = || wireless_connection(session, read_config.clone(), sink, listener, mfi);
+        let wireless = || wireless_connection(session, read_config.clone(), sink, listener, data, mfi);
         Ok(match self {
             Self::Wired => wired()?,
             Self::Wireless => wireless(),
@@ -723,6 +750,7 @@ fn wired_connection(
     session: &SessionConfig,
     sink: &Arc<CarPlayMediaSink>,
     listener: &Arc<dyn AirPlaySessionListener>,
+    data: &Arc<dyn PhoneDataTap>,
     parts: Arc<dyn WiredParts>,
     host_ids: HostIds,
 ) -> Arc<dyn PhoneConnection> {
@@ -730,7 +758,7 @@ fn wired_connection(
         session.clone(),
         sink.clone() as Arc<dyn MediaSink>,
         listener.clone(),
-        Arc::new(NoPhoneDataTap),
+        data.clone(),
         cars_session::wired::bootstrap::RETRY_DELAY_MILLIS,
         parts,
         host_ids,
@@ -743,6 +771,7 @@ fn wireless_connection(
     read_config: ReadConfig,
     sink: &Arc<CarPlayMediaSink>,
     listener: &Arc<dyn AirPlaySessionListener>,
+    data: &Arc<dyn PhoneDataTap>,
     mfi: &Arc<dyn MfiAuthenticator>,
 ) -> Arc<dyn PhoneConnection> {
     let mfi = mfi.clone();
@@ -751,7 +780,7 @@ fn wireless_connection(
         session.clone(),
         sink.clone() as Arc<dyn MediaSink>,
         listener.clone(),
-        Arc::new(NoPhoneDataTap),
+        data.clone(),
         WirelessCarPlay::new(session, keyframes(sink)),
         cars_session::wireless::bootstrap::RETRY_DELAY_MILLIS,
         Arc::new(move || {
@@ -1891,6 +1920,7 @@ mod tests {
     use cars_crypto::OsRandom;
     use cars_iap2::{CsmSession, Iap2WirelessControlResult, WirelessControlArgs};
     use cars_mfi::MfiError;
+    use cars_session::data::feed::NoPhoneDataTap;
     use cars_session::{
         MediaKey, PhoneControl, SessionError, WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager,
     };

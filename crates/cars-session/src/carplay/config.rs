@@ -164,6 +164,7 @@ mod tests {
         assert_eq!(wireless.car_play_usb_interface_number, 3);
         assert!(wireless.wireless.is_none());
         assert!(!wireless.location_information_enabled);
+        assert!(wireless.route_guidance_enabled);
         wireless.validate().unwrap();
         assert_eq!(
             CarPlayConfig::identification("cars", "020000000002").serial_number,
