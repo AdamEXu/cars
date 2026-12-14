@@ -386,7 +386,7 @@ mod tests {
     use crate::renderer::test_support::lines;
     use crate::video::nal::fixtures::{avc_frame, avc_parameter_sets, hevc_parameter_sets, read};
     use crate::video::screens::DecoderFactory;
-    use crate::{PcmLine, PixelFormat, VideoDecoder, VideoFrame};
+    use crate::{ColorSpace, PcmLine, PixelFormat, VideoDecoder, VideoFrame};
 
     type Events = Arc<Mutex<Vec<String>>>;
 
@@ -445,6 +445,7 @@ mod tests {
                 planes: vec![vec![0; 4], vec![0], vec![0]],
                 strides: vec![2, 1, 1],
                 sender_nanos: 0,
+                color: ColorSpace::default(),
             }])
         }
     }

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use cars_core::Closeable;
 
 pub use sink::CarPlayMediaSink;
-pub use video::{PixelFormat, VideoDecoder, VideoFrame};
+pub use video::{ColorMatrix, ColorRange, ColorSpace, PixelFormat, VideoDecoder, VideoFrame};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {

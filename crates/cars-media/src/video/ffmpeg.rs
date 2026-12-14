@@ -10,12 +10,12 @@ use ffmpeg::codec::{self, Id};
 use ffmpeg::ffi;
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling;
-use ffmpeg::util::frame;
+use ffmpeg::util::{color, frame};
 use ffmpeg_next as ffmpeg;
 
 use super::nal::is_random_access;
 use super::openh264::pack_plane;
-use super::{PixelFormat, VideoDecoder, VideoFrame};
+use super::{ColorMatrix, ColorRange, ColorSpace, PixelFormat, VideoDecoder, VideoFrame};
 use crate::MediaError;
 
 /// The GPU video decoding FFmpeg offers on a system: its device type, the pixel format of the frames it decodes into,
@@ -286,6 +286,13 @@ impl VideoDecoder for FfmpegDecoder {
             self.reported_hardware = None;
         } else {
             self.decoder.flush();
+            // FFmpeg's H.264 decoder only overwrites these when an SPS signals them, so a new stream without VUI
+            // would inherit the last stream's.
+            unsafe {
+                let raw = self.decoder.as_mut_ptr();
+                (*raw).color_range = ffi::AVColorRange::AVCOL_RANGE_UNSPECIFIED;
+                (*raw).colorspace = ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED;
+            }
         }
         self.parameter_sets = (!annex_b_parameter_sets.is_empty()).then(|| annex_b_parameter_sets.to_vec());
         self.prepend_parameters = true;
@@ -343,7 +350,7 @@ fn copy_frame(
     converted: &mut frame::Video,
 ) -> Result<VideoFrame, String> {
     let (width, height) = (source.width(), source.height());
-    match source.format() {
+    let mut frame = match source.format() {
         Pixel::YUV420P | Pixel::YUVJ420P => pack(source, PixelFormat::I420),
         Pixel::NV12 => pack(source, PixelFormat::Nv12),
         format => {
@@ -372,7 +379,9 @@ fn copy_frame(
                 .map_err(|error| format!("incomplete converted video frame: {error}"))?;
             pack(converted, PixelFormat::I420)
         }
-    }
+    }?;
+    frame.color = color_of(source);
+    Ok(frame)
 }
 
 fn pack(source: &frame::Video, format: PixelFormat) -> Result<VideoFrame, String> {
@@ -404,7 +413,21 @@ fn pack(source: &frame::Video, format: PixelFormat) -> Result<VideoFrame, String
         planes,
         strides: layout.iter().map(|&(plane_width, _)| plane_width).collect(),
         sender_nanos: 0,
+        color: ColorSpace::default(),
     })
+}
+
+fn color_of(source: &frame::Video) -> ColorSpace {
+    let full = source.color_range() == color::Range::JPEG || source.format() == Pixel::YUVJ420P;
+    let matrix = match source.color_space() {
+        color::Space::BT709 => ColorMatrix::Bt709,
+        color::Space::FCC | color::Space::BT470BG | color::Space::SMPTE170M => ColorMatrix::Bt601,
+        _ => ColorMatrix::default(),
+    };
+    ColorSpace {
+        range: if full { ColorRange::Full } else { ColorRange::Limited },
+        matrix,
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +455,25 @@ mod tests {
                 vec![320 * 240, 160 * 120, 160 * 120]
             );
         }
+    }
+
+    #[test]
+    fn frames_carry_the_color_their_stream_signals() {
+        let mut decoder = software(VideoCodec::H264);
+        let units = annex_b_units(&read("h264/carplay-home.h264"));
+        decoder.configure(VideoCodec::H264, &units[..2].concat()).unwrap();
+        let frames = decoder.decode(&units[2]).unwrap();
+        assert_eq!(
+            frames[0].color,
+            ColorSpace {
+                range: ColorRange::Full,
+                matrix: ColorMatrix::Bt601,
+            }
+        );
+
+        decoder.configure(VideoCodec::H264, &avc_parameter_sets()).unwrap();
+        let frames = decoder.decode(&avc_frame(0)).unwrap();
+        assert_eq!(frames[0].color, ColorSpace::BT709_LIMITED);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use anyhow::{Context as _, anyhow, bail};
-use cars_media::{PixelFormat, VideoFrame};
+use cars_media::{ColorSpace, PixelFormat, VideoFrame};
 use winit::window::Window;
 
 use super::input::letterbox;
@@ -17,7 +17,7 @@ const MODE_I420: u32 = 0;
 const MODE_NV12: u32 = 1;
 const MODE_RGBA: u32 = 2;
 const MODE_SOLID: u32 = 3;
-const PARAMS_SIZE: u64 = 32;
+const PARAMS_SIZE: u64 = 80;
 const PLACEHOLDER_RGB: [f32; 3] = [0.17, 0.17, 0.18];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +100,7 @@ struct Planes {
     key: PlaneKey,
     textures: Vec<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
+    color: ColorSpace,
 }
 
 /// Draws the newest picture letterboxed into the window's surface, black around it, or the placeholder
@@ -307,9 +308,10 @@ impl Renderer {
         if self.planes.as_ref().map(|planes| planes.key) != Some(key) {
             self.planes = Some(self.create_planes(key, &specs));
         }
-        let Some(planes) = &self.planes else {
+        let Some(planes) = &mut self.planes else {
             return Ok(());
         };
+        planes.color = frame.color;
         for ((spec, texture), data) in specs.iter().zip(&planes.textures).zip(&frame.planes) {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -352,16 +354,20 @@ impl Renderer {
                 return;
             }
         };
-        let (bind_group, mode, picture) = match &self.planes {
+        let (bind_group, mode, picture, color) = match &self.planes {
             Some(planes) => (
                 &planes.bind_group,
                 mode_of(planes.key.format),
                 (planes.key.width, planes.key.height),
+                planes.color,
             ),
-            None => (&self.blank, MODE_SOLID, placeholder),
+            None => (&self.blank, MODE_SOLID, placeholder, ColorSpace::default()),
         };
-        self.queue
-            .write_buffer(&self.params, 0, &params_bytes(mode, self.srgb_target, PLACEHOLDER_RGB));
+        self.queue.write_buffer(
+            &self.params,
+            0,
+            &params_bytes(mode, self.srgb_target, PLACEHOLDER_RGB, color),
+        );
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -428,6 +434,7 @@ impl Renderer {
             key,
             textures,
             bind_group,
+            color: ColorSpace::default(),
         }
     }
 }
@@ -444,18 +451,12 @@ fn mode_of(format: PixelFormat) -> u32 {
     }
 }
 
-fn params_bytes(mode: u32, srgb_target: bool, color: [f32; 3]) -> [u8; PARAMS_SIZE as usize] {
+fn params_bytes(mode: u32, srgb_target: bool, color: [f32; 3], yuv: ColorSpace) -> [u8; PARAMS_SIZE as usize] {
     let mut bytes = [0u8; PARAMS_SIZE as usize];
-    let words = [
-        mode,
-        u32::from(srgb_target),
-        0,
-        0,
-        color[0].to_bits(),
-        color[1].to_bits(),
-        color[2].to_bits(),
-        1.0f32.to_bits(),
-    ];
+    let header = [mode, u32::from(srgb_target), 0, 0];
+    let solid = [color[0], color[1], color[2], 1.0].map(f32::to_bits);
+    let rows = yuv.yuv_to_rgb_rows().into_iter().flatten().map(f32::to_bits);
+    let words = header.into_iter().chain(solid).chain(rows);
     for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         *chunk = word.to_le_bytes();
     }
@@ -547,6 +548,7 @@ mod tests {
             planes,
             strides,
             sender_nanos: 0,
+            color: ColorSpace::default(),
         }
     }
 
@@ -596,11 +598,19 @@ mod tests {
 
     #[test]
     fn params_layout_matches_the_shader() {
-        let bytes = params_bytes(MODE_SOLID, true, [0.5, 0.25, 1.0]);
+        let yuv = ColorSpace {
+            range: cars_media::ColorRange::Full,
+            matrix: cars_media::ColorMatrix::Bt601,
+        };
+        let bytes = params_bytes(MODE_SOLID, true, [0.5, 0.25, 1.0], yuv);
         assert_eq!(&bytes[0..4], &3u32.to_le_bytes());
         assert_eq!(&bytes[4..8], &1u32.to_le_bytes());
         assert_eq!(&bytes[16..20], &0.5f32.to_le_bytes());
         assert_eq!(&bytes[28..32], &1.0f32.to_le_bytes());
+        let rows = yuv.yuv_to_rgb_rows();
+        assert_eq!(&bytes[32..36], &rows[0][0].to_le_bytes());
+        assert_eq!(&bytes[56..60], &rows[1][2].to_le_bytes());
+        assert_eq!(&bytes[76..80], &rows[2][3].to_le_bytes());
     }
 
     #[test]
