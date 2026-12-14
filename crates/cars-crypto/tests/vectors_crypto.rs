@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 #[allow(dead_code)]
-#[path = "../../cars-plist/tests/vectors_json.rs"]
+#[path = "../../cars-plist/tests/support/vectors_json.rs"]
 mod vectors_json;
 
 use cars_crypto::{

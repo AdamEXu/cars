@@ -4,10 +4,9 @@
 #![allow(clippy::unwrap_used)]
 
 #[allow(dead_code)]
-#[path = "../../cars-plist/tests/vectors_json.rs"]
+#[path = "../../cars-plist/tests/support/vectors_json.rs"]
 mod vectors_json;
 
-use std::collections::{HashMap, HashSet};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -23,15 +22,14 @@ use cars_airplay::pairing::tlv8::{TYPE_ENCRYPTED_DATA, TYPE_PUBLIC_KEY, Tlv8Code
 use cars_airplay::rtsp::{HeaderMap, Response, RtspMessage};
 use cars_airplay::screen_stream::ScreenCodec;
 use cars_airplay::{
-    AirPlayConfig, AirPlayDisplayConfig, AirPlayError, AirPlayIdentity, AirPlayInfoPlist, AirPlayInsets,
+    AirPlayConfig, AirPlayDisplayConfig, AirPlayError, AirPlayIcon, AirPlayIdentity, AirPlayInfoPlist, AirPlayInsets,
     AirPlayViewArea, PairingStore,
 };
-use cars_core::bytes::to_hex_string;
 use cars_core::net::{NetStack, OsNetStack};
 use cars_core::no_diag;
 use cars_crypto::{
-    FixedRandom, chacha_open, chacha_seal, ed25519_generate, hkdf_sha512, nonce_label, nonce64, sha256,
-    x25519_generate, x25519_shared,
+    FixedRandom, chacha_open, chacha_seal, ed25519_generate, hkdf_sha512, nonce_label, nonce64, x25519_generate,
+    x25519_shared,
 };
 use cars_mfi::{MfiAuthenticator, MfiError};
 use cars_plist::{Value, bplist};
@@ -429,180 +427,96 @@ fn default_info_matches_the_unpatched_jvm_vector_with_the_chairplay_icon_flag() 
     case.assert_bytes("encoded", &bplist::encode(&Value::Dict(info)).unwrap());
 }
 
-fn compact_display_value(value: &Value) -> String {
-    match value {
-        Value::Bool(value) => format!("Boolean {value}"),
-        Value::Int(value) => format!("Int {value}"),
-        Value::UInt(value) => format!("Int {value}"),
-        Value::String(value) => format!("\"{value}\""),
-        Value::Dict(fields) => {
-            let fields: Vec<_> = fields
-                .iter()
-                .map(|(key, value)| format!("{key}={}", compact_display_value(value)))
-                .collect();
-            format!("{{{}}}", fields.join(", "))
-        }
-        _ => panic!("unexpected display plist value {value:?}"),
+fn info_insets(input: &Json<'_>) -> AirPlayInsets {
+    AirPlayInsets {
+        top: input.field("top").int(),
+        bottom: input.field("bottom").int(),
+        left: input.field("left").int(),
+        right: input.field("right").int(),
     }
 }
 
-fn display_lines(info: &Value) -> String {
-    let mut lines = Vec::new();
-    for display in info.get("displays").unwrap().as_array().unwrap() {
-        lines.push("  display".to_owned());
-        for (field, value) in display.as_dict().unwrap() {
-            if let Value::Array(items) = value {
-                lines.push(format!("    {field}:"));
-                lines.extend(
-                    items
-                        .iter()
-                        .map(|item| format!("      {}", compact_display_value(item))),
-                );
-            } else {
-                lines.push(format!("    {field}: {}", compact_display_value(value)));
-            }
-        }
+fn info_view_area(input: &Json<'_>) -> AirPlayViewArea {
+    AirPlayViewArea {
+        width: input.field("width").int(),
+        height: input.field("height").int(),
+        origin_x: input.field("originX").int(),
+        origin_y: input.field("originY").int(),
+        dock_edge: input.get("dockEdge").map(Json::int),
+        safe_area: input.get("safeArea").map(info_insets),
     }
-    lines.join("\n")
 }
 
-fn transcript_config(scenario: &str) -> AirPlayConfig {
-    let mut main = AirPlayDisplayConfig::new(1280, 720).with_corner_masks(Some(true));
-    main.primary_input_device = 3;
-    main.features = Some(2);
-
-    let mac = "9E:72:EA:0C:F4:95";
-    let names_and_codecs = scenario == "codecs, audio, keyboard, names";
-    let mut config = AirPlayConfig::new(
-        if names_and_codecs {
-            "Гараж CarPlay"
-        } else {
-            "ChairPlay"
-        },
-        mac,
-        mac,
-        "950.7.1",
-        main,
-    );
-    config.oem_label = if names_and_codecs { "Garage" } else { "ChairPlay" }.to_owned();
-    config.hevc = !names_and_codecs;
-    config.microphone = true;
-    config.main_buffered_audio = !names_and_codecs;
-
-    let main = &mut config.main;
-    match scenario {
-        "defaults"
-        | "touch off, dock auto"
-        | "window apart"
-        | "altscreen off with its areas set"
-        | "codecs, audio, keyboard, names" => {}
-        "800x480, safe insets, dock driver" => {
-            main.width_pixels = 800;
-            main.height_pixels = 480;
-            main.safe_area = Some(AirPlayInsets {
-                top: 10,
-                bottom: 20,
-                left: 40,
-                right: 0,
-            });
-            main.main_display_disable_safe_area = false;
-            main.view_areas = Some(vec![AirPlayViewArea {
-                dock_edge: Some(AirPlayInfoPlist::DOCK_EDGE_DRIVER_SIDE),
-                ..AirPlayViewArea::new(800, 480)
-            }]);
-        }
-        "rounded corners" => {
-            *main = main.clone().with_corner_masks(None);
-        }
-        "rounded corners, a safe area drawn inside" => {
-            *main = main.clone().with_corner_masks(None);
-            main.safe_area = Some(AirPlayInsets {
-                left: 60,
-                ..AirPlayInsets::default()
-            });
-            main.safe_area_draw_outside = Some(false);
-        }
-        "square corners with a safe area" => {
-            main.safe_area = Some(AirPlayInsets {
-                top: 30,
-                right: 12,
-                ..AirPlayInsets::default()
-            });
-            main.main_display_disable_safe_area = false;
-        }
-        "dock bottom, swipe, right-hand drive" => {
-            main.primary_input_device = 1;
-            main.features = Some(10);
-            main.view_areas = Some(vec![AirPlayViewArea {
-                dock_edge: Some(AirPlayInfoPlist::DOCK_EDGE_BOTTOM),
-                ..AirPlayViewArea::new(1280, 720)
-            }]);
-            config.right_hand_drive = true;
-        }
-        "tap" => {
-            main.primary_input_device = 1;
-            main.features = Some(6);
-        }
-        "size from ppi, 30 fps" => {
-            main.width_pixels = 1920;
-            main.height_pixels = 1080;
-            main.width_physical_mm = Some(305);
-            main.height_physical_mm = Some(171);
-            main.fps = 30;
-        }
-        "physical size" => {
-            main.width_physical_mm = Some(250);
-            main.height_physical_mm = Some(120);
-        }
-        "physical width" => {
-            main.width_physical_mm = Some(300);
-        }
-        _ => panic!("unhandled /info transcript scenario {scenario:?}"),
+fn info_display(input: &Json<'_>) -> AirPlayDisplayConfig {
+    AirPlayDisplayConfig {
+        width_pixels: input.field("widthPixels").int(),
+        height_pixels: input.field("heightPixels").int(),
+        width_physical_mm: input.get("widthPhysicalMm").map(Json::int),
+        height_physical_mm: input.get("heightPhysicalMm").map(Json::int),
+        fps: input.field("fps").int(),
+        primary_input_device: input.field("primaryInputDevice").int(),
+        view_area: input.get("viewArea").map(info_insets),
+        safe_area: input.get("safeArea").map(info_insets),
+        safe_area_draw_outside: input.get("safeAreaDrawOutside").map(Json::bool),
+        initial_url: input.get("initialUrl").map(|value| value.text().to_owned()),
+        features: input.get("features").map(Json::int),
+        view_areas: input
+            .get("viewAreas")
+            .map(|areas| areas.array().iter().map(info_view_area).collect()),
+        initial_view_area: input.field("initialViewArea").int(),
+        main_display_corner_masks: input.get("mainDisplayCornerMasks").map(Json::bool),
+        use_iphone_corner_mask: input.field("useIphoneCornerMask").bool(),
+        main_display_disable_safe_area: input.field("mainDisplayDisableSafeArea").bool(),
     }
-    config
+}
+
+fn info_config(input: &Json<'_>) -> AirPlayConfig {
+    AirPlayConfig {
+        device_name: input.field("deviceName").text().to_owned(),
+        device_id: input.field("deviceId").text().to_owned(),
+        bt_mac: input.field("btMac").text().to_owned(),
+        source_version: input.field("sourceVersion").text().to_owned(),
+        main: info_display(input.field("main")),
+        cluster: input.get("cluster").map(info_display),
+        right_hand_drive: input.field("rightHandDrive").bool(),
+        port: input.field("port").int(),
+        entertainment_sample_rate: input.field("entertainmentSampleRate").int(),
+        hevc: input.field("hevc").bool(),
+        disable_audio_output: input.field("disableAudioOutput").bool(),
+        microphone: input.field("microphone").bool(),
+        microphone_opus: input.field("microphoneOpus").bool(),
+        manufacturer: input.field("manufacturer").text().to_owned(),
+        model: input.field("model").text().to_owned(),
+        oem_label: input.field("oemLabel").text().to_owned(),
+        icons: vec![AirPlayIcon {
+            width_pixels: 1,
+            height_pixels: 1,
+            data: include_bytes!("../../../testdata/airplay/info-icon.png").to_vec(),
+        }],
+        video_in_car: input.field("videoInCar").bool(),
+        main_buffered_audio: input.field("mainBufferedAudio").bool(),
+        speech_without_8_and_16_khz: input.field("speechWithout8And16Khz").bool(),
+        call_at_call_rate: input.field("callAtCallRate").bool(),
+        keyboard_input: false,
+    }
 }
 
 #[test]
-fn info_display_transcript_without_keyboard_or_cluster() {
-    let transcript = include_str!("../../../testdata/airplay/info-transcript.txt");
-    let mut hashes = HashMap::new();
-    let mut tested = 0;
-    for section in transcript.split("## ").skip(1) {
-        let (scenario, body) = section.split_once('\n').unwrap();
-        if !body.lines().next().unwrap().contains("cluster=null") {
-            continue;
-        }
-        let (head, display) = body.split_once("\n  display\n").unwrap();
-        let recorded_hash = head.lines().find_map(|line| line.strip_prefix("  /info ")).unwrap();
-        let (fields, _) = display.split_once("\nairPlayNow as airPlay").unwrap();
-        let expected = fields
-            .lines()
-            .map(|line| {
-                // ChairPlay ORs the handwriting bit into the display features as a Kotlin Long.
-                if let Some(bits) = line.strip_prefix("    features: Long ") {
-                    let bits: u64 = bits.parse().unwrap();
-                    assert_ne!(bits & 0x10, 0);
-                    format!("    features: Int {}", bits & !0x10)
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+fn info_matches_each_kotlin_transcript_scenario() {
+    let cases = Json::cases(include_str!("../../../testdata/vectors/info.json"));
+    let scenarios: Vec<_> = include_str!("../../../testdata/airplay/info-transcript.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .collect();
+    let captured: Vec<_> = cases.iter().map(|case| case.field("name").text()).collect();
+    assert_eq!(captured, scenarios);
 
-        let info = Value::Dict(AirPlayInfoPlist::build(&transcript_config(scenario)));
-        let wire = bplist::encode(&info).unwrap();
-        let decoded = bplist::decode(&wire).unwrap();
-        assert_eq!(display_lines(&decoded), format!("  display\n{expected}"), "{scenario}");
-        // The stock icon changes the hash, but cases producing the same bytes must still agree.
-        let hash = to_hex_string(&sha256(&[&wire])[..8]);
-        assert_eq!(
-            hashes.entry(recorded_hash).or_insert_with(|| hash.clone()),
-            &hash,
-            "{scenario}"
-        );
-        tested += 1;
+    for case in &cases {
+        let config = info_config(case.field("inputs").field("config"));
+        let info = AirPlayInfoPlist::build(&config);
+        if case.field("name").text() == "the next connection, the file edited after the start" {
+            assert_eq!(info.get("name").and_then(Value::as_str), Some("First"));
+        }
+        case.assert_bytes("encoded", &bplist::encode(&Value::Dict(info)).unwrap());
     }
-    assert_eq!(tested, 14);
-    assert_eq!(hashes.values().collect::<HashSet<_>>().len(), hashes.len());
 }

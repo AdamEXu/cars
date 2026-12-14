@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 #[allow(dead_code)]
+#[path = "support/vectors_json.rs"]
 mod vectors_json;
 
 use cars_plist::{Value, bplist};
