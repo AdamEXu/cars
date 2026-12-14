@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/airplay/VideoInCar.kt).
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine as _;
 use cars_plist::{Dict, Value, dict};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoPlaybackDelivery {
@@ -20,11 +21,42 @@ struct AvailabilityState {
     feature_enabled: bool,
     event_ready: bool,
     last_sent: Option<bool>,
+    sending: bool,
+    epoch: u64,
+}
+
+enum Step {
+    Done(VideoPlaybackDelivery),
+    Send(bool),
+}
+
+impl AvailabilityState {
+    fn plan(&self) -> Step {
+        let Some(next) = self.desired else {
+            return Step::Done(VideoPlaybackDelivery::Queued);
+        };
+        if !self.feature_enabled || !self.event_ready {
+            return Step::Done(VideoPlaybackDelivery::Queued);
+        }
+        if self.last_sent == Some(next) {
+            return Step::Done(VideoPlaybackDelivery::Unchanged);
+        }
+        Step::Send(next)
+    }
+
+    fn forget_sent(&mut self) {
+        self.last_sent = None;
+        self.epoch += 1;
+    }
 }
 
 /// Keeps the latest parked-state decision until both SETUP has enabled video playback and the
 /// encrypted AirPlay event channel is ready. AirPlay establishes those asynchronously, so dropping
 /// an early update can leave the iPhone in audio-only mode for the rest of the session.
+///
+/// The send callback runs without the state lock held, so it may call back into this object. A call
+/// made while another thread (or the callback itself) is sending only records its change; the
+/// sending thread re-evaluates once its send returns.
 pub struct VideoPlaybackAvailability {
     send: Box<dyn Fn(bool) -> bool + Send + Sync>,
     state: Mutex<AvailabilityState>,
@@ -41,7 +73,7 @@ impl VideoPlaybackAvailability {
     pub fn set_desired(&self, allowed: bool) -> VideoPlaybackDelivery {
         let mut state = self.state.lock();
         state.desired = Some(allowed);
-        self.flush(&mut state)
+        self.flush(state)
     }
 
     pub fn set_feature_enabled(&self, enabled: bool) -> VideoPlaybackDelivery {
@@ -49,10 +81,10 @@ impl VideoPlaybackAvailability {
         if state.feature_enabled != enabled {
             state.feature_enabled = enabled;
             if !enabled {
-                state.last_sent = None;
+                state.forget_sent();
             }
         }
-        self.flush(&mut state)
+        self.flush(state)
     }
 
     pub fn set_event_ready(&self, ready: bool) -> VideoPlaybackDelivery {
@@ -60,27 +92,42 @@ impl VideoPlaybackAvailability {
         if state.event_ready != ready {
             state.event_ready = ready;
             if !ready {
-                state.last_sent = None;
+                state.forget_sent();
             }
         }
-        self.flush(&mut state)
+        self.flush(state)
     }
 
-    fn flush(&self, state: &mut AvailabilityState) -> VideoPlaybackDelivery {
-        let Some(next) = state.desired else {
-            return VideoPlaybackDelivery::Queued;
-        };
-        if !state.feature_enabled || !state.event_ready {
+    fn flush<'a>(&'a self, mut state: MutexGuard<'a, AvailabilityState>) -> VideoPlaybackDelivery {
+        if state.sending {
             return VideoPlaybackDelivery::Queued;
         }
-        if state.last_sent == Some(next) {
-            return VideoPlaybackDelivery::Unchanged;
-        }
-        if (self.send)(next) {
-            state.last_sent = Some(next);
-            VideoPlaybackDelivery::Sent
-        } else {
-            VideoPlaybackDelivery::Queued
+        let mut delivered = None;
+        loop {
+            let next = match state.plan() {
+                Step::Done(outcome) => return delivered.unwrap_or(outcome),
+                Step::Send(next) => next,
+            };
+            let epoch = state.epoch;
+            state.sending = true;
+            drop(state);
+            let sent = catch_unwind(AssertUnwindSafe(|| (self.send)(next)));
+            state = self.state.lock();
+            state.sending = false;
+            let sent = match sent {
+                Ok(sent) => sent,
+                Err(payload) => {
+                    drop(state);
+                    resume_unwind(payload);
+                }
+            };
+            if !sent {
+                return delivered.unwrap_or(VideoPlaybackDelivery::Queued);
+            }
+            if state.epoch == epoch {
+                state.last_sent = Some(next);
+            }
+            delivered = Some(VideoPlaybackDelivery::Sent);
         }
     }
 }
@@ -480,6 +527,51 @@ mod tests {
         writable.store(true, Ordering::SeqCst);
         assert_eq!(availability.set_event_ready(true), VideoPlaybackDelivery::Sent);
         assert_eq!(*attempts.lock(), vec![true, true]);
+    }
+
+    #[test]
+    fn the_send_callback_may_call_back_into_the_availability() {
+        let availability: Arc<std::sync::OnceLock<VideoPlaybackAvailability>> = Arc::new(std::sync::OnceLock::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let inner = availability.clone();
+        let target = sent.clone();
+        let created = availability.set(VideoPlaybackAvailability::new(move |allowed| {
+            target.lock().push(allowed);
+            if allowed {
+                inner.get().unwrap().set_desired(false);
+            }
+            true
+        }));
+        assert!(created.is_ok());
+        let availability = availability.get().unwrap();
+
+        availability.set_desired(true);
+        availability.set_feature_enabled(true);
+        assert_eq!(availability.set_event_ready(true), VideoPlaybackDelivery::Sent);
+        assert_eq!(*sent.lock(), vec![true, false]);
+    }
+
+    #[test]
+    fn a_panicking_send_does_not_wedge_later_updates() {
+        let armed = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let availability = {
+            let armed = armed.clone();
+            let sent = sent.clone();
+            VideoPlaybackAvailability::new(move |allowed| {
+                assert!(!armed.load(Ordering::SeqCst), "send failed");
+                sent.lock().push(allowed);
+                true
+            })
+        };
+        availability.set_desired(true);
+        availability.set_feature_enabled(true);
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| availability.set_event_ready(true)));
+        assert!(outcome.is_err());
+
+        armed.store(false, Ordering::SeqCst);
+        assert_eq!(availability.set_desired(true), VideoPlaybackDelivery::Sent);
+        assert_eq!(*sent.lock(), vec![true]);
     }
 
     #[test]

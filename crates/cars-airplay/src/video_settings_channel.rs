@@ -172,10 +172,12 @@ impl Closeable for VideoSettingsChannel {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(socket) = self.socket.lock().take() {
+        let socket = self.socket.lock().take();
+        if let Some(socket) = socket {
             socket.shutdown();
         }
-        if let Some(server) = self.server.lock().take() {
+        let server = self.server.lock().take();
+        if let Some(server) = server {
             server.close();
         }
     }
