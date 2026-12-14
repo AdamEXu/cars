@@ -2,12 +2,14 @@
 // Derived from ChairPlay (io/github/numberonebot/chairplay/log/AppLog.kt, io/github/numberonebot/chairplay/session/TraceRedaction.kt).
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cars_core::{DiagLevel, diag_level};
 use parking_lot::Mutex;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
@@ -19,7 +21,7 @@ pub(crate) const LOG_DIR: &str = "logs";
 pub(crate) const LOG_PREFIX: &str = "cars";
 const KEPT: usize = 10;
 const EARLY_MAX: usize = 1000;
-const TRACE_MARK: &str = "TRACE ";
+const REDACTED: &str = " [body redacted]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum LogLevel {
@@ -242,12 +244,18 @@ fn env_filter(level: Option<LogLevel>) -> EnvFilter {
     }
 }
 
+/// Colour only for a terminal that has not asked for none (no-color.org).
+fn colours(terminal: bool, no_color: Option<&OsStr>) -> bool {
+    terminal && no_color.is_none_or(OsStr::is_empty)
+}
+
 fn subscriber(
     level: Option<LogLevel>,
     file: &Arc<LogFile>,
     stderr: bool,
 ) -> impl tracing::Subscriber + Send + Sync + 'static {
-    let stderr_layer = stderr.then(|| tracing_subscriber::fmt::layer().with_writer(io::stderr));
+    let ansi = colours(io::stderr().is_terminal(), std::env::var_os("NO_COLOR").as_deref());
+    let stderr_layer = stderr.then(|| tracing_subscriber::fmt::layer().with_ansi(ansi).with_writer(io::stderr));
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_writer(FileWriter(Arc::clone(file)));
@@ -289,22 +297,28 @@ fn frame_id(trace: &str) -> Option<u16> {
 
 /// The iAP2 frame formatter quotes every string field and appends a hex preview of the body, so a frame whose catalog
 /// entry has a passphrase field keeps only its header line. Matching the endpoint rather than the printed field also
-/// covers a body the formatter could not parse, shown as hex alone.
+/// covers a body the formatter could not parse, shown as hex alone. The session redacts its iAP2 trace already, so a
+/// header that is already redacted is left as it is.
 pub(crate) fn redact_trace(trace: &str) -> String {
     match frame_id(trace) {
         Some(id) if PASSPHRASE_ENDPOINTS.contains(&id) => {
             let header = trace.split('\n').next().unwrap_or_default();
-            format!("{header} [body redacted]")
+            if header.ends_with(REDACTED) {
+                header.to_owned()
+            } else {
+                format!("{header}{REDACTED}")
+            }
         }
         _ => trace.to_owned(),
     }
 }
 
-/// A protocol core diagnostic line: its trace lines start with `TRACE ` and log at trace, the rest at info.
+/// A protocol core diagnostic line, at the level its mark gives (cars_core::diag_level).
 pub(crate) fn from_core(message: &str) {
-    match message.strip_prefix(TRACE_MARK) {
-        Some(trace) => tracing::trace!("{}", redact_trace(trace)),
-        None => tracing::info!("{}", redact_trace(message)),
+    match diag_level(message) {
+        (DiagLevel::Info, text) => tracing::info!("{}", redact_trace(text)),
+        (DiagLevel::Debug, text) => tracing::debug!("{}", redact_trace(text)),
+        (DiagLevel::Trace, text) => tracing::trace!("{}", redact_trace(text)),
     }
 }
 
@@ -360,6 +374,23 @@ mod tests {
             let trace = format!("{header}\n  raw-body={}", passphrase_hex());
             assert_eq!(redact_trace(&trace), format!("{header} [body redacted]"));
         }
+    }
+
+    #[test]
+    fn a_redacted_header_is_not_redacted_again() {
+        let header = "IAP2 TX [wired] 0x4301 CarPlayStartSession frame=151B body=5 params";
+        let once = redact_trace(&format!("{header}\n  raw-body={}", passphrase_hex()));
+        assert_eq!(once, format!("{header} [body redacted]"));
+        assert_eq!(redact_trace(&once), once);
+        assert_eq!(redact_trace(&format!("{once}\n  raw-body=00")), once);
+    }
+
+    #[test]
+    fn colour_only_reaches_a_terminal_without_no_color() {
+        assert!(colours(true, None));
+        assert!(colours(true, Some(OsStr::new(""))));
+        assert!(!colours(true, Some(OsStr::new("1"))));
+        assert!(!colours(false, None));
     }
 
     #[test]
@@ -461,13 +492,30 @@ mod tests {
             tracing::debug!("hidden detail");
             tracing::warn!("shown warning");
             from_core("debugLog line");
+            from_core("DEBUG wired link RX bytes=9");
             from_core(&format!("TRACE {}", wifi_configuration_trace()));
             let text = std::fs::read_to_string(path).unwrap();
             assert!(text.contains("before open"), "{text}");
             assert!(text.contains("shown warning"), "{text}");
             assert!(text.contains("debugLog line"), "{text}");
             assert!(!text.contains("hidden detail"), "{text}");
+            assert!(!text.contains("wired link RX"), "{text}");
             assert!(!text.contains("AccessoryWiFi"), "{text}");
+        });
+    }
+
+    #[test]
+    fn debug_lines_reach_a_debug_file_without_their_mark() {
+        let dir = TempDir::new();
+        let file = LogFile::new();
+        let subscriber = subscriber(Some(LogLevel::Debug), &file, false);
+        tracing::subscriber::with_default(subscriber, || {
+            let path = file.open(dir.path(), "cars").unwrap();
+            from_core("DEBUG wired link RX bytes=9");
+            from_core("TRACE IAP2 RX [wired] 0x5001 NowPlayingUpdate");
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("DEBUG cars::logging: wired link RX bytes=9"), "{text}");
+            assert!(!text.contains("NowPlayingUpdate"), "{text}");
         });
     }
 
@@ -480,10 +528,12 @@ mod tests {
             let path = file.open(dir.path(), "cars").unwrap();
             let diag = diag();
             diag(&format!("TRACE {}", wifi_configuration_trace()));
+            diag(&format!("TRACE {}", redact_trace(&wifi_configuration_trace())));
             let text = std::fs::read_to_string(path).unwrap();
             assert!(text.contains("TRACE"), "{text}");
             assert!(text.contains("0x5703 AccessoryWiFiConfigurationInformation"), "{text}");
-            assert!(text.contains("[body redacted]"), "{text}");
+            assert_eq!(text.matches("[body redacted]").count(), 2, "{text}");
+            assert!(!text.contains("[body redacted] [body redacted]"), "{text}");
             assert!(!text.contains(PASSPHRASE), "{text}");
         });
     }

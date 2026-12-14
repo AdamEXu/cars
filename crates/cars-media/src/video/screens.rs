@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use cars_airplay::VideoCodec;
 use cars_core::time::nano_time;
-use cars_core::{Closeable, Diag};
+use cars_core::{Closeable, DEBUG_MARK, Diag};
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use parking_lot::Mutex;
 
@@ -385,12 +385,17 @@ impl Inner {
     }
 
     fn select_codec(&self, screen: &Screen, state: &mut ScreenState, codec: VideoCodec) {
+        let mark = if state.codec == codec && state.decoder.is_some() {
+            DEBUG_MARK
+        } else {
+            ""
+        };
         if state.codec != codec {
             state.decoder = None;
             state.configured = None;
             state.codec = codec;
         }
-        (self.log)(&format!("video codec {codec:?} of screen {}", screen.name));
+        (self.log)(&format!("{mark}video codec {codec:?} of screen {}", screen.name));
     }
 
     /// A configuration starts a stream, so it starts a fresh decoder and awaits that stream's first picture. The same
@@ -399,7 +404,7 @@ impl Inner {
     fn configure(&self, screen: &Screen, state: &mut ScreenState, parameter_sets: Vec<u8>) {
         if state.decoder.is_some() && state.configured.as_deref() == Some(parameter_sets.as_slice()) {
             (self.log)(&format!(
-                "video screen {}: configuration unchanged; keeping the decoder",
+                "{DEBUG_MARK}video screen {}: configuration unchanged; keeping the decoder",
                 screen.name
             ));
             return;
@@ -674,6 +679,49 @@ mod tests {
                 counter.fetch_add(1, Ordering::SeqCst);
             }),
         )
+    }
+
+    #[test]
+    fn a_repeated_configuration_logs_at_debug() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        let factory: DecoderFactory = Arc::new(|_codec, _log| {
+            Ok(Box::new(FakeDecoder {
+                gate: None,
+                has_reference: false,
+            }) as Box<dyn VideoDecoder>)
+        });
+        let output = Arc::new(RecordingOutput::default());
+        let screens = ScreenDecoders::with_factory(
+            Arc::clone(&output) as Arc<dyn VideoOutput>,
+            &[ScreenKind::Main],
+            factory,
+            Arc::new(move |line: &str| sink.lock().push(line.to_owned())),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            screens.select_codec(ScreenKind::Main, VideoCodec::H264);
+            screens.configure(ScreenKind::Main, &[0, 0, 0, 1, 0x67]);
+        }
+        screens.decode(ScreenKind::Main, IDR.to_vec(), 0);
+        eventually("a frame", || output.count("frame Main") == 1);
+        screens.close();
+        let lines = lines.lock();
+        let codec = |line: &&String| line.ends_with("video codec H264 of screen main");
+        assert_eq!(
+            lines.iter().filter(codec).map(String::as_str).collect::<Vec<_>>(),
+            [
+                "video codec H264 of screen main",
+                "DEBUG video codec H264 of screen main"
+            ]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("configuration unchanged"))
+                .collect::<Vec<_>>(),
+            ["DEBUG video screen main: configuration unchanged; keeping the decoder"]
+        );
     }
 
     #[test]

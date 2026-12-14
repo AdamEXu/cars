@@ -13,7 +13,7 @@ use cars_airplay::{
     IapTunnelHandler, MediaSink, SessionHandle,
 };
 use cars_core::net::{NetStack, OsNetStack};
-use cars_core::{Closeable, Diag, DuplexStream};
+use cars_core::{Closeable, Diag, DuplexStream, at_trace};
 use cars_crypto::OsRandom;
 use cars_iap2::{
     ArtworkSink, CsmSession, Iap2ArtworkTransfer, Iap2Error, Iap2Frame, Iap2IdentificationConfig, Iap2LocationProvider,
@@ -207,7 +207,7 @@ impl WirelessBootstrap {
     }
 
     fn trace(&self) -> Diag {
-        redacting(self.diag())
+        redacting(at_trace(self.diag()))
     }
 
     fn status(&self, status: LinkStatus) {

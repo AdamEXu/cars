@@ -16,7 +16,7 @@ use cars_airplay::{
 };
 use cars_core::net::{NetStack, ScopedAddress, TcpConn};
 use cars_core::time::nano_time;
-use cars_core::{Closeable, Diag, DuplexStream};
+use cars_core::{Closeable, Diag, DuplexStream, at_debug, at_trace};
 use cars_crypto::OsRandom;
 use cars_iap2::{
     ArtworkSink, Iap2ArtworkTransfer, Iap2Frame, Iap2WiredCarPlayEndpoint, Iap2WiredControlClient,
@@ -403,6 +403,7 @@ impl WiredBootstrap {
         if !records.can_pair() {
             return Err(SessionError::IllegalState(NO_SYSTEM_PAIR_RECORD.into()));
         }
+        self.status_if_open(stack, LinkStatus::Pairing);
         let pairing = stack.clone();
         let record = self.parts.pair(
             connector.clone(),
@@ -471,19 +472,18 @@ impl WiredBootstrap {
         } = attachment;
         stack.own(link.closer.clone())?;
 
-        self.status_if_open(stack, LinkStatus::Pairing);
         let carkit = self.open_carkit(stack, &connector, pair_records.as_ref())?;
         let carkit_closer = carkit.clone();
         stack.own(Arc::new(CloseWith(move || carkit_closer.close())))?;
         self.log("wired com.apple.carkit.service stream opened");
         let traced: Arc<dyn DuplexStream> = Arc::new(TracedCarkit::new(
             carkit,
-            diag.clone(),
-            connection_diagnostic(diag.clone(), attempt),
+            at_debug(diag.clone()),
+            connection_diagnostic(at_debug(diag.clone()), attempt),
         ));
         let csm = self
             .parts
-            .iap2(traced, redacting(diag.clone()), self.artwork_from(stack));
+            .iap2(traced, redacting(at_trace(diag.clone())), self.artwork_from(stack));
         let csm_closer = csm.clone();
         stack.own(Arc::new(CloseWith(move || csm_closer.close())))?;
         self.log("wired iAP2 CSM channel opened");
