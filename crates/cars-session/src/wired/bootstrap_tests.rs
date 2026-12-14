@@ -1097,7 +1097,6 @@ fn an_iphone_that_never_connects_after_the_start_asks_once_for_the_unlock_and_re
             LinkStatus::Locked { retry_millis: 20 },
         ]
     );
-    assert_eq!(harness.events.levels_of(UNLOCK_THE_IPHONE), [DiagLevel::Info]);
     let tries = harness.events.levels_of("wired start: no AirPlay connection");
     assert_eq!(tries[0], DiagLevel::Info);
     assert!(tries[1..].iter().all(|level| *level == DiagLevel::Debug), "{tries:?}");
@@ -1115,7 +1114,12 @@ fn an_iphone_that_connects_but_never_starts_still_fails_on_time() {
         harness.events.failure().as_deref(),
         Some("The iPhone did not open CarPlay over USB in time")
     );
-    assert!(!harness.events.logged(UNLOCK_THE_IPHONE));
+    assert!(
+        harness
+            .events
+            .levels_of("wired start: no AirPlay connection")
+            .is_empty()
+    );
     harness.stop_and_check_released();
 }
 
@@ -1134,7 +1138,9 @@ fn lockdown_refusing_a_locked_iphone_asks_for_the_unlock_until_a_session_goes_ac
             LinkStatus::Locked { retry_millis: 20 },
         ]
     );
-    assert!(harness.events.logged(UNLOCK_THE_IPHONE));
+    let tries = harness.events.levels_of("wired bring-up failed");
+    assert_eq!(tries[0], DiagLevel::Info);
+    assert!(tries[1..].iter().all(|level| *level == DiagLevel::Debug), "{tries:?}");
 
     harness.parts.script.password_protected.store(false, Ordering::SeqCst);
     wait_until("carplay-start-session", || harness.parts.reached(Stage::StartSent));
@@ -1160,6 +1166,21 @@ fn lockdown_refusing_a_locked_iphone_asks_for_the_unlock_until_a_session_goes_ac
             LinkStatus::Starting,
             LinkStatus::ConnectingControl,
         ]
+    );
+}
+
+#[test]
+fn a_failed_bring_up_reaches_the_log_only_through_its_status() {
+    let parts = FakeParts::saved();
+    *parts.mode.lock() = ControlMode::ChannelClosedNow;
+    let harness = Harness::new(parts, 60_000);
+    harness.bootstrap.start();
+    wait_until("the failure", || harness.events.failure().is_some());
+    harness.stop_and_check_released();
+    let logs = harness.events.logs.lock().clone();
+    assert!(
+        !logs.iter().any(|line| line.contains("CarPlay control channel closed")),
+        "{logs:#?}"
     );
 }
 

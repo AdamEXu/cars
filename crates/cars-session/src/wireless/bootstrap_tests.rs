@@ -241,6 +241,25 @@ fn settings_that_cannot_be_read_fail_the_bring_up_with_the_reason() {
     );
 }
 
+// The app logs a failure from its status; a log line of its own made every failure appear twice.
+#[test]
+fn a_failed_bring_up_reaches_the_log_only_through_its_status() {
+    let harness = Harness::with(HarnessOptions {
+        read_config: Some(Arc::new(|| {
+            Err(SessionError::InvalidArgument("screen.width must be even".to_owned()))
+        })),
+        ..HarnessOptions::default()
+    });
+
+    assert_eq!(harness.status(), Some(LinkStatus::Starting));
+    assert!(matches!(harness.status(), Some(LinkStatus::Failed { .. })));
+    let logs = harness.logs.lock().clone();
+    assert!(
+        !logs.iter().any(|line| line.contains("screen.width must be even")),
+        "{logs:#?}"
+    );
+}
+
 fn failing_bootstrap(
     retry_millis: u64,
     error: fn() -> SessionError,

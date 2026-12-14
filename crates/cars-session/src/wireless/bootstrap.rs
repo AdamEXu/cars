@@ -326,7 +326,6 @@ impl WirelessBootstrap {
             if !self.is_current(stack) {
                 return;
             }
-            self.log(&format!("wireless bring-up failed: {}: {error}", error_kind(error)));
             self.retire(stack);
             let message = error.to_string();
             let message = if message.is_empty() {

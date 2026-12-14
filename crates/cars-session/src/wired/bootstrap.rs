@@ -59,9 +59,6 @@ const CONNECTION_DIAGNOSTIC_PREFIX: &str = "CONNECTION_DIAGNOSTIC";
 const CARKIT_SEND_CHUNK_BYTES: usize = 256;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-const UNLOCK_THE_IPHONE: &str =
-    "wired: the iPhone is locked; unlock it to start CarPlay. cars keeps trying quietly until then";
-
 const NO_SYSTEM_PAIR_RECORD: &str = "The system usbmuxd has no pair record for this iPhone, and cars cannot pair \
      through it: unlock the iPhone, trust this computer, then reconnect it";
 
@@ -374,13 +371,12 @@ impl WiredBootstrap {
     }
 
     fn failed(&self, stack: &Arc<WiredStack>, error: SessionError) {
-        let line = format!("wired bring-up failed: {error}");
         if iphone_locked(&error) {
-            self.wait_for_unlock(stack, &line);
+            self.wait_for_unlock(stack, &format!("wired bring-up failed: {error}"));
         } else {
             self.settle(
                 stack,
-                &line,
+                None,
                 LinkStatus::Failed {
                     message: error.to_string(),
                     retry_millis: self.retry_millis,
@@ -389,11 +385,12 @@ impl WiredBootstrap {
         }
     }
 
-    /// Only the first of a run of locked bring-ups logs at info.
+    /// The status says only that the iPhone is locked, so `why` is logged here: at info for the first of a run of
+    /// locked bring-ups, then at debug. A failure's status carries its message, which the app logs.
     fn wait_for_unlock(&self, stack: &Arc<WiredStack>, why: &str) {
         self.settle(
             stack,
-            why,
+            Some(why),
             LinkStatus::Locked {
                 retry_millis: self.retry_millis,
             },
@@ -401,19 +398,17 @@ impl WiredBootstrap {
     }
 
     /// Unlike a session end, a failure waits before retrying: most recur at once (pairing, MFi, no iPhone).
-    fn settle(&self, stack: &Arc<WiredStack>, line: &str, status: LinkStatus) {
+    fn settle(&self, stack: &Arc<WiredStack>, locked_because: Option<&str>, status: LinkStatus) {
         let stops_before = {
             let guard = self.state.lock();
             if !self.is_current(stack) {
                 return;
             }
-            let still_locked = guard.borrow().locked && matches!(status, LinkStatus::Locked { .. });
-            if still_locked {
-                at_debug(self.diag())(line);
-            } else {
-                self.log(line);
-                if matches!(status, LinkStatus::Locked { .. }) {
-                    self.log(UNLOCK_THE_IPHONE);
+            if let Some(why) = locked_because {
+                if guard.borrow().locked {
+                    at_debug(self.diag())(why);
+                } else {
+                    self.log(why);
                 }
             }
             self.retire_current();
