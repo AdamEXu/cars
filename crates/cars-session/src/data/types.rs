@@ -199,7 +199,7 @@ kt_enum! {
 }
 
 kt_enum! {
-    pub enum CallService { Unknown, Telephony, FaceTimeAudio, FaceTimeVideo }
+    pub enum CallService { Unknown, Telephony, FacetimeAudio, FacetimeVideo }
 }
 
 kt_enum! {

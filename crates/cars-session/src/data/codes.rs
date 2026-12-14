@@ -111,8 +111,8 @@ impl Iap2DataCodes {
     pub const CALL_SERVICE: Iap2Codes<CallService> = Iap2Codes::new(&[
         (0, CallService::Unknown),
         (1, CallService::Telephony),
-        (2, CallService::FaceTimeAudio),
-        (3, CallService::FaceTimeVideo),
+        (2, CallService::FacetimeAudio),
+        (3, CallService::FacetimeVideo),
     ]);
     pub const DISCONNECT_REASON: Iap2Codes<DisconnectReason> = Iap2Codes::new(&[
         (0, DisconnectReason::Ended),
@@ -210,7 +210,8 @@ mod tests {
         assert_eq!(Some(1), ManeuverType::RoundaboutExit1.roundabout_exit());
         assert_eq!(Some(19), ManeuverType::RoundaboutExit19.roundabout_exit());
         assert_eq!(None, ManeuverType::SharpLeftTurn.roundabout_exit());
-        assert_eq!("FACE_TIME_AUDIO", CallService::FaceTimeAudio.kt_name());
+        assert_eq!("FACETIME_AUDIO", CallService::FacetimeAudio.kt_name());
+        assert_eq!("FACETIME_VIDEO", CallService::FacetimeVideo.kt_name());
         assert_eq!("EMERGENCY_CALLS_ONLY", RegistrationStatus::EmergencyCallsOnly.kt_name());
         assert_eq!("PROCEED_TO_ROUTE", RouteGuidanceState::ProceedToRoute.kt_name());
         assert_eq!("NOT_GOOD", LaneStatus::NotGood.kt_name());

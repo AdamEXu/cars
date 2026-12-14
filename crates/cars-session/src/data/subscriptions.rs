@@ -78,6 +78,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use cars_iap2::body::reader::Iap2BodyReader;
+    use cars_iap2::control::identification::{
+        Iap2IdentificationClient, Iap2IdentificationConfig, Iap2WirelessIdentification, Iap2WirelessLinkRole,
+    };
     use cars_iap2::message::messages::Iap2ControlMessages;
 
     use super::*;
@@ -143,6 +146,34 @@ mod tests {
             set(&[0, 1, 2, 3, 4, 7, 8, 9, 10, 11]),
             parameters(&extra[2]).keys().copied().collect()
         );
+    }
+
+    #[test]
+    fn identification_declares_every_extra_subscription_on_both_wireless_links() {
+        let config = Iap2IdentificationConfig::new(
+            "ChairPlay",
+            "ChairPlay",
+            "ChairPlay",
+            "CHAIRPLAY-105A9575B2AA",
+            "0.1.0",
+            "1.0",
+            3,
+        );
+        let wireless = Iap2WirelessIdentification::new("10:5A:95:75:B2:AA", "Home").unwrap();
+        let extra = DataSubscriptions::frames().unwrap();
+
+        for role in [
+            Iap2WirelessLinkRole::BluetoothBootstrap,
+            Iap2WirelessLinkRole::RuntimeTunnel,
+        ] {
+            let config = config.for_wireless_link(role, &wireless);
+            let frame = Iap2IdentificationClient::identification_information(&config, &BTreeSet::new()).unwrap();
+            let sent = Iap2BodyReader::of(&frame).unwrap().u16_list(6).unwrap();
+            for subscription in &extra {
+                let id = subscription.message_id();
+                assert!(sent.contains(&id), "{role:?} does not declare 0x{id:04x}");
+            }
+        }
     }
 
     #[test]
