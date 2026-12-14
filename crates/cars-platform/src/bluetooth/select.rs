@@ -5,12 +5,14 @@ use super::PairedDevice;
 
 /// Bluetooth major device class "Phone"; AirPods and iPads report other classes.
 const MAJOR_CLASS_PHONE: u32 = 0x02;
+const MAJOR_CLASS_MISCELLANEOUS: u32 = 0x00;
+const MAJOR_CLASS_UNCATEGORIZED: u32 = 0x1F;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IphoneSelectionError {
-    #[error("Bluetooth device {0} is not paired with this PC")]
+    #[error("Bluetooth device {0} is not paired with this computer")]
     NotPaired(String),
-    #[error("No paired phone; pair the iPhone in Windows Bluetooth settings")]
+    #[error("No paired phone; pair the iPhone in Bluetooth settings, or set bluetooth.iphone_address")]
     NoPairedPhone,
     #[error("Several paired phones, pass one address: {0}")]
     SeveralPhones(String),
@@ -29,8 +31,14 @@ pub fn connected_iphone_address(paired: &[PairedDevice], configured_address: Opt
         .map(|device| device.address.clone())
 }
 
-fn is_phone(device: &PairedDevice) -> bool {
-    (device.class_of_device >> 8) & 0x1F == MAJOR_CLASS_PHONE
+/// A phone by its major device class, or an iPhone by name when no class was recorded: macOS reports class 0 for an
+/// iPhone paired through Continuity rather than in Bluetooth settings.
+pub fn is_phone(device: &PairedDevice) -> bool {
+    match (device.class_of_device >> 8) & 0x1F {
+        MAJOR_CLASS_PHONE => true,
+        MAJOR_CLASS_MISCELLANEOUS | MAJOR_CLASS_UNCATEGORIZED => device.name.to_lowercase().contains("iphone"),
+        _ => false,
+    }
 }
 
 fn paired_iphone<'a>(paired: &'a [PairedDevice], configured_address: Option<&str>) -> Option<&'a PairedDevice> {
@@ -159,7 +167,24 @@ mod tests {
         let message = select_iphone(&[air_pods()], None).unwrap_err().to_string();
         assert_eq!(
             message,
-            "No paired phone; pair the iPhone in Windows Bluetooth settings"
+            "No paired phone; pair the iPhone in Bluetooth settings, or set bluetooth.iphone_address"
         );
+    }
+
+    #[test]
+    fn an_iphone_paired_through_continuity_reports_no_class_and_is_found_by_name() {
+        let continuity = device("My iPhone", "AA-BB-CC-DD-EE-01", 0x000000);
+        let mac = device("MacBook Pro", "AA-BB-CC-DD-EE-03", 0x000000);
+        assert_eq!(
+            select_iphone(&[air_pods(), mac.clone(), continuity.clone()], None).unwrap(),
+            continuity
+        );
+        assert_eq!(
+            paired_iphone_name(&[mac.clone(), continuity.clone()], None).as_deref(),
+            Some("My iPhone")
+        );
+        assert!(is_phone(&device("iphone", "AA:BB:CC:DD:EE:04", 0x1F00)));
+        assert!(!is_phone(&mac));
+        assert!(!is_phone(&device("iPhone speaker", "AA:BB:CC:DD:EE:05", 0x240404)));
     }
 }
