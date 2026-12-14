@@ -74,11 +74,12 @@ pub struct DesktopParts {
 }
 
 impl DesktopParts {
-    /// The platform's Bluetooth, mDNS and network interfaces, with the MFi authenticator the app loaded.
-    pub fn new(config: SessionConfig, mfi: Option<Arc<dyn MfiAuthenticator>>, log: Diag) -> Result<Self, SessionError> {
+    /// The platform's Bluetooth, mDNS and network interfaces, with the MFi authenticator the app loaded. Loading it
+    /// belongs in the bring-up's `new_parts`, so missing MFi files fail the bring-up before it calls the iPhone.
+    pub fn new(config: SessionConfig, mfi: Arc<dyn MfiAuthenticator>, log: Diag) -> Result<Self, SessionError> {
         Ok(Self::with_platform(
             config,
-            mfi,
+            Some(mfi),
             cars_platform::bluetooth()?,
             cars_platform::mdns()?,
             cars_platform::pc_network(),

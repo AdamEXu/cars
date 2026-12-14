@@ -147,6 +147,8 @@ impl WirelessBootstrap {
                 state: ReentrantMutex::new(RefCell::new(State::default())),
                 wakes: Mutex::new(0),
                 woken: Condvar::new(),
+                // CarPlayMediaEngine already ducks the sink on duckAudio and on the ducking session's close; a sink
+                // here would duck it twice.
                 ducks: Arc::new(AudioDuckCommands::new(None, log)),
                 links,
                 threads: Mutex::new(Vec::new()),

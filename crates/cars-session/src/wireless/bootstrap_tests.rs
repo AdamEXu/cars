@@ -151,6 +151,8 @@ fn the_bring_up_reports_its_progress() {
 }
 
 // The settings are one reading per bootstrap here; each bring-up still advertises what the mapping makes of them.
+// Not ported: "a game's display taken after the reading reaches the app as the iPhone connects" (AltScreen and game
+// displays are left out of this port).
 #[test]
 fn each_bring_up_advertises_the_screens_the_settings_have() {
     let harness = Harness::new();
