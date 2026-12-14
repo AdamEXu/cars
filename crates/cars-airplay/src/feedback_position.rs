@@ -23,6 +23,7 @@ impl FeedbackPositionMonitor {
     }
 
     pub fn with_repeat_ns(sample_rate: i32, repeat_ns: u64) -> Self {
+        assert!(sample_rate > 0, "sample rate must be positive");
         Self {
             sample_rate,
             repeat_ns,

@@ -196,6 +196,59 @@ fn index_of(source: &[u8], target: &[u8], start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector_json::Json;
+
+    fn headers_of(value: &Json) -> HeaderMap {
+        let Json::Object(map) = value else {
+            panic!("headers must be an object")
+        };
+        map.iter()
+            .map(|(name, value)| (name.clone(), value.str().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn replays_the_golden_vectors() {
+        let cases = Json::cases(include_str!("../../../testdata/vectors/rtsp.json"));
+        assert!(!cases.is_empty());
+        for case in &cases {
+            let inputs = case.get("inputs");
+            let outputs = case.get("outputs");
+            let parsed = RtspMessage::parse_messages(&inputs.get("buffer").hex()).unwrap();
+
+            let expected = outputs.get("messages").array();
+            assert_eq!(parsed.messages.len(), expected.len());
+            for (message, expected) in parsed.messages.iter().zip(expected) {
+                assert_eq!(message.method, expected.get("method").str());
+                assert_eq!(message.path, expected.get("path").str());
+                assert_eq!(message.protocol, expected.get("protocol").str());
+                let mut actual: Vec<_> = message.headers.iter().collect();
+                actual.sort();
+                let expected_headers = headers_of(expected.get("headers"));
+                let mut wanted: Vec<_> = expected_headers.iter().collect();
+                wanted.sort();
+                assert_eq!(actual, wanted);
+                assert_eq!(message.body, expected.get("body").hex());
+            }
+            assert_eq!(parsed.rest, outputs.get("rest").hex());
+
+            let responses = inputs.get("responses").array();
+            let encoded = outputs.get("encoded").array();
+            assert_eq!(responses.len(), encoded.len());
+            for ((request, response), encoded) in parsed.messages.iter().zip(responses).zip(encoded) {
+                let response = Response {
+                    status: match response {
+                        Json::Object(map) => map.get("status").map(|status| status.int() as i32),
+                        _ => None,
+                    },
+                    headers: headers_of(response.get("headers")),
+                    body: response.get("body").hex(),
+                    ..Response::default()
+                };
+                assert_eq!(RtspMessage::build_response(request, &response), encoded.hex());
+            }
+        }
+    }
 
     #[test]
     fn parses_two_pipelined_requests_and_keeps_a_partial_third() {

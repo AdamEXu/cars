@@ -132,7 +132,7 @@ impl StreamReceiveStats {
     pub fn decrypted(&mut self, duration_ns: u64, size: usize) {
         self.decrypt_samples += 1;
         self.decrypt_bytes += size as u64;
-        self.decrypt_sum_ns += duration_ns;
+        self.decrypt_sum_ns = self.decrypt_sum_ns.saturating_add(duration_ns);
         self.max_decrypt_ns = self.max_decrypt_ns.max(duration_ns);
     }
 

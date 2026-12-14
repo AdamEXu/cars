@@ -24,9 +24,15 @@ pub struct Decrypted {
 
 impl ControlCipher {
     pub fn new(read_key: impl Into<Vec<u8>>, write_key: impl Into<Vec<u8>>) -> Self {
+        let read_key = read_key.into();
+        let write_key = write_key.into();
+        assert!(
+            read_key.len() == 32 && write_key.len() == 32,
+            "control cipher keys must be 32 bytes"
+        );
         Self {
-            read_key: read_key.into(),
-            write_key: write_key.into(),
+            read_key,
+            write_key,
             read_counter: 0,
             write_counter: 0,
         }
@@ -91,6 +97,58 @@ impl ControlCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector_json::Json;
+
+    #[test]
+    fn replays_the_golden_vectors() {
+        let cases = Json::cases(include_str!("../../../testdata/vectors/control_cipher.json"));
+        assert!(!cases.is_empty());
+        for case in &cases {
+            let inputs = case.get("inputs");
+            let outputs = case.get("outputs");
+            let (read_key, write_key) = (inputs.get("read_key").hex(), inputs.get("write_key").hex());
+            let plaintexts: Vec<Vec<u8>> = inputs.get("plaintexts").array().iter().map(Json::hex).collect();
+            let frames: Vec<Vec<u8>> = outputs.get("frames").array().iter().map(Json::hex).collect();
+            assert_eq!(plaintexts.len(), frames.len());
+
+            let mut writer = ControlCipher::new(read_key.clone(), write_key.clone());
+            for (plaintext, frame) in plaintexts.iter().zip(&frames) {
+                assert_eq!(&writer.encrypt(plaintext), frame);
+            }
+
+            let reverse_plaintext = inputs.get("reverse_plaintext").hex();
+            assert_eq!(reverse_plaintext.len(), MAX_PAYLOAD + 1);
+            let mut reverse = ControlCipher::new(write_key.clone(), read_key.clone());
+            let reverse_frames = outputs.get("reverse_frames").hex();
+            assert_eq!(reverse.encrypt(&reverse_plaintext), reverse_frames);
+            let mut reverse_reader = ControlCipher::new(read_key.clone(), write_key.clone());
+            let decrypted = reverse_reader.decrypt(&reverse_frames).unwrap();
+            assert_eq!(decrypted.data, reverse_plaintext);
+            assert!(decrypted.rest.is_empty());
+
+            let wire: Vec<u8> = frames.concat();
+            let split_ends: Vec<usize> = inputs
+                .get("split_ends")
+                .array()
+                .iter()
+                .map(|end| end.int() as usize)
+                .collect();
+            let reads = outputs.get("reads").array();
+            assert_eq!(reads.len(), split_ends.len());
+            let mut reader = ControlCipher::new(write_key, read_key);
+            let mut pending = Vec::new();
+            let mut consumed = 0;
+            for (end, expected) in split_ends.iter().zip(reads) {
+                pending.extend_from_slice(&wire[consumed..*end]);
+                consumed = *end;
+                let result = reader.decrypt(&pending).unwrap();
+                assert_eq!(result.data, expected.get("data").hex());
+                assert_eq!(result.rest, expected.get("rest").hex());
+                pending = result.rest;
+            }
+            assert_eq!(consumed, wire.len());
+        }
+    }
 
     #[test]
     fn round_trips_across_a_chunk_boundary() {
