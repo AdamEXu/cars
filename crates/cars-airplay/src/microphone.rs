@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from DiPlay (com/shilapi/xcertplay/airplay/MicrophonePacketizer.kt, com/shilapi/xcertplay/airplay/MicrophoneStart.kt).
 
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use cars_core::net::{NetStack, ScopedAddress};
 use parking_lot::{Condvar, Mutex};
 
 use crate::{AirPlayError, AudioCodecKind};
 
-/// Everything one captured microphone stream needs to send samples to the phone.
+/// How one captured microphone stream encodes and seals its samples; where they go is its [MicrophoneUplink].
 #[derive(Clone, PartialEq, Eq)]
 pub struct MicrophoneConfig {
     pub audio_type: String,
@@ -18,8 +19,6 @@ pub struct MicrophoneConfig {
     pub channels: u16,
     pub payload_type: i32,
     pub frame_millis: u32,
-    pub host: IpAddr,
-    pub port: u16,
     pub key: Vec<u8>,
     pub codec: AudioCodecKind,
     pub bitrate: Option<u32>,
@@ -35,16 +34,13 @@ impl MicrophoneConfig {
     /// A 1,500-byte link MTU less the 40-byte IPv6 and 8-byte UDP headers.
     const MAX_UDP_PAYLOAD: u32 = 1500 - 40 - 8;
 
-    /// An LPCM stream with the defaults DiPlay's `MicrophoneConfig` uses.
-    #[allow(clippy::too_many_arguments)]
+    /// An LPCM stream with the defaults DiPlay's `MicrophoneConfig` uses; its host and port are the uplink's.
     pub fn new(
         audio_type: impl Into<String>,
         sample_rate: u32,
         channels: u16,
         payload_type: i32,
         frame_millis: u32,
-        host: IpAddr,
-        port: u16,
         key: Vec<u8>,
     ) -> Self {
         Self {
@@ -53,8 +49,6 @@ impl MicrophoneConfig {
             channels,
             payload_type,
             frame_millis,
-            host,
-            port,
             key,
             codec: AudioCodecKind::Lpcm,
             bitrate: None,
@@ -133,13 +127,45 @@ impl std::fmt::Debug for MicrophoneConfig {
             .field("channels", &self.channels)
             .field("payload_type", &self.payload_type)
             .field("frame_millis", &self.frame_millis)
-            .field("host", &self.host)
-            .field("port", &self.port)
             .field("key", &"<redacted>")
             .field("codec", &self.codec)
             .field("bitrate", &self.bitrate)
             .field("opus_clock_rate", &self.opus_clock_rate)
             .finish()
+    }
+}
+
+/// Where one microphone stream's packets go: out of the network of the session that set the stream up, to the
+/// iPhone's data port on that session's control peer. A link-local IPv6 peer keeps its zone, which the OS stack
+/// needs to pick the interface; an IPv4 peer or one reached over the NCM stack sends unscoped.
+#[derive(Clone)]
+pub struct MicrophoneUplink {
+    net: Arc<dyn NetStack>,
+    destination: SocketAddr,
+}
+
+impl MicrophoneUplink {
+    pub fn new(net: Arc<dyn NetStack>, peer: ScopedAddress, port: u16) -> Self {
+        Self {
+            net,
+            destination: peer.socket_addr(port),
+        }
+    }
+
+    pub fn net(&self) -> &Arc<dyn NetStack> {
+        &self.net
+    }
+
+    pub fn destination(&self) -> SocketAddr {
+        self.destination
+    }
+}
+
+impl std::fmt::Debug for MicrophoneUplink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicrophoneUplink")
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
     }
 }
 
@@ -331,10 +357,38 @@ impl MicrophoneStart {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddrV6};
     use std::sync::atomic::AtomicUsize;
 
+    use cars_core::net::OsNetStack;
+
     use super::*;
+
+    #[test]
+    fn an_uplink_keeps_a_link_local_peers_zone_and_sends_ipv4_unscoped() {
+        let net: Arc<dyn NetStack> = OsNetStack::shared();
+        let link_local = "fe80::1".parse().unwrap();
+        let scoped = MicrophoneUplink::new(net.clone(), ScopedAddress::new(IpAddr::V6(link_local), 7), 50_000);
+        assert_eq!(
+            SocketAddr::V6(SocketAddrV6::new(link_local, 50_000, 0, 7)),
+            scoped.destination()
+        );
+        let ncm = MicrophoneUplink::new(net.clone(), ScopedAddress::unscoped(IpAddr::V6(link_local)), 50_000);
+        assert_eq!(
+            SocketAddr::V6(SocketAddrV6::new(link_local, 50_000, 0, 0)),
+            ncm.destination()
+        );
+        let ipv4 = MicrophoneUplink::new(
+            net,
+            ScopedAddress::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7),
+            50_001,
+        );
+        assert_eq!("192.0.2.1:50001".parse::<SocketAddr>().unwrap(), ipv4.destination());
+        assert_eq!(
+            "MicrophoneUplink { destination: [fe80::1%7]:50000, .. }",
+            format!("{scoped:?}")
+        );
+    }
 
     fn config(codec: AudioCodecKind, sample_rate: u32, opus_clock_rate: u32) -> MicrophoneConfig {
         MicrophoneConfig {
@@ -343,8 +397,6 @@ mod tests {
             channels: 1,
             payload_type: 100,
             frame_millis: 20,
-            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 1,
             key: vec![0; 32],
             codec,
             bitrate: None,
@@ -354,16 +406,7 @@ mod tests {
 
     #[test]
     fn new_uses_the_kotlin_defaults() {
-        let config = MicrophoneConfig::new(
-            "speechrecognition",
-            16_000,
-            1,
-            100,
-            20,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            1,
-            vec![0; 32],
-        );
+        let config = MicrophoneConfig::new("speechrecognition", 16_000, 1, 100, 20, vec![0; 32]);
         assert_eq!(config.codec, AudioCodecKind::Lpcm);
         assert_eq!(config.bitrate, None);
         assert_eq!(config.opus_clock_rate, MicrophoneConfig::OPUS_CAPTURE_RATE);

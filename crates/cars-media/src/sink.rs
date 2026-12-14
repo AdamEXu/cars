@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cars_airplay::{AudioFormat, AudioStreamId, MediaSink, MicrophoneConfig, VideoCodec};
+use cars_airplay::{AudioFormat, AudioStreamId, MediaSink, MicrophoneConfig, MicrophoneUplink, VideoCodec};
 use cars_core::{Closeable, Diag};
 use cars_plist::Dict;
 use parking_lot::Mutex;
@@ -39,8 +39,9 @@ enum VoiceStream {
 /// screen, 111 the AltScreen, the car's instrument cluster), each configuration made Annex B parameter sets first.
 ///
 /// Audio goes to the renderer, which decodes and plays each stream on its own thread. A microphone stream gets one
-/// [MicrophoneSender] from the opener until the iPhone stops it; without an opener there is no uplink. The music ducks
-/// under navigation prompts when the iPhone asks ([MediaSink::on_audio_duck]).
+/// [MicrophoneSender] from the opener, over the uplink of the session that set it up, until the iPhone stops it;
+/// without an opener there is no uplink. The music ducks under navigation prompts when the iPhone asks
+/// ([MediaSink::on_audio_duck]).
 pub struct CarPlayMediaSink {
     closed: AtomicBool,
     screens: ScreenDecoders,
@@ -49,6 +50,8 @@ pub struct CarPlayMediaSink {
     microphone: Mutex<Option<MicrophoneOpener>>,
     duck_setting: DuckSettingSource,
     voices: VoiceStreams<VoiceStream>,
+    /// Stops seen per stream, so a start whose voice listener stopped the stream reentrantly opens nothing after.
+    stops: Mutex<HashMap<VoiceStream, u64>>,
     microphones: Mutex<HashMap<AudioStreamId, Arc<MicrophoneSender>>>,
     /// Each screen's codec, which tells how to read its configuration (avcC or hvcC).
     codecs: Mutex<HashMap<ScreenKind, VideoCodec>>,
@@ -56,8 +59,8 @@ pub struct CarPlayMediaSink {
 }
 
 impl CarPlayMediaSink {
-    /// Both screens on `video` with the build's decoders, and the audio on `lines`. A session's microphone uplink
-    /// needs that session's network: pass its opener here or with [Self::set_microphone].
+    /// Both screens on `video` with the build's decoders, and the audio on `lines`; microphone streams capture through
+    /// `microphone` (or [Self::set_microphone]).
     pub fn new(
         video: Arc<dyn VideoOutput>,
         lines: Arc<dyn PcmLineFactory>,
@@ -85,6 +88,7 @@ impl CarPlayMediaSink {
             microphone: Mutex::new(None),
             duck_setting: Arc::new(DuckSetting::default),
             voices: VoiceStreams::new(Arc::new(|_| {})),
+            stops: Mutex::new(HashMap::new()),
             microphones: Mutex::new(HashMap::new()),
             codecs: Mutex::new(HashMap::new()),
             on_ducked: Mutex::new(Arc::new(|_| {})),
@@ -136,6 +140,22 @@ impl CarPlayMediaSink {
     pub fn fade_out(&self) {
         self.audio.fade_out();
     }
+
+    fn stops_of(&self, stream: &VoiceStream) -> u64 {
+        self.stops.lock().get(stream).copied().unwrap_or(0)
+    }
+
+    /// Counts the voice in; false when its listener stopped the stream meanwhile, which leaves nothing to start.
+    fn voice_started(&self, stream: VoiceStream, audio_type: &str) -> bool {
+        let stops = self.stops_of(&stream);
+        self.voices.started(stream.clone(), audio_type);
+        self.stops_of(&stream) == stops
+    }
+
+    fn voice_stopped(&self, stream: VoiceStream) {
+        *self.stops.lock().entry(stream.clone()).or_default() += 1;
+        self.voices.stopped(&stream);
+    }
 }
 
 impl MediaSink for CarPlayMediaSink {
@@ -185,8 +205,8 @@ impl MediaSink for CarPlayMediaSink {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        self.voices.started(VoiceStream::Sound(id.clone()), &format.audio_type);
-        if !self.closed.load(Ordering::SeqCst) {
+        let started = self.voice_started(VoiceStream::Sound(id.clone()), &format.audio_type);
+        if started && !self.closed.load(Ordering::SeqCst) {
             self.audio.start(id, format);
         }
         if self.closed.load(Ordering::SeqCst) {
@@ -200,18 +220,19 @@ impl MediaSink for CarPlayMediaSink {
     }
 
     fn on_audio_stopped(&self, id: &AudioStreamId) {
-        self.voices.stopped(&VoiceStream::Sound(id.clone()));
+        self.voice_stopped(VoiceStream::Sound(id.clone()));
         self.audio.stop(id);
     }
 
     // The engine calls this on the downlink thread: a missing device only costs this stream its uplink.
-    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig) {
+    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig, uplink: &MicrophoneUplink) {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
         // Siri listening has its microphone stream alone; counted before a device can fail to open.
-        self.voices
-            .started(VoiceStream::Microphone(id.clone()), &config.audio_type);
+        if !self.voice_started(VoiceStream::Microphone(id.clone()), &config.audio_type) {
+            return;
+        }
         if self.closed.load(Ordering::SeqCst) {
             self.on_microphone_stopped(id);
             return;
@@ -221,7 +242,7 @@ impl MediaSink for CarPlayMediaSink {
             previous.close();
         }
         let opener = self.microphone.lock().clone();
-        let Some(sender) = opener.and_then(|open| open(config, &self.log)) else {
+        let Some(sender) = opener.and_then(|open| open(config, uplink, &self.log)) else {
             return;
         };
         let sender = Arc::new(sender);
@@ -244,7 +265,7 @@ impl MediaSink for CarPlayMediaSink {
     }
 
     fn on_microphone_stopped(&self, id: &AudioStreamId) {
-        self.voices.stopped(&VoiceStream::Microphone(id.clone()));
+        self.voice_stopped(VoiceStream::Microphone(id.clone()));
         let sender = self.microphones.lock().remove(id);
         if let Some(sender) = sender {
             sender.close();
@@ -328,6 +349,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cars_airplay::AudioCodecKind;
+    use cars_core::net::ScopedAddress;
     use cars_plist::Value;
 
     use super::*;
@@ -768,7 +790,7 @@ mod tests {
         let mut format = AudioFormat::new(AudioCodecKind::Lpcm, 16_000, 1, 96);
         format.audio_type = "telephony".to_owned();
         sink.on_audio_started(&call, &format, 0);
-        sink.on_microphone_started(&call, &microphone_config("telephony"));
+        sink.on_microphone_started(&call, &microphone_config("telephony"), &uplink());
         sink.on_audio_stopped(&call);
         assert_eq!(*heard.lock(), vec![true]);
         sink.on_microphone_stopped(&call);
@@ -777,48 +799,49 @@ mod tests {
     }
 
     fn microphone_config(audio_type: &str) -> MicrophoneConfig {
-        MicrophoneConfig::new(
-            audio_type,
-            16_000,
-            1,
-            96,
-            20,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        MicrophoneConfig::new(audio_type, 16_000, 1, 96, 20, vec![0; 32])
+    }
+
+    fn uplink() -> MicrophoneUplink {
+        MicrophoneUplink::new(
+            cars_core::net::OsNetStack::shared(),
+            ScopedAddress::unscoped(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             7000,
-            vec![0; 32],
         )
     }
 
     fn fake_opener(events: &Events) -> MicrophoneOpener {
         let events = events.clone();
         let opened = Arc::new(AtomicUsize::new(0));
-        Arc::new(move |config: &MicrophoneConfig, _log: &Diag| {
-            let n = opened.fetch_add(1, Ordering::SeqCst) + 1;
-            events.lock().push(format!("open {n} {}", config.audio_type));
-            let released = Arc::new(AtomicBool::new(false));
-            let (capturing, ended, said) = (events.clone(), released.clone(), Arc::new(AtomicBool::new(false)));
-            let releasing = events.clone();
-            let sender = MicrophoneSender::new(
-                config.clone(),
-                move || {
-                    if !said.swap(true, Ordering::SeqCst) {
-                        capturing.lock().push(format!("capture {n}"));
+        Arc::new(
+            move |config: &MicrophoneConfig, _uplink: &MicrophoneUplink, _log: &Diag| {
+                let n = opened.fetch_add(1, Ordering::SeqCst) + 1;
+                events.lock().push(format!("open {n} {}", config.audio_type));
+                let released = Arc::new(AtomicBool::new(false));
+                let (capturing, ended, said) = (events.clone(), released.clone(), Arc::new(AtomicBool::new(false)));
+                let releasing = events.clone();
+                let sender = MicrophoneSender::new(
+                    config.clone(),
+                    move || {
+                        if !said.swap(true, Ordering::SeqCst) {
+                            capturing.lock().push(format!("capture {n}"));
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !ended.load(Ordering::SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        None
+                    },
+                    |_: &[u8]| Ok(()),
+                )
+                .with_release(move || {
+                    if !released.swap(true, Ordering::SeqCst) {
+                        releasing.lock().push(format!("release {n}"));
                     }
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while !ended.load(Ordering::SeqCst) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    None
-                },
-                |_: &[u8]| Ok(()),
-            )
-            .with_release(move || {
-                if !released.swap(true, Ordering::SeqCst) {
-                    releasing.lock().push(format!("release {n}"));
-                }
-            });
-            Some(sender)
-        })
+                });
+                Some(sender)
+            },
+        )
     }
 
     #[test]
@@ -831,10 +854,10 @@ mod tests {
             audio_type: "speechRecognition".to_owned(),
         };
         rig.sink
-            .on_microphone_started(&siri, &microphone_config("speechRecognition"));
+            .on_microphone_started(&siri, &microphone_config("speechRecognition"), &uplink());
         await_true("first capture", || events.lock().contains(&"capture 1".to_owned()));
         rig.sink
-            .on_microphone_started(&siri, &microphone_config("speechRecognition"));
+            .on_microphone_started(&siri, &microphone_config("speechRecognition"), &uplink());
         await_true("second capture", || events.lock().contains(&"capture 2".to_owned()));
         rig.sink.on_microphone_stopped(&siri);
         assert_eq!(
@@ -863,7 +886,7 @@ mod tests {
             stream_type: 100,
             audio_type: "speechRecognition".to_owned(),
         };
-        sink.on_microphone_started(&siri, &microphone_config("speechRecognition"));
+        sink.on_microphone_started(&siri, &microphone_config("speechRecognition"), &uplink());
         assert!(sink.microphones.lock().is_empty());
         assert_eq!(*heard.lock(), vec![true]);
         sink.on_microphone_stopped(&siri);
@@ -871,12 +894,56 @@ mod tests {
 
         let events: Events = Arc::new(Mutex::new(Vec::new()));
         let opener = fake_opener(&events);
-        sink.set_microphone(Some(Arc::new(move |config: &MicrophoneConfig, log: &Diag| {
-            opener(config, log);
-            None
-        })));
-        sink.on_microphone_started(&siri, &microphone_config("speechRecognition"));
+        sink.set_microphone(Some(Arc::new(
+            move |config: &MicrophoneConfig, uplink: &MicrophoneUplink, log: &Diag| {
+                opener(config, uplink, log);
+                None
+            },
+        )));
+        sink.on_microphone_started(&siri, &microphone_config("speechRecognition"), &uplink());
         assert!(sink.microphones.lock().is_empty());
+        sink.close();
+    }
+
+    #[test]
+    fn a_voice_listener_that_stops_the_stream_it_heard_start_leaves_no_renderer_or_uplink() {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let slot: Arc<Mutex<Option<std::sync::Weak<CarPlayMediaSink>>>> = Arc::new(Mutex::new(None));
+        let call = AudioStreamId {
+            stream_type: 100,
+            audio_type: "telephony".to_owned(),
+        };
+        let (record, back, stopping) = (heard.clone(), slot.clone(), call.clone());
+        let sink = Arc::new(
+            Arc::into_inner(fake_rig().sink)
+                .unwrap()
+                .with_voice(Arc::new(move |on| {
+                    record.lock().push(on);
+                    let sink = back.lock().clone().and_then(|sink| sink.upgrade());
+                    if on && let Some(sink) = sink {
+                        sink.on_audio_stopped(&stopping);
+                        sink.on_microphone_stopped(&stopping);
+                    }
+                })),
+        );
+        *slot.lock() = Some(Arc::downgrade(&sink));
+        let events = Events::default();
+        sink.set_microphone(Some(fake_opener(&events)));
+        let mut format = AudioFormat::new(AudioCodecKind::Lpcm, 16_000, 1, 96);
+        format.audio_type = "telephony".to_owned();
+
+        sink.on_audio_started(&call, &format, 0);
+        assert!(!sink.audio().is_playing(&call));
+        sink.on_microphone_started(&call, &microphone_config("telephony"), &uplink());
+        assert!(sink.microphones.lock().is_empty());
+        assert!(events.lock().is_empty());
+        assert_eq!(*heard.lock(), vec![true, false, true, false]);
+
+        sink.on_audio_started(&call, &format, 0);
+        assert!(!sink.audio().is_playing(&call));
+        *slot.lock() = None;
+        sink.on_audio_started(&call, &format, 0);
+        assert!(sink.audio().is_playing(&call));
         sink.close();
     }
 
@@ -935,7 +1002,8 @@ mod tests {
             rig.sink
                 .on_audio_rtp(&call, &format, &packet(n * 160, &[0x10; 320]), (n * 160) as u32);
         }
-        rig.sink.on_microphone_started(&call, &microphone_config("telephony"));
+        rig.sink
+            .on_microphone_started(&call, &microphone_config("telephony"), &uplink());
         await_true("the line and the capture", || {
             let events = events.lock();
             events.iter().any(|event| event == "line opened") && events.iter().any(|event| event == "capture 1")
@@ -961,8 +1029,8 @@ mod tests {
         let events = Events::default();
         let opener = fake_opener(&events);
         let sink = Arc::downgrade(&rig.sink);
-        rig.sink.set_microphone(Some(Arc::new(move |config, log| {
-            let sender = opener(config, log);
+        rig.sink.set_microphone(Some(Arc::new(move |config, uplink, log| {
+            let sender = opener(config, uplink, log);
             sink.upgrade().unwrap().close();
             sender
         })));
@@ -971,8 +1039,8 @@ mod tests {
             audio_type: "speechRecognition".to_owned(),
         };
         let config = microphone_config("speechRecognition");
-        rig.sink.on_microphone_started(&microphone, &config);
-        rig.sink.on_microphone_started(&microphone, &config);
+        rig.sink.on_microphone_started(&microphone, &config, &uplink());
+        rig.sink.on_microphone_started(&microphone, &config, &uplink());
 
         let music = AudioStreamId {
             stream_type: 100,

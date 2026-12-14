@@ -8,8 +8,8 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 use cars_airplay::microphone::{MicrophoneCounters, MicrophonePacketizer};
-use cars_airplay::{AudioCodecKind, MicrophoneConfig};
-use cars_core::net::{NetStack, UdpSock};
+use cars_airplay::{AudioCodecKind, MicrophoneConfig, MicrophoneUplink};
+use cars_core::net::UdpSock;
 use cars_core::{Closeable, Diag};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -29,7 +29,8 @@ pub type FailureHandler = Arc<dyn Fn(&MediaError) + Send + Sync>;
 
 /// Opens the uplink for one microphone stream, or returns None after logging why not. The caller starts and
 /// closes the sender it gets.
-pub type MicrophoneOpener = Arc<dyn Fn(&MicrophoneConfig, &Diag) -> Option<MicrophoneSender> + Send + Sync>;
+pub type MicrophoneOpener =
+    Arc<dyn Fn(&MicrophoneConfig, &MicrophoneUplink, &Diag) -> Option<MicrophoneSender> + Send + Sync>;
 
 /// Capture-thread counters. Never holds PCM, encoded packets, keys or the endpoint.
 #[derive(Debug, Default)]
@@ -299,16 +300,19 @@ const CAPTURE_POLL_MILLIS: u64 = 100;
 const DEFAULT_OPUS_BITRATE: u32 = 48_000;
 const OPUS_FRAME_MILLIS: u32 = 20;
 
-/// Opens `source` at the rate the iPhone asked for and a socket on `net` to its data port, or returns None after
-/// logging why not. A device that cannot open fails this stream and leaves the session running.
+/// Opens `source` at the rate the iPhone asked for and a socket on the uplink's network to its destination, or
+/// returns None after logging why not. A device that cannot open fails this stream and leaves the session running.
 pub fn open_microphone_sender(
     config: &MicrophoneConfig,
+    uplink: &MicrophoneUplink,
     log: &Diag,
     source: &dyn MicrophoneSource,
-    net: &dyn NetStack,
 ) -> Option<MicrophoneSender> {
     // Bound as DiPlay does on Android: the wildcard IPv6 address serves IPv4 and link-local peers.
-    let socket: Arc<dyn UdpSock> = match net.udp_bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)) {
+    let socket: Arc<dyn UdpSock> = match uplink
+        .net()
+        .udp_bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+    {
         Ok(socket) => Arc::from(socket),
         Err(error) => {
             log(&format!("microphone: cannot create socket: {error}"));
@@ -370,7 +374,7 @@ pub fn open_microphone_sender(
             }
         }
     };
-    let destination = SocketAddr::new(config.host, config.port);
+    let destination = uplink.destination();
     let send_socket = socket.clone();
     let send = move |packet: &[u8]| send_socket.send_to(packet, destination).map(|_| ());
     let release_encoder = encoder.clone();
@@ -413,9 +417,9 @@ pub fn open_microphone_sender(
     Some(sender)
 }
 
-/// The [MicrophoneOpener] the media sink uses: capture from `source`, packets over `net`.
-pub fn microphone_opener(source: Arc<dyn MicrophoneSource>, net: Arc<dyn NetStack>) -> MicrophoneOpener {
-    Arc::new(move |config, log| open_microphone_sender(config, log, source.as_ref(), net.as_ref()))
+/// The [MicrophoneOpener] the media sink uses: capture from `source`, packets over each stream's own uplink.
+pub fn microphone_opener(source: Arc<dyn MicrophoneSource>) -> MicrophoneOpener {
+    Arc::new(move |config, uplink, log| open_microphone_sender(config, uplink, log, source.as_ref()))
 }
 
 const RESAMPLER_CHUNK_FRAMES: usize = 256;
@@ -681,10 +685,18 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use cars_airplay::audio_stream::{AudioStream, AudioStreamListener};
-    use cars_core::net::OsNetStack;
+    use cars_core::net::{OsNetStack, ScopedAddress};
     use crossbeam_channel::unbounded;
 
     use super::*;
+
+    fn loopback(port: u16) -> MicrophoneUplink {
+        MicrophoneUplink::new(
+            Arc::new(OsNetStack::new()),
+            ScopedAddress::unscoped(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            port,
+        )
+    }
 
     fn config() -> MicrophoneConfig {
         MicrophoneConfig {
@@ -693,8 +705,6 @@ mod tests {
             channels: 1,
             payload_type: 103,
             frame_millis: 20,
-            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 4000,
             key: (0..32u8).collect(),
             codec: AudioCodecKind::Lpcm,
             bitrate: None,
@@ -953,7 +963,7 @@ mod tests {
     #[test]
     fn opened_sender_seals_fake_microphone_frames_to_a_loopback_receiver() {
         let (received, port) = receiver(&config().key);
-        let config = MicrophoneConfig { port, ..config() };
+        let config = config();
         let frame_samples = samples(&config) as usize;
         let frames: Vec<Vec<i16>> = (0..3i16)
             .map(|seed| {
@@ -963,8 +973,8 @@ mod tests {
             })
             .collect();
         let microphone = Arc::new(FakeMicrophone::new(frames.clone()));
-        let opener = microphone_opener(microphone.clone(), Arc::new(OsNetStack::new()));
-        let sender = opener(&config, &quiet_log()).unwrap();
+        let opener = microphone_opener(microphone.clone());
+        let sender = opener(&config, &loopback(port), &quiet_log()).unwrap();
         sender.start();
 
         for (index, frame) in frames.iter().enumerate() {
@@ -997,7 +1007,7 @@ mod tests {
         let logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let recorded = logs.clone();
         let log: Diag = Arc::new(move |message: &str| recorded.lock().push(message.to_owned()));
-        assert!(open_microphone_sender(&config(), &log, &Broken, &OsNetStack::new()).is_none());
+        assert!(open_microphone_sender(&config(), &loopback(4000), &log, &Broken).is_none());
         assert_eq!(
             vec!["microphone: cannot open input: no default audio input device".to_owned()],
             *logs.lock()
@@ -1018,15 +1028,13 @@ mod tests {
         for clock_rate in [16_000u32, 24_000, 48_000] {
             let (received, port) = receiver(&config().key);
             let config = MicrophoneConfig {
-                port,
                 sample_rate: MicrophoneConfig::OPUS_CAPTURE_RATE,
                 codec: AudioCodecKind::Opus,
                 opus_clock_rate: clock_rate,
                 ..config()
             };
             let microphone = Arc::new(FakeMicrophone::new((0..3).map(tone_frame).collect()));
-            let sender =
-                open_microphone_sender(&config, &quiet_log(), microphone.as_ref(), &OsNetStack::new()).unwrap();
+            let sender = open_microphone_sender(&config, &loopback(port), &quiet_log(), microphone.as_ref()).unwrap();
             sender.start();
 
             let mut at_clock = opus::Decoder::new(clock_rate, opus::Channels::Mono).unwrap();
