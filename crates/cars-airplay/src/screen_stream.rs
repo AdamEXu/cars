@@ -13,14 +13,13 @@ use cars_crypto::{CryptoError, chacha_open, nonce64};
 use parking_lot::{Mutex, RwLock};
 
 use crate::AirPlayError;
+use crate::stats::StreamReceiveStats;
 
 const HEADER_LEN: usize = 128;
 const OPCODE_OFFSET: usize = 4;
 const OP_VIDEO_FRAME: u8 = 0;
 const OP_VIDEO_CONFIG: u8 = 1;
 const MAX_BODY: usize = 8 * 1024 * 1024;
-const LONG_READ_NS: u64 = 250_000_000;
-const STATS_WINDOW_NS: u64 = 5_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
@@ -205,7 +204,7 @@ fn run(state: &Arc<State>, sock: Arc<dyn TcpConn>) {
             }
         };
         let arrival_nanos = nano_time();
-        stats.received(HEADER_LEN + body_size);
+        stats.received(HEADER_LEN + body_size, None, None);
         if let Err(error) = on_message(state, &header, body, &mut stats, arrival_nanos) {
             failure = Some(error);
             break;
@@ -286,135 +285,6 @@ fn read_fully(conn: &dyn TcpConn, length: usize) -> std::io::Result<Option<Vec<u
         offset += read;
     }
     Ok(Some(output))
-}
-
-struct StreamReceiveStats {
-    label: &'static str,
-    report: Diag,
-    window_start: u64,
-    read_start: u64,
-    processing_start: u64,
-    packets: u64,
-    bytes: u64,
-    max_read_ns: u64,
-    reads_over250_ms: u64,
-    last_received_ns: u64,
-    max_inter_arrival_ns: u64,
-    max_process_ns: u64,
-    decrypt_samples: u64,
-    decrypt_bytes: u64,
-    decrypt_sum_ns: u64,
-    max_decrypt_ns: u64,
-}
-
-impl StreamReceiveStats {
-    fn new(label: &'static str, report: Diag) -> Self {
-        let now = nano_time();
-        Self {
-            label,
-            report,
-            window_start: now,
-            read_start: now,
-            processing_start: now,
-            packets: 0,
-            bytes: 0,
-            max_read_ns: 0,
-            reads_over250_ms: 0,
-            last_received_ns: 0,
-            max_inter_arrival_ns: 0,
-            max_process_ns: 0,
-            decrypt_samples: 0,
-            decrypt_bytes: 0,
-            decrypt_sum_ns: 0,
-            max_decrypt_ns: 0,
-        }
-    }
-
-    fn reading(&mut self) {
-        self.read_start = nano_time();
-    }
-
-    fn received(&mut self, size: usize) {
-        self.processing_start = nano_time();
-        let read_ns = self.processing_start.saturating_sub(self.read_start);
-        self.max_read_ns = self.max_read_ns.max(read_ns);
-        if read_ns >= LONG_READ_NS {
-            self.reads_over250_ms += 1;
-        }
-        if self.last_received_ns != 0 {
-            self.max_inter_arrival_ns = self
-                .max_inter_arrival_ns
-                .max(self.processing_start.saturating_sub(self.last_received_ns));
-        }
-        self.last_received_ns = self.processing_start;
-        self.packets += 1;
-        self.bytes = self.bytes.saturating_add(size as u64);
-    }
-
-    fn decrypted(&mut self, duration_ns: u64, size: usize) {
-        self.decrypt_samples += 1;
-        self.decrypt_bytes = self.decrypt_bytes.saturating_add(size as u64);
-        self.decrypt_sum_ns = self.decrypt_sum_ns.saturating_add(duration_ns);
-        self.max_decrypt_ns = self.max_decrypt_ns.max(duration_ns);
-    }
-
-    fn processed(&mut self) {
-        self.max_process_ns = self
-            .max_process_ns
-            .max(nano_time().saturating_sub(self.processing_start));
-        self.flush(false);
-    }
-
-    fn flush(&mut self, ended: bool) {
-        let now = nano_time();
-        if !ended && now.saturating_sub(self.window_start) < STATS_WINDOW_NS {
-            return;
-        }
-        (self.report)(&format!(
-            "Receive: {} packets={} bytes={} readMaxMs={} processMaxUs={} seqForwardGaps=0 \
-             lateOrDuplicate=0 interArrivalMaxMs={} seqGapEvents=0 seqGapMax=0 \
-             seqGapLast=[none] seqGapAtMs=-1 ended={} windowMs={} readsOver250Ms={} \
-             seqGapAfterReadOver250Ms=0 seqMissingAfterReadOver250Ms=0{}",
-            self.label,
-            self.packets,
-            self.bytes,
-            self.max_read_ns / 1_000_000,
-            self.max_process_ns / 1000,
-            self.max_inter_arrival_ns / 1_000_000,
-            ended,
-            now.saturating_sub(self.window_start) / 1_000_000,
-            self.reads_over250_ms,
-            self.decrypt_summary()
-        ));
-        self.window_start = now;
-        self.decrypt_samples = 0;
-        self.decrypt_bytes = 0;
-        self.decrypt_sum_ns = 0;
-        self.max_decrypt_ns = 0;
-        self.packets = 0;
-        self.bytes = 0;
-        self.max_read_ns = 0;
-        self.reads_over250_ms = 0;
-        self.max_inter_arrival_ns = 0;
-        self.max_process_ns = 0;
-    }
-
-    fn decrypt_summary(&self) -> String {
-        if self.decrypt_samples == 0 {
-            return String::new();
-        }
-        let mb_per_second = self
-            .decrypt_bytes
-            .saturating_mul(1000)
-            .checked_div(self.decrypt_sum_ns)
-            .unwrap_or(0);
-        format!(
-            " decryptAvgUs={} decryptMaxUs={} decryptMBps={}",
-            self.decrypt_sum_ns / self.decrypt_samples / 1000,
-            self.max_decrypt_ns / 1000,
-            mb_per_second
-        )
-    }
 }
 
 pub struct ScreenCodec;
@@ -744,6 +614,37 @@ mod tests {
             vec![0, 0, 0, 1, 0x65, 0x11],
             frames.recv_timeout(Duration::from_secs(3)).unwrap()
         );
+        stream.close();
+    }
+
+    #[test]
+    fn the_receive_summary_counts_header_and_body_bytes_when_the_stream_ends() {
+        let key = key();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let diag: Diag = {
+            let lines = Arc::clone(&lines);
+            Arc::new(move |line: &str| lines.lock().push(line.to_owned()))
+        };
+        let stream = Arc::new(ScreenStream::new(
+            key.clone(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            OsNetStack::shared(),
+            diag,
+        ));
+        let (listener, frames, _configs, _closes) = TestListener::new();
+        let port = stream.listen(listener).unwrap();
+        let message = sealed_frame(&key, 0, &[0x65, 0x11]);
+        send(port, &message);
+        frames.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(wait_for_active_threads(&stream, Duration::from_secs(3)).is_some());
+        let lines = lines.lock();
+        let summary = lines
+            .iter()
+            .find(|line| line.starts_with("Receive: video packets=1 "))
+            .unwrap_or_else(|| panic!("no receive summary in {lines:?}"));
+        assert!(summary.contains(&format!("bytes={} ", message.len())), "{summary}");
+        assert!(summary.contains("ended=true"), "{summary}");
+        assert!(summary.contains("decryptAvgUs="), "{summary}");
         stream.close();
     }
 
