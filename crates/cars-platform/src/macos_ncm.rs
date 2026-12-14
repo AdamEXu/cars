@@ -82,23 +82,7 @@ fn run_ioreg() -> Result<String, UsbError> {
 }
 
 fn system_interfaces() -> Vec<NicSnapshot> {
-    netdev::get_interfaces()
-        .into_iter()
-        .map(|nic| NicSnapshot {
-            display_name: nic.friendly_name.clone().unwrap_or_else(|| nic.name.clone()),
-            addresses: nic
-                .ipv4
-                .iter()
-                .map(|net| IpAddr::V4(net.addr()))
-                .chain(nic.ipv6.iter().map(|net| IpAddr::V6(net.addr())))
-                .collect(),
-            mac: nic.mac_addr.map(|mac| mac.octets()),
-            index: nic.index,
-            up: nic.is_up(),
-            is_p2p: nic.is_point_to_point(),
-            name: nic.name,
-        })
-        .collect()
+    crate::pc_network().interfaces().unwrap_or_default()
 }
 
 fn ncm_interface_name(ioreg: &str, udid: &str) -> Option<String> {

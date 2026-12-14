@@ -2,6 +2,7 @@
 // Derived from DiPlay (com/shilapi/xcertplay/airplay/AirPlayDisplaySettings.kt).
 
 use crate::AirPlayError;
+use crate::java_math::java_round_to_int;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AirPlayPhysicalSizeBasis {
@@ -88,8 +89,8 @@ impl AirPlayDisplaySettings {
             }
         };
         Ok(AirPlayPhysicalSizeMm {
-            width_mm: Self::sanitize_reported_physical_mm(java_math_round_to_int(width_mm)),
-            height_mm: Self::sanitize_reported_physical_mm(java_math_round_to_int(height_mm)),
+            width_mm: Self::sanitize_reported_physical_mm(java_round_to_int(width_mm)),
+            height_mm: Self::sanitize_reported_physical_mm(java_round_to_int(height_mm)),
         })
     }
 
@@ -105,10 +106,6 @@ impl AirPlayDisplaySettings {
 fn snap_to_step(value: i32, minimum: i32, maximum: i32, step: i32) -> i32 {
     let clamped = value.clamp(minimum, maximum);
     (((clamped - minimum) + step / 2) / step) * step + minimum
-}
-
-fn java_math_round_to_int(value: f64) -> i32 {
-    ((value + 0.5).floor() as i64) as i32
 }
 
 #[cfg(test)]

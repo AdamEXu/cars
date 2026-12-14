@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use cars_core::DuplexStream;
-use cars_core::net::{NetStack, TcpConn};
+use cars_core::net::{NetStack, ScopedAddress, TcpConn};
 use cars_crypto::RandomSource;
 use cars_mfi::MfiAuthenticator;
 use cars_plist::Dict;
@@ -32,6 +32,10 @@ pub trait SessionHandle: Send + Sync {
     fn close(&self);
     fn net(&self) -> Arc<dyn NetStack>;
     fn remote_address(&self) -> Option<IpAddr>;
+    /// The control connection's peer with its IPv6 zone: the OS stack cannot reach a link-local peer without it.
+    fn remote_scoped_address(&self) -> Option<ScopedAddress> {
+        self.remote_address().map(ScopedAddress::unscoped)
+    }
     fn local_address(&self) -> Option<IpAddr>;
     fn shared_secret(&self) -> Option<Vec<u8>>;
     fn video_in_car(&self) -> bool;
