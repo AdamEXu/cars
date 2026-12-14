@@ -9,7 +9,7 @@ use cars_platform::PairedDevice;
 use cars_usb::UsbDeviceInfo;
 use clap::{Parser, Subcommand};
 
-use crate::config::{self, Transport};
+use crate::config::{self, ScreenConfig, Transport};
 use crate::logging::LogLevel;
 
 pub(crate) const APPLE_VENDOR_ID: u16 = 0x05ac;
@@ -25,6 +25,19 @@ pub(crate) struct Cli {
     /// How the iPhone connects, over the config file's transport.
     #[arg(long, value_enum, global = true)]
     pub(crate) transport: Option<Transport>,
+
+    /// The CarPlay picture in pixels for this run, over the config file's [screen] size, like 720x1920.
+    #[arg(long, value_name = "WxH", value_parser = parse_pixels, global = true)]
+    pub(crate) size: Option<(u32, u32)>,
+
+    /// Frames per second for this run, from 30 to 60.
+    #[arg(long, value_name = "N", value_parser = parse_fps, global = true)]
+    pub(crate) fps: Option<u32>,
+
+    /// The screen's physical size in millimetres for this run, like 112x300; without it, --size follows 200 mm per
+    /// 1280 pixels.
+    #[arg(long, value_name = "WxH", value_parser = parse_millimetres, global = true)]
+    pub(crate) physical_size: Option<(u32, u32)>,
 
     /// The config file; its folder also holds the keys, pairings and logs.
     #[arg(long, value_name = "FILE", global = true)]
@@ -75,6 +88,84 @@ impl Cli {
     pub(crate) fn transport_or(&self, configured: Transport) -> Transport {
         self.transport.unwrap_or(configured)
     }
+
+    pub(crate) fn screen_overrides(&self) -> ScreenOverrides {
+        ScreenOverrides {
+            size: self.size,
+            fps: self.fps,
+            physical_mm: self.physical_size,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScreenOverrides {
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) fps: Option<u32>,
+    pub(crate) physical_mm: Option<(u32, u32)>,
+}
+
+impl ScreenOverrides {
+    pub(crate) fn apply(&self, screen: &mut ScreenConfig) {
+        if let Some((width, height)) = self.size {
+            screen.width = width;
+            screen.height = height;
+            screen.physical_width_mm = None;
+            screen.physical_height_mm = None;
+        }
+        if let Some((width_mm, height_mm)) = self.physical_mm {
+            screen.physical_width_mm = Some(width_mm);
+            screen.physical_height_mm = Some(height_mm);
+        }
+        if let Some(fps) = self.fps {
+            screen.fps = fps;
+        }
+    }
+}
+
+fn parse_pair(text: &str) -> Option<(u32, u32)> {
+    let (width, height) = text.trim().split_once(['x', 'X', '×'])?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
+fn parse_pixels(text: &str) -> Result<(u32, u32), String> {
+    let (width, height) = parse_pair(text)
+        .ok_or_else(|| format!("write the size as width x height in pixels, like 1280x720, not \"{text}\""))?;
+    for (side, value) in [("width", width), ("height", height)] {
+        if !config::valid_dimension(value) {
+            return Err(format!("the {side} must be a positive even number, not {value}"));
+        }
+    }
+    Ok((width, height))
+}
+
+fn parse_millimetres(text: &str) -> Result<(u32, u32), String> {
+    let (width, height) = parse_pair(text).ok_or_else(|| {
+        format!("write the size as width x height in whole millimetres, like 200x113, not \"{text}\"")
+    })?;
+    for (side, value) in [("width", width), ("height", height)] {
+        if value == 0 {
+            return Err(format!(
+                "the {side} must be a positive whole number of millimetres, not 0"
+            ));
+        }
+    }
+    Ok((width, height))
+}
+
+fn parse_fps(text: &str) -> Result<u32, String> {
+    let range = config::FPS_RANGE;
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|fps| range.contains(fps))
+        .ok_or_else(|| {
+            format!(
+                "must be a whole number from {} to {}, not \"{text}\"",
+                range.start(),
+                range.end()
+            )
+        })
 }
 
 pub(crate) fn version_text() -> String {
@@ -228,6 +319,98 @@ mod tests {
         assert!(Cli::try_parse_from(["cars", "--transport", "usb"]).is_err());
         assert!(Cli::try_parse_from(["cars", "--log-level", "loud"]).is_err());
         assert!(Cli::try_parse_from(["cars", "fly"]).is_err());
+    }
+
+    #[test]
+    fn screen_flags_parse_with_any_times_sign() {
+        let cli = parse(&[
+            "cars",
+            "--size",
+            "720x1920",
+            "--fps",
+            "30",
+            "run",
+            "--physical-size",
+            "112X300",
+        ]);
+        assert_eq!(cli.size, Some((720, 1920)));
+        assert_eq!(cli.fps, Some(30));
+        assert_eq!(cli.physical_size, Some((112, 300)));
+        assert_eq!(parse(&["cars", "--size", "1920×720"]).size, Some((1920, 720)));
+        assert_eq!(parse(&["cars", "--size", " 800 x 480 "]).size, Some((800, 480)));
+        let bare = parse(&["cars"]);
+        assert_eq!(bare.screen_overrides(), ScreenOverrides::default());
+    }
+
+    fn refusal(args: &[&str]) -> String {
+        Cli::try_parse_from(args).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn screen_flags_follow_the_config_rules() {
+        assert!(
+            refusal(&["cars", "--size", "1281x720"]).contains("the width must be a positive even number, not 1281")
+        );
+        assert!(refusal(&["cars", "--size", "1280x0"]).contains("the height must be a positive even number, not 0"));
+        assert!(refusal(&["cars", "--size", "1280"]).contains("like 1280x720"));
+        assert!(refusal(&["cars", "--size=-2x720"]).contains("like 1280x720"));
+        assert!(refusal(&["cars", "--size", "wide"]).contains("--size"));
+        assert!(refusal(&["cars", "--fps", "90"]).contains("from 30 to 60, not \"90\""));
+        assert!(refusal(&["cars", "--fps", "29"]).contains("from 30 to 60"));
+        assert!(Cli::try_parse_from(["cars", "--fps", "60"]).is_ok());
+        assert!(refusal(&["cars", "--physical-size", "0x100"]).contains("the width must be a positive whole number"));
+        assert!(refusal(&["cars", "--physical-size", "112.5x300"]).contains("whole millimetres"));
+    }
+
+    #[test]
+    fn screen_flags_win_over_the_config() {
+        let configured = config::Config::parse(
+            "[screen]\nwidth = 1920\nheight = 720\nfps = 50\nphysical_width_mm = 310\nphysical_height_mm = 116",
+        )
+        .unwrap()
+        .screen;
+
+        let mut screen = configured.clone();
+        ScreenOverrides::default().apply(&mut screen);
+        assert_eq!(screen, configured);
+
+        let mut screen = configured.clone();
+        parse(&["cars", "--size", "720x1920"])
+            .screen_overrides()
+            .apply(&mut screen);
+        assert_eq!((screen.width, screen.height, screen.fps), (720, 1920, 50));
+        assert_eq!(screen.physical_mm(), (113, 300));
+
+        let mut screen = configured.clone();
+        parse(&[
+            "cars",
+            "--size",
+            "720x1920",
+            "--physical-size",
+            "100x260",
+            "--fps",
+            "30",
+        ])
+        .screen_overrides()
+        .apply(&mut screen);
+        assert_eq!((screen.width, screen.height, screen.fps), (720, 1920, 30));
+        assert_eq!(screen.physical_mm(), (100, 260));
+
+        let mut screen = configured.clone();
+        parse(&["cars", "--physical-size", "250x90"])
+            .screen_overrides()
+            .apply(&mut screen);
+        assert_eq!((screen.width, screen.height), (1920, 720));
+        assert_eq!(screen.physical_mm(), (250, 90));
+        assert_eq!(screen.right_hand_drive, configured.right_hand_drive);
+    }
+
+    #[test]
+    fn help_shows_the_screen_flags() {
+        let help = refusal(&["cars", "--help"]);
+        for flag in ["--size <WxH>", "--fps <N>", "--physical-size <WxH>"] {
+            assert!(help.contains(flag), "{flag}\n{help}");
+        }
     }
 
     #[test]

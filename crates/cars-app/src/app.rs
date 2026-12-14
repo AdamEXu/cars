@@ -35,7 +35,7 @@ use cars_usb::UsbHost;
 use parking_lot::{Condvar, Mutex, RwLock};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 
-use crate::cli::{self, Cli, Command, DeviceSources};
+use crate::cli::{self, Cli, Command, DeviceSources, ScreenOverrides};
 use crate::config::{AudioConfig, Config, NightMode, Transport};
 use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyControls, Knob, KnobOwners, Modifiers};
 use crate::input::touch_queue::TouchQueue;
@@ -98,6 +98,8 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
     tracing::info!("settings and keys: {}", config_dir.display());
     let mut config = Config::load_or_create(&config_path)?;
     config.transport = cli.transport_or(config.transport);
+    let screen_overrides = cli.screen_overrides();
+    screen_overrides.apply(&mut config.screen);
     tracing::info!("{}", config.summary());
     tracing::info!("{}", CarPlayConfig::summary()?);
     let audio = OpeningAudio::start(config.audio.clone())?;
@@ -125,7 +127,7 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
     let volume = Arc::new(Volume::new(Volume::MAX, false));
     let sink = media_sink(Arc::new(window.clone()), audio, microphone, volume.clone())?;
     let listener: Arc<dyn AirPlaySessionListener> = Arc::new(AppSessions);
-    let read_config = settings_reader(&config_path, &session);
+    let read_config = settings_reader(&config_path, &session, screen_overrides);
     let connection = plan.connection(&session, read_config, &sink, &listener, &mfi, &usb, &config_dir)?;
     let core = AppCore::start(CoreParts {
         window: Arc::new(window.clone()),
@@ -613,12 +615,14 @@ fn wireless_connection(
 }
 
 /// The settings file as it is now, with this start's identity and pairings.
-fn settings_reader(config_path: &Path, started: &SessionConfig) -> ReadConfig {
+fn settings_reader(config_path: &Path, started: &SessionConfig, screen_overrides: ScreenOverrides) -> ReadConfig {
     let path = config_path.to_owned();
     let identity = started.identity.clone();
     let pairings = started.pairings.clone();
     Arc::new(move || {
-        let config = Config::load_or_create(&path).map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
+        let mut config =
+            Config::load_or_create(&path).map_err(|error| SessionError::InvalidArgument(error.to_string()))?;
+        screen_overrides.apply(&mut config.screen);
         Ok(session_config(&config, identity.clone(), pairings.clone()))
     })
 }
@@ -1891,8 +1895,16 @@ mod tests {
         let identity = stores::load_identity(dir.path()).unwrap();
         let pairings = stores::load_pairings(dir.path()).unwrap();
         let started = session_config(&Config::load_or_create(&config_path).unwrap(), identity, pairings);
-        let read = settings_reader(&config_path, &started);
+        let read = settings_reader(&config_path, &started, ScreenOverrides::default());
         assert_eq!(read().unwrap().wifi.unwrap().ssid, "Home");
+        let overridden = ScreenOverrides {
+            size: Some((720, 1920)),
+            fps: Some(30),
+            physical_mm: None,
+        };
+        let screen = settings_reader(&config_path, &started, overridden)().unwrap().screen;
+        assert_eq!((screen.width, screen.height, screen.fps), (720, 1920, 30));
+        assert_eq!(screen.physical_mm, (113, 300));
 
         std::fs::write(
             &config_path,
@@ -2410,7 +2422,7 @@ mod tests {
         let identity = stores::load_identity(dir.path()).unwrap();
         let session = session_config(&config, identity, stores::load_pairings(dir.path()).unwrap());
         assert_eq!((session.screen.width, session.screen.height), (800, 480));
-        assert_eq!(session.screen.physical_mm, (200, 120));
+        assert_eq!(session.screen.physical_mm, (125, 75));
         assert!(session.right_hand_drive);
         assert_eq!(session.iphone_bluetooth_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         let wifi = session.wifi.unwrap();

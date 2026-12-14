@@ -15,6 +15,8 @@ pub(crate) const APP_DIR: &str = "cars";
 pub(crate) const CONFIG_FILE: &str = "config.toml";
 pub(crate) const MFI_DIR: &str = "mfi";
 pub(crate) const DEFAULT_DEVICE_NAME: &str = "cars";
+const DEFAULT_WIDTH_PX: u32 = 1280;
+pub(crate) const FPS_RANGE: std::ops::RangeInclusive<u32> = 30..=60;
 const DEFAULT_WIDTH_MM: u32 = 200;
 const MAX_DEVICE_NAME_BYTES: usize = 63;
 const MAX_SSID_BYTES: usize = 32;
@@ -143,8 +145,7 @@ pub(crate) struct ScreenConfig {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) fps: u32,
-    pub(crate) physical_width_mm: u32,
-    /// None follows the picture's aspect ratio, as /info would.
+    pub(crate) physical_width_mm: Option<u32>,
     pub(crate) physical_height_mm: Option<u32>,
     pub(crate) right_hand_drive: bool,
     pub(crate) night_mode: NightMode,
@@ -156,7 +157,7 @@ impl Default for ScreenConfig {
             width: 1280,
             height: 720,
             fps: 60,
-            physical_width_mm: DEFAULT_WIDTH_MM,
+            physical_width_mm: None,
             physical_height_mm: None,
             right_hand_drive: false,
             night_mode: NightMode::System,
@@ -165,12 +166,20 @@ impl Default for ScreenConfig {
 }
 
 impl ScreenConfig {
+    /// A side left out follows the other through the picture's aspect ratio; with neither given, both follow the
+    /// default screen's pixel density, so the default 1280x720 picture is 200 mm wide.
     pub(crate) fn physical_mm(&self) -> (u32, u32) {
-        let height_mm = self.physical_height_mm.unwrap_or_else(|| {
-            let derived = f64::from(self.physical_width_mm) * f64::from(self.height) / f64::from(self.width.max(1));
-            derived.round() as u32
-        });
-        (self.physical_width_mm, height_mm)
+        let (width, height) = (f64::from(self.width.max(1)), f64::from(self.height.max(1)));
+        let scaled = |mm: u32, to: f64, from: f64| ((f64::from(mm) * to / from).round() as u32).max(1);
+        match (self.physical_width_mm, self.physical_height_mm) {
+            (Some(width_mm), Some(height_mm)) => (width_mm, height_mm),
+            (Some(width_mm), None) => (width_mm, scaled(width_mm, height, width)),
+            (None, Some(height_mm)) => (scaled(height_mm, width, height), height_mm),
+            (None, None) => (
+                scaled(DEFAULT_WIDTH_MM, width, f64::from(DEFAULT_WIDTH_PX)),
+                scaled(DEFAULT_WIDTH_MM, height, f64::from(DEFAULT_WIDTH_PX)),
+            ),
+        }
     }
 }
 
@@ -309,7 +318,9 @@ impl Config {
         screen.insert("width".into(), int(self.screen.width));
         screen.insert("height".into(), int(self.screen.height));
         screen.insert("fps".into(), int(self.screen.fps));
-        screen.insert("physical_width_mm".into(), int(self.screen.physical_width_mm));
+        if let Some(width_mm) = self.screen.physical_width_mm {
+            screen.insert("physical_width_mm".into(), int(width_mm));
+        }
         if let Some(height_mm) = self.screen.physical_height_mm {
             screen.insert("physical_height_mm".into(), int(height_mm));
         }
@@ -391,6 +402,10 @@ impl Config {
     }
 }
 
+pub(crate) fn valid_dimension(pixels: u32) -> bool {
+    pixels > 0 && pixels.is_multiple_of(2)
+}
+
 fn int(value: u32) -> Value {
     Value::Integer(i64::from(value))
 }
@@ -470,13 +485,11 @@ impl<'a> Reader<'a> {
         let width = self.even("screen.width").unwrap_or(defaults.screen.width);
         let height = self.even("screen.height").unwrap_or(defaults.screen.height);
         let fps = self.number("screen.fps").unwrap_or(defaults.screen.fps);
-        if !(30..=60).contains(&fps) {
+        if !FPS_RANGE.contains(&fps) {
             self.problems
                 .push(format!("screen.fps must be between 30 and 60, not {fps}"));
         }
-        let physical_width_mm = self
-            .positive("screen.physical_width_mm")
-            .unwrap_or(defaults.screen.physical_width_mm);
+        let physical_width_mm = self.positive("screen.physical_width_mm");
         let physical_height_mm = self.positive("screen.physical_height_mm");
         let right_hand_drive = self
             .boolean("screen.right_hand_drive")
@@ -610,7 +623,7 @@ impl<'a> Reader<'a> {
 
     fn even(&mut self, key: &str) -> Option<u32> {
         let value = self.number(key)?;
-        if value == 0 || value % 2 != 0 {
+        if !valid_dimension(value) {
             self.problems
                 .push(format!("{key} must be a positive even number, not {value}"));
             return None;
@@ -669,15 +682,17 @@ pub(crate) const DEFAULT_CONFIG_TEXT: &str = r#"# cars settings. Every setting i
 #transport = "auto"
 
 [screen]
+# cars --size 720x1920 --fps 30 --physical-size 112x300 overrides these for one run.
 # The CarPlay picture in pixels, even numbers.
 #width = 1280
 #height = 720
 # Frames per second, from 30 to 60.
 #fps = 60
-# The screen's physical width, from which iOS picks its scale. Add
-# physical_height_mm to set the height too; without it the height follows the
-# picture's aspect ratio.
-#physical_width_mm = 200
+# The screen's physical size in millimetres, from which iOS picks its scale.
+# Without either, both follow the picture at 200 mm per 1280 pixels; with one,
+# the other follows the picture's aspect ratio. For example:
+# physical_width_mm = 200
+# physical_height_mm = 113
 # Right-hand drive puts CarPlay's dock and controls on the right.
 #right_hand_drive = false
 # Night mode: system follows the system's dark mode, light and dark stay so,
@@ -758,8 +773,11 @@ mod tests {
         let table: Table = text.parse().unwrap();
         let reader = Reader::new(&table);
         for key in KEYS {
-            if key == "screen.physical_height_mm" {
-                assert!(DEFAULT_CONFIG_TEXT.contains("physical_height_mm"));
+            if key.starts_with("screen.physical_") {
+                assert!(
+                    DEFAULT_CONFIG_TEXT.contains(&format!("# {}", &key["screen.".len()..])),
+                    "{key}"
+                );
                 continue;
             }
             assert!(reader.values.contains_key(key), "{key}");
@@ -775,7 +793,7 @@ mod tests {
                 width: 1920,
                 height: 720,
                 fps: 30,
-                physical_width_mm: 310,
+                physical_width_mm: Some(310),
                 physical_height_mm: Some(116),
                 right_hand_drive: true,
                 night_mode: NightMode::Phone,
@@ -978,6 +996,20 @@ mod tests {
         let audio = Config::parse("[audio]\noutput = \"Default\"\ninput = \" USB Mic \"").unwrap();
         assert_eq!(audio.audio.output, None);
         assert_eq!(audio.audio.input.as_deref(), Some("USB Mic"));
+    }
+
+    #[test]
+    fn the_physical_size_follows_the_default_density_or_the_aspect_ratio() {
+        let mm = |text: &str| Config::parse(text).unwrap().screen.physical_mm();
+        assert_eq!(mm("[screen]\nwidth = 1280\nheight = 720"), (200, 113));
+        assert_eq!(mm("[screen]\nwidth = 720\nheight = 1920"), (113, 300));
+        assert_eq!(mm("[screen]\nwidth = 800\nheight = 480"), (125, 75));
+        assert_eq!(mm("[screen]\nphysical_width_mm = 150"), (150, 84));
+        assert_eq!(mm("[screen]\nphysical_height_mm = 90"), (160, 90));
+        assert_eq!(
+            mm("[screen]\nphysical_width_mm = 150\nphysical_height_mm = 90"),
+            (150, 90)
+        );
     }
 
     #[test]

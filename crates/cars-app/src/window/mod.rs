@@ -208,9 +208,16 @@ impl App {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+            .map(|monitor| {
+                let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+                (size.width, size.height)
+            });
         let attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
-            .with_inner_size(LogicalSize::new(self.config.width.max(1), self.config.height.max(1)))
+            .with_inner_size(fit_window((self.config.width, self.config.height), monitor))
             .with_min_inner_size(LogicalSize::new(160, 96))
             .with_resizable(true)
             .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
@@ -376,5 +383,41 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.renderer = None;
         self.window = None;
+    }
+}
+
+const MONITOR_SHARE: f64 = 0.9;
+
+/// The picture's size, shrunk to keep its aspect ratio when it would not fit on the monitor beside the menu bar,
+/// title bar and dock.
+fn fit_window(picture: (u32, u32), monitor: Option<(f64, f64)>) -> LogicalSize<f64> {
+    let (width, height) = (f64::from(picture.0.max(1)), f64::from(picture.1.max(1)));
+    let scale = monitor
+        .filter(|(bound_width, bound_height)| *bound_width > 0.0 && *bound_height > 0.0)
+        .map_or(1.0, |(bound_width, bound_height)| {
+            (bound_width * MONITOR_SHARE / width)
+                .min(bound_height * MONITOR_SHARE / height)
+                .min(1.0)
+        });
+    LogicalSize::new((width * scale).round(), (height * scale).round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_fits_the_monitor_at_the_pictures_aspect_ratio() {
+        assert_eq!(
+            fit_window((1280, 720), Some((1728.0, 1117.0))),
+            LogicalSize::new(1280.0, 720.0)
+        );
+        assert_eq!(fit_window((1280, 720), None), LogicalSize::new(1280.0, 720.0));
+        let tall = fit_window((720, 1920), Some((1728.0, 1117.0)));
+        assert_eq!(tall.height, (1117.0_f64 * 0.9).round());
+        assert!((tall.width / tall.height - 720.0 / 1920.0).abs() < 0.001, "{tall:?}");
+        let wide = fit_window((3840, 720), Some((1728.0, 1117.0)));
+        assert_eq!(wide.width, (1728.0_f64 * 0.9).round());
+        assert_eq!(fit_window((800, 480), Some((0.0, 0.0))), LogicalSize::new(800.0, 480.0));
     }
 }
