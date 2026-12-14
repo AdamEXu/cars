@@ -377,6 +377,9 @@ fn area_dict(display: &AirPlayDisplayConfig, area: Option<&AirPlayViewArea>, dis
 mod tests {
     use super::*;
     use crate::AirPlayIcon;
+    use crate::display::cluster::CarPlayClusterDisplay;
+    use crate::display::safe_area::{AirPlaySafeArea, SafeAreaRect};
+    use crate::display::ui_scale::CarPlayUiScale;
 
     fn config() -> AirPlayConfig {
         AirPlayConfig::new(
@@ -573,18 +576,17 @@ mod tests {
 
     #[test]
     fn reported_safe_area_uses_activity_mapping_and_even_alignment() {
-        let full_hd_insets = AirPlayInsets {
-            top: 0,
-            bottom: 104,
-            left: 0,
-            right: 0,
-        };
-        let compact_insets = AirPlayInsets {
-            top: 75,
-            bottom: 75,
-            left: 34,
-            right: 34,
-        };
+        let full_hd_insets = AirPlaySafeArea::to_insets(
+            Some(&SafeAreaRect::new(0, 0, 1920, 975).unwrap()),
+            1920,
+            1080,
+            1920,
+            1080,
+        )
+        .unwrap();
+        let compact_insets =
+            AirPlaySafeArea::to_insets(Some(&SafeAreaRect::new(34, 75, 734, 725).unwrap()), 768, 800, 768, 800)
+                .unwrap();
         let safe_area = |width: i32, height: i32, insets: AirPlayInsets| {
             let mut main = AirPlayDisplayConfig::new(width, height);
             main.safe_area = Some(insets);
@@ -600,6 +602,59 @@ mod tests {
         assert_eq!(compact["heightPixels"], Value::Int(650));
         assert_eq!(compact["originXPixels"], Value::Int(34));
         assert_eq!(compact["originYPixels"], Value::Int(75));
+    }
+
+    #[test]
+    fn negotiated_display_and_areas_use_the_same_canvas() {
+        let display = AirPlayDisplayConfig {
+            width_physical_mm: Some(200),
+            height_physical_mm: Some(113),
+            fps: 30,
+            ..AirPlayDisplayConfig::new(1920, 1080)
+        };
+        let main = CarPlayUiScale::apply(&display, 75).unwrap();
+        let info = AirPlayInfoPlist::build(&with_main(main));
+        let screen = single_display(&info);
+        let view = dicts(screen, "viewAreas")[0];
+        let safe = view["safeArea"].as_dict().unwrap();
+        for area in [screen, view, safe] {
+            assert_eq!(area["widthPixels"], Value::Int(2560));
+            assert_eq!(area["heightPixels"], Value::Int(1440));
+        }
+        assert!(!screen.contains_key("zoomFactor"));
+    }
+
+    #[test]
+    fn default_cluster_is_advertised_as_an_inputless_map_screen() {
+        let info = AirPlayInfoPlist::build(&AirPlayConfig {
+            main: AirPlayDisplayConfig::new(1280, 720),
+            cluster: Some(CarPlayClusterDisplay::config(1920, 720)),
+            ..config()
+        });
+
+        let displays = dicts(&info, "displays");
+        assert_eq!(displays.len(), 2);
+        let alt = displays[1];
+        assert_eq!(alt["type"], Value::Int(111));
+        assert_eq!(alt["widthPixels"], Value::Int(1600));
+        assert_eq!(alt["heightPixels"], Value::Int(600));
+        assert_eq!(alt["features"], Value::Int(0));
+        assert_eq!(alt["primaryInputDevice"], Value::Int(0));
+        assert_eq!(alt["initialURL"].as_str(), Some("maps:/car/instrumentcluster/map"));
+        assert_eq!(alt["widthPhysical"], Value::Int(292));
+        assert_eq!(alt["heightPhysical"], Value::Int(110));
+
+        let view = dicts(alt, "viewAreas")[0];
+        assert_eq!(view["widthPixels"], Value::Int(1600));
+        assert_eq!(view["heightPixels"], Value::Int(600));
+        let safe = view["safeArea"].as_dict().unwrap();
+        assert_eq!(safe["originXPixels"], Value::Int(560));
+        assert_eq!(safe["originYPixels"], Value::Int(96));
+        assert_eq!(safe["widthPixels"], Value::Int(464));
+        assert_eq!(safe["heightPixels"], Value::Int(354));
+        assert_eq!(safe["drawUIOutsideSafeArea"], Value::Bool(true));
+
+        assert_eq!(displays[0]["features"], Value::Int(0x0A));
     }
 
     #[test]
@@ -679,7 +734,13 @@ mod tests {
         });
         assert_eq!(info["mainBufferedInfo"], Value::Dict(Dict::new()));
         assert_eq!(format(&info, 103, "media")["audioOutputFormats"], Value::Int(0x80_0000));
-        assert!(!AirPlayInfoPlist::build(&config()).contains_key("mainBufferedInfo"));
+        let off = AirPlayInfoPlist::build(&config());
+        assert!(!off.contains_key("mainBufferedInfo"));
+        assert!(
+            !dicts(&off, "audioFormats")
+                .iter()
+                .any(|format| format["type"] == Value::Int(103))
+        );
     }
 
     #[test]
