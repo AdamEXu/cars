@@ -7,10 +7,12 @@ pub mod demo;
 pub mod input;
 pub mod renderer;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use cars_media::{ScreenKind, VideoFrame, VideoOutput};
+use cars_session::data::bus::PhoneDataBus;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
@@ -22,6 +24,10 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use input::{InputEvent, PointerSource, PointerTracker, WheelAccumulator};
 use renderer::Renderer;
+
+use crate::hud::window::HudWindow;
+
+const HUD_TICK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowConfig {
@@ -43,17 +49,19 @@ impl Default for WindowConfig {
     }
 }
 
-#[derive(Debug)]
 enum UserEvent {
     Wake,
     Title(String),
     Close,
+    OpenHud(Arc<PhoneDataBus>),
+    RefreshHud,
 }
 
 struct Shared {
     latest: Mutex<Option<VideoFrame>>,
     clear: AtomicBool,
     wake_pending: AtomicBool,
+    hud_pending: AtomicBool,
     proxy: Mutex<EventLoopProxy<UserEvent>>,
 }
 
@@ -66,6 +74,17 @@ impl Shared {
         if !self.wake_pending.swap(true, Ordering::AcqRel) {
             self.send(UserEvent::Wake);
         }
+    }
+
+    fn refresh_hud(&self) -> bool {
+        if self.hud_pending.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        let sent = self.proxy.lock().send_event(UserEvent::RefreshHud).is_ok();
+        if !sent {
+            self.hud_pending.store(false, Ordering::Release);
+        }
+        sent
     }
 }
 
@@ -84,6 +103,30 @@ impl WindowOutput {
     /// Closes the window; the event loop then returns.
     pub fn close(&self) {
         self.shared.send(UserEvent::Close);
+    }
+
+    /// Opens the HUD beside the main window, drawn from `bus` at each change and every second, as the next
+    /// maneuver ages.
+    pub fn show_hud(&self, bus: Arc<PhoneDataBus>) {
+        let shared = Arc::downgrade(&self.shared);
+        let _ = bus.add_listener(move |_| {
+            if let Some(shared) = shared.upgrade() {
+                shared.refresh_hud();
+            }
+        });
+        self.shared.send(UserEvent::OpenHud(bus));
+        let shared: Weak<Shared> = Arc::downgrade(&self.shared);
+        let ticker = std::thread::Builder::new().name("hud-tick".to_owned()).spawn(move || {
+            loop {
+                std::thread::sleep(HUD_TICK);
+                if !shared.upgrade().is_some_and(|shared| shared.refresh_hud()) {
+                    return;
+                }
+            }
+        });
+        if let Err(error) = ticker {
+            tracing::warn!("the HUD only redraws when the phone's data changes: {error}");
+        }
     }
 
     /// Drops the picture shown, back to the placeholder until the next frame.
@@ -160,6 +203,7 @@ pub fn run_window(
         latest: Mutex::new(None),
         clear: AtomicBool::new(false),
         wake_pending: AtomicBool::new(false),
+        hud_pending: AtomicBool::new(false),
         proxy: Mutex::new(event_loop.create_proxy()),
     });
     let output = WindowOutput { shared: shared.clone() };
@@ -184,6 +228,8 @@ struct App {
     wheel: WheelAccumulator,
     cursor: Option<PhysicalPosition<f64>>,
     upload_failed: bool,
+    hud: Option<HudWindow>,
+    hud_bus: Option<Arc<PhoneDataBus>>,
     error: Option<anyhow::Error>,
 }
 
@@ -199,6 +245,8 @@ impl App {
             wheel: WheelAccumulator::default(),
             cursor: None,
             upload_failed: false,
+            hud: None,
+            hud_bus: None,
             error: None,
         }
     }
@@ -226,6 +274,19 @@ impl App {
         window.request_redraw();
         self.window = Some(window);
         Ok(())
+    }
+
+    fn open_hud(&mut self, event_loop: &ActiveEventLoop) {
+        if self.hud.is_some() || self.window.is_none() {
+            return;
+        }
+        let Some(bus) = self.hud_bus.take() else {
+            return;
+        };
+        match HudWindow::open(event_loop, bus) {
+            Ok(hud) => self.hud = Some(hud),
+            Err(error) => tracing::warn!("the HUD did not open: {error:#}"),
+        }
     }
 
     fn surface_and_picture(&self) -> Option<((u32, u32), (u32, u32))> {
@@ -293,7 +354,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Err(error) = self.open(event_loop) {
             self.error = Some(error);
             event_loop.exit();
+            return;
         }
+        self.open_hud(event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -308,10 +371,28 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Close => event_loop.exit(),
+            UserEvent::OpenHud(bus) => {
+                self.hud_bus = Some(bus);
+                self.open_hud(event_loop);
+            }
+            UserEvent::RefreshHud => {
+                self.shared.hud_pending.store(false, Ordering::Release);
+                if let Some(hud) = self.hud.as_mut() {
+                    hud.refresh();
+                }
+            }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(hud) = self.hud.as_mut()
+            && hud.id() == id
+        {
+            if !hud.window_event(&event) {
+                self.hud = None;
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.emit(InputEvent::CloseRequested);
@@ -381,6 +462,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.hud = None;
         self.renderer = None;
         self.window = None;
     }

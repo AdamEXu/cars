@@ -20,8 +20,8 @@ pub(crate) const FPS_RANGE: std::ops::RangeInclusive<u32> = 30..=60;
 const DEFAULT_WIDTH_MM: u32 = 200;
 const MAX_DEVICE_NAME_BYTES: usize = 63;
 const MAX_SSID_BYTES: usize = 32;
-const SECTIONS: [&str; 6] = ["screen", "wifi", "bluetooth", "mfi", "audio", "video"];
-const KEYS: [&str; 21] = [
+const SECTIONS: [&str; 7] = ["screen", "wifi", "bluetooth", "mfi", "audio", "video", "hud"];
+const KEYS: [&str; 22] = [
     "device_name",
     "transport",
     "screen.width",
@@ -43,6 +43,7 @@ const KEYS: [&str; 21] = [
     "audio.microphone",
     "audio.buffered_music",
     "video.hevc",
+    "hud.enabled",
 ];
 
 pub(crate) fn default_config_dir() -> Option<PathBuf> {
@@ -244,6 +245,17 @@ pub(crate) struct VideoConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HudConfig {
+    pub(crate) enabled: bool,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) device_name: String,
     pub(crate) transport: Transport,
@@ -253,6 +265,7 @@ pub(crate) struct Config {
     pub(crate) mfi: MfiConfig,
     pub(crate) audio: AudioConfig,
     pub(crate) video: VideoConfig,
+    pub(crate) hud: HudConfig,
 }
 
 impl Default for Config {
@@ -266,6 +279,7 @@ impl Default for Config {
             mfi: MfiConfig::default(),
             audio: AudioConfig::default(),
             video: VideoConfig::default(),
+            hud: HudConfig::default(),
         }
     }
 }
@@ -359,6 +373,10 @@ impl Config {
         let mut video = Table::new();
         video.insert("hevc".into(), Value::Boolean(self.video.hevc));
         root.insert("video".into(), Value::Table(video));
+
+        let mut hud = Table::new();
+        hud.insert("enabled".into(), Value::Boolean(self.hud.enabled));
+        root.insert("hud".into(), Value::Table(hud));
 
         root.to_string()
     }
@@ -537,6 +555,7 @@ impl<'a> Reader<'a> {
             .unwrap_or(defaults.audio.buffered_music);
 
         let hevc = self.boolean("video.hevc").unwrap_or(defaults.video.hevc);
+        let hud = self.boolean("hud.enabled").unwrap_or(defaults.hud.enabled);
 
         Config {
             device_name,
@@ -565,6 +584,7 @@ impl<'a> Reader<'a> {
                 buffered_music,
             },
             video: VideoConfig { hevc },
+            hud: HudConfig { enabled: hud },
         }
     }
 
@@ -732,6 +752,11 @@ pub(crate) const DEFAULT_CONFIG_TEXT: &str = r#"# cars settings. Every setting i
 [video]
 # Let the iPhone send H.265; honored only in builds with the ffmpeg feature.
 #hevc = false
+
+[hud]
+# A small always-on-top window with the next turn while the iPhone navigates.
+# cars --hud or --no-hud overrides this for one run.
+#enabled = true
 "#;
 
 #[cfg(test)]
@@ -818,6 +843,7 @@ mod tests {
                 buffered_music: false,
             },
             video: VideoConfig { hevc: true },
+            hud: HudConfig { enabled: false },
         };
         let text = config.to_toml();
         assert_eq!(Config::parse(&text).unwrap(), config);

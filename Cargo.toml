@@ -35,6 +35,7 @@ cars-media = { path = "crates/cars-media" }
 cars-session = { path = "crates/cars-session" }
 cars-testkit = { path = "crates/cars-testkit" }
 
+ab_glyph = "0.2.33"
 aes = "0.9.4"
 anyhow = "1.0.105"
 base64 = "0.23.1"
@@ -71,12 +72,14 @@ rubato = "5.1.1"
 rusb = "0.9.4"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 symphonia = { version = "0.6.1", features = ["aac"] }
 thiserror = "2.0.21"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1.54.2", features = ["rt", "sync", "time", "macros"] }
 toml = "1.2.3"
 tracing = "0.1.44"

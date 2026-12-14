@@ -496,7 +496,9 @@ dependencies = [
 name = "cars-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
+ "base64",
  "cars-airplay",
  "cars-core",
  "cars-crypto",
@@ -511,8 +513,11 @@ dependencies = [
  "crossbeam-channel",
  "ctrlc",
  "dirs",
+ "libc",
  "parking_lot 0.13.0",
  "serde",
+ "serde_json",
+ "tiny-skia",
  "toml",
  "tracing",
  "tracing-subscriber",

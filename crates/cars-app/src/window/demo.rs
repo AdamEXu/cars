@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, bail, ensure};
 use cars_airplay::VideoCodec;
 use cars_media::{ScreenKind, VideoDecoder, VideoFrame, VideoOutput};
+use cars_session::data::bus::PhoneDataBus;
 
 use super::{WindowConfig, run_window};
 
@@ -22,11 +23,20 @@ pub fn default_fixture_dir() -> PathBuf {
 }
 
 /// Shows the H.264 fixture in `h264_dir` in a loop, after a moment of placeholder, and logs every input
-/// event, so the window can be checked without a phone. Runs the event loop: call on the main thread.
-pub fn run_demo(config: WindowConfig, decoder: &mut dyn VideoDecoder, h264_dir: &Path) -> anyhow::Result<()> {
+/// event, so the window can be checked without a phone; with `hud`, the HUD shows that bus. Runs the event loop: call
+/// on the main thread.
+pub fn run_demo(
+    config: WindowConfig,
+    decoder: &mut dyn VideoDecoder,
+    h264_dir: &Path,
+    hud: Option<Arc<PhoneDataBus>>,
+) -> anyhow::Result<()> {
     let frames = decode_fixture(decoder, h264_dir)?;
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
     let (output, run) = run_window(config, events_tx)?;
+    if let Some(bus) = hud {
+        output.show_hud(bus);
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = thread::Builder::new().name("demo-frames".to_owned()).spawn({
         let stop = stop.clone();

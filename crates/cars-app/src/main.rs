@@ -4,9 +4,11 @@
 mod app;
 mod cli;
 mod config;
+mod hud;
 #[allow(dead_code)]
 mod input;
 mod logging;
+mod phone_data;
 mod stores;
 mod window;
 
