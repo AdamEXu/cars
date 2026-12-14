@@ -320,7 +320,6 @@ fn ntp_now() -> u64 {
     (seconds << 32) | fraction
 }
 
-/// The fixture's Annex B NAL unit as the iPhone sends it, behind a 4-byte length.
 fn length_prefixed(annex_b: &[u8]) -> Vec<u8> {
     let nal = annex_b.strip_prefix(&[0, 0, 0, 1]).unwrap();
     [&u32::try_from(nal.len()).unwrap().to_be_bytes()[..], nal].concat()
@@ -358,7 +357,6 @@ fn os_loopback() -> Stacks {
     }
 }
 
-/// The wired data path without USB: the receiver's and the phone's userspace stacks on one in-memory Ethernet.
 fn ncm_pair() -> Stacks {
     let (to_receiver, from_phone) = crossbeam_channel::bounded(NCM_LINK_FRAMES);
     let (to_phone, from_receiver) = crossbeam_channel::bounded(NCM_LINK_FRAMES);
@@ -461,8 +459,6 @@ struct HeadUnit {
 }
 
 impl HeadUnit {
-    /// What a bring-up builds once the phone's network is up: the listener, the CarPlay media engine on a sink that
-    /// records the picture and the sound, the links, and the runtime iAP2 tunnel.
     fn start(stacks: &Stacks) -> Self {
         let mfi = ThrowawayMfi::new();
         let identity = AirPlayIdentity::generate(&OsRandom);
@@ -667,7 +663,6 @@ impl Default for Tunnels {
 }
 
 impl Tunnels {
-    /// The runtime iAP2 link a bring-up opens on each type-130 stream: identification, then MFi authentication.
     fn handler(
         self: &Arc<Self>,
         mfi: Arc<dyn MfiAuthenticator>,
@@ -687,14 +682,20 @@ impl Tunnels {
                 let result = Iap2IdentificationClient::identify(session, &identification, 10_000, &no_diag())
                     .and_then(|()| Iap2MfiAuthenticationClient::new(mfi).run(session, 10_000, &no_diag()));
                 let _ = results.send(result.map_err(|error| error.to_string()));
-                while !matches!(session.recv(1_000), Err(_) | Ok(None) if session.is_closed()) {}
+                // A link's end shows only to a reader, so read on as the runtime control loop does.
+                loop {
+                    match session.recv(1_000) {
+                        Err(_) => break,
+                        Ok(None) if session.is_closed() => break,
+                        Ok(_) => {}
+                    }
+                }
             });
             tunnels.threads.lock().push(thread);
             true
         })
     }
 
-    /// Every link ran until its stream ended, as the runtime control loop does.
     fn all_ended(&self) -> bool {
         self.threads.lock().iter().all(JoinHandle::is_finished)
     }
@@ -717,7 +718,6 @@ struct ThrowawayMfi {
 }
 
 impl ThrowawayMfi {
-    /// A self-signed P-256 accessory identity, loaded the way the app loads identity.pk8 and certificate.p7b.
     fn new() -> Self {
         let key = loop {
             let mut scalar = [0u8; 32];
@@ -778,8 +778,8 @@ impl ThrowawayMfi {
     }
 }
 
-/// The iPhone's end of the runtime iAP2 tunnel: a device-role link on the event channel and the type-130 socket,
-/// asking the accessory to identify and then to authenticate with its MFi identity.
+/// The iPhone's end of the runtime iAP2 tunnel: it reads the accessory on the event channel (iAPSendMessage) and
+/// writes on the type-130 socket.
 struct Device {
     engine: Iap2LinkEngine,
     framer: Iap2CsmFramer,
@@ -822,7 +822,6 @@ impl Device {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap()
     }
 
-    /// One turn: link timers, one event from the phone's queue, and the link's output onto the type-130 socket.
     fn pump(&mut self, phone: &FakePhone, iap: &mut IapSender) {
         self.engine.advance_time(self.now());
         self.flush(iap);
