@@ -308,7 +308,9 @@ impl Inner {
 
             let mut buffer = vec![0u8; read_size];
             self.read_calls.fetch_add(1, Ordering::Relaxed);
-            match self.link.read(&mut buffer) {
+            let result = catch_unwind(AssertUnwindSafe(|| self.link.read(&mut buffer)))
+                .unwrap_or_else(|_| Err(io::Error::other("RFCOMM link read panicked")));
+            match result {
                 Ok(0) => {
                     if !self.is_stopping() {
                         self.report_read_terminal("ENDED");
@@ -322,10 +324,16 @@ impl Inner {
                     if state.closed {
                         return None;
                     }
-                    buffer.truncate(count);
-                    let count = buffer.len();
+                    let count = count.min(buffer.len());
+                    // Right-size short reads: a truncated Vec keeps its whole allocation, which
+                    // would let tiny frames defeat MAX_PENDING_BYTES.
+                    let chunk = if count < buffer.len() {
+                        buffer[..count].to_vec()
+                    } else {
+                        buffer
+                    };
                     state.received_bytes += count as u64;
-                    state.pending.push_back(buffer);
+                    state.pending.push_back(chunk);
                     state.pending_bytes += count;
                     self.changed.notify_all();
                 }
@@ -458,6 +466,8 @@ mod tests {
     enum Tail {
         Eof,
         Block,
+        Stuck,
+        Panic,
         Fail(io::ErrorKind, &'static str),
     }
 
@@ -472,8 +482,10 @@ mod tests {
         tail: Tail,
         write_mode: WriteMode,
         read_calls: AtomicUsize,
+        read_limit: AtomicUsize,
         closes: AtomicUsize,
         read_entered: Gate,
+        release: Gate,
         write_entered: Gate,
         ninth_read: Gate,
         closed: Gate,
@@ -487,8 +499,10 @@ mod tests {
                 tail,
                 write_mode,
                 read_calls: AtomicUsize::new(0),
+                read_limit: AtomicUsize::new(usize::MAX),
                 closes: AtomicUsize::new(0),
                 read_entered: Gate::default(),
+                release: Gate::default(),
                 write_entered: Gate::default(),
                 ninth_read: Gate::default(),
                 closed: Gate::default(),
@@ -515,7 +529,10 @@ mod tests {
                 let mut payload = link.payload.lock();
                 let (data, position) = &mut *payload;
                 if *position < data.len() {
-                    let count = buf.len().min(data.len() - *position);
+                    let count = buf
+                        .len()
+                        .min(data.len() - *position)
+                        .min(link.read_limit.load(Ordering::SeqCst));
                     buf[..count].copy_from_slice(&data[*position..*position + count]);
                     *position += count;
                     return Ok(count);
@@ -528,6 +545,11 @@ mod tests {
                     link.closed.wait(Duration::from_secs(30));
                     Err(io::Error::other("closed by owner"))
                 }
+                Tail::Stuck => {
+                    link.release.wait(Duration::from_secs(30));
+                    Err(io::Error::other("released by test"))
+                }
+                Tail::Panic => panic!("fake link read panicked"),
             }
         }
 
@@ -763,6 +785,83 @@ mod tests {
         }
         assert_eq!(received, payload);
         stream.close();
+    }
+
+    #[test]
+    fn tiny_frames_cannot_defeat_the_pending_memory_bound() {
+        let payload = vec![7u8; MAX_PENDING_BYTES + 1_000];
+        let link = FakeLink::new(&payload, Tail::Eof, WriteMode::Record);
+        link.read_limit.store(1, Ordering::SeqCst);
+        let stream = open(&link, cars_core::no_diag());
+
+        let deadline = std::time::Instant::now() + SHORT;
+        while stream.inner.state.lock().pending_bytes != MAX_PENDING_BYTES {
+            assert!(std::time::Instant::now() < deadline, "reader did not fill the queue");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        {
+            let state = stream.inner.state.lock();
+            let allocated: usize = state.pending.iter().map(Vec::capacity).sum();
+            assert_eq!(state.pending_bytes, MAX_PENDING_BYTES);
+            assert!(
+                allocated <= MAX_PENDING_BYTES * 2,
+                "queued allocations ({allocated} bytes) exceed twice the byte bound"
+            );
+        }
+        stream.close();
+    }
+
+    #[test]
+    fn a_panicking_link_read_fails_the_stream_instead_of_hanging_recv() {
+        let link = FakeLink::new(&[], Tail::Panic, WriteMode::Record);
+        let (lines, diag) = lines();
+        let stream = open(&link, diag);
+
+        let error = stream.recv(32, 2_000).unwrap_err();
+        let failure = stream_error(&error).expect("typed stream error");
+        assert_eq!(failure.operation.name(), "READ");
+        assert_eq!(failure.reason.name(), "READ_FAILED");
+        assert!(any_line(&lines, "reason=READ_FAILED"));
+        assert_eq!(link.closes.load(Ordering::SeqCst), 1);
+        stream.close();
+    }
+
+    #[test]
+    fn close_checked_joins_the_reader_thread() {
+        let link = FakeLink::silent();
+        let stream = open(&link, cars_core::no_diag());
+        assert!(link.read_entered.wait(SHORT));
+
+        stream.close_checked().unwrap();
+
+        assert!(stream.inner.state.lock().reader_exited);
+        assert!(stream.reader.lock().is_none());
+    }
+
+    #[test]
+    fn close_checked_reports_a_reader_that_ignores_the_close() {
+        let link = FakeLink::new(&[], Tail::Stuck, WriteMode::Record);
+        let stream = open(&link, cars_core::no_diag());
+        assert!(link.read_entered.wait(SHORT));
+
+        let started = std::time::Instant::now();
+        let error = stream.close_checked().unwrap_err();
+
+        assert!(error.to_string().contains("did not stop"));
+        assert!(started.elapsed() >= Duration::from_millis(CLOSE_JOIN_MILLIS / 2));
+        assert!(!stream.inner.state.lock().reader_exited);
+
+        link.release.set();
+        let deadline = std::time::Instant::now() + SHORT;
+        while !stream.inner.state.lock().reader_exited {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader never exited after release"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
