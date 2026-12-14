@@ -1204,6 +1204,20 @@ mod tests {
     }
 
     #[test]
+    fn read_pair_record_decodes_binary_plist_data() {
+        let record = system_pair_record(b"device certificate pem".to_vec(), true);
+        let data = cars_plist::bplist::encode(&Value::Dict(record.clone())).unwrap();
+        let fake = FakeUsbmuxd::spawn(1, move |_, socket| {
+            let (tag, request) = read_request(&socket);
+            assert_eq!(message_type(&request), "ReadPairRecord");
+            reply(&socket, tag, dict(vec![("PairRecordData", Value::Data(data.clone()))]));
+        });
+
+        assert_eq!(read_pair_record(&fake.addr, "00008030-0001").unwrap(), Some(record));
+        fake.finish();
+    }
+
+    #[test]
     fn load_reads_the_system_pair_record_and_derives_the_device_key() {
         let pkcs1 = test_pkcs1_key();
         let certificate = test_certificate_pem(&pkcs1);

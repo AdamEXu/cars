@@ -13,6 +13,7 @@ use cars_core::time::{deadline_after_millis, nano_time, remaining_millis};
 use parking_lot::{Condvar, Mutex};
 
 use crate::AirPlayError;
+use crate::java_math::java_round;
 
 const PT_REQUEST: u8 = 210;
 const PT_RESPONSE: u8 = 211;
@@ -344,7 +345,7 @@ fn handle_response(shared: &Shared, response: &[u8]) {
 fn apply_offset(clock: &mut ClockState, offset_sec: f64) -> bool {
     let stepping = !clock.synced || offset_sec.abs() > STEP_THRESHOLD_SEC;
     let applied = if stepping { offset_sec } else { offset_sec * SLEW_GAIN };
-    clock.clock_offset_ns = clock.clock_offset_ns.wrapping_add(java_round_to_i64(applied * 1e9));
+    clock.clock_offset_ns = clock.clock_offset_ns.wrapping_add(java_round(applied * 1e9));
     if stepping {
         clock.delays.fill(f64::INFINITY);
         clock.delay_index = 0;
@@ -395,18 +396,6 @@ fn read_ntp(value: &[u8], offset: usize) -> u64 {
 
 fn write_u16_be(target: &mut [u8], offset: usize, value: u16) {
     target[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
-}
-
-fn java_round_to_i64(value: f64) -> i64 {
-    if value.is_nan() {
-        0
-    } else if value >= i64::MAX as f64 {
-        i64::MAX
-    } else if value <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        (value + 0.5).floor() as i64
-    }
 }
 
 #[cfg(test)]
