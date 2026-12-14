@@ -670,6 +670,7 @@ dependencies = [
  "base64",
  "cars-core",
  "cars-crypto",
+ "cars-mfi",
  "cars-plist",
  "crossbeam-channel",
  "parking_lot 0.13.0",
