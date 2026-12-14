@@ -724,7 +724,7 @@ fn unpaired_error(refused: &io::Error, pair_error: io::Error) -> io::Error {
         pair_error.kind(),
         format!(
             "{refused}: the Mac has no Bluetooth pairing with the iPhone, and pairing failed: {pair_error}; \
-             tap Pair on the iPhone when it asks (keep it unlocked with Settings > Bluetooth open) and start again"
+             tap Pair on the iPhone if it asks (keep it unlocked with Settings > Bluetooth open) and start again"
         ),
     )
 }
@@ -753,12 +753,10 @@ fn pair(device: &IOBluetoothDevice, label: &str) -> io::Result<()> {
                 waitUntilDone: false
             ];
         }
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "pairing with {label} was not confirmed on the iPhone within {} s",
-                PAIRING_TIMEOUT.as_secs()
-            ),
+        return Err(pairing_timeout(
+            label,
+            delegate.ivars().asked_iphone.load(Ordering::Acquire),
+            PAIRING_TIMEOUT,
         ));
     };
     if status != K_IO_RETURN_SUCCESS {
@@ -770,6 +768,37 @@ fn pair(device: &IOBluetoothDevice, label: &str) -> io::Result<()> {
     }
     tracing::info!("paired with {label}");
     Ok(())
+}
+
+fn pairing_timeout(label: &str, asked_iphone: bool, timeout: Duration) -> io::Error {
+    let seconds = timeout.as_secs();
+    let text = if asked_iphone {
+        format!("pairing with {label} was not confirmed on the iPhone within {seconds} s")
+    } else {
+        format!("pairing with {label} never started: macOS sent the iPhone no confirmation request within {seconds} s")
+    };
+    io::Error::new(io::ErrorKind::TimedOut, text)
+}
+
+/// IOBluetoothDevicePair pairs over LE whenever the device carries a CBPeripheral, which
+/// IOBluetoothDevice.pairedDevices attaches to every iPhone it lists through iCloud. That LE connect never
+/// completes and has no timeout, and iAP2 needs the Bluetooth Classic link key anyway.
+fn pair_over_classic(device: &AnyObject) -> bool {
+    // SAFETY: respondsToSelector: is NSObject's, and the private getter returns a CBPeripheral or nil.
+    let had_peripheral = unsafe {
+        let settable: bool = msg_send![device, respondsToSelector: sel!(setPeripheral:)];
+        let readable: bool = msg_send![device, respondsToSelector: sel!(peripheral)];
+        if !settable || !readable {
+            return false;
+        }
+        let peripheral: Option<Retained<AnyObject>> = msg_send![device, peripheral];
+        peripheral.is_some()
+    };
+    if had_peripheral {
+        // SAFETY: the private setter takes a nullable CBPeripheral.
+        let _: () = unsafe { msg_send![device, setPeripheral: Option::<&AnyObject>::None] };
+    }
+    had_peripheral
 }
 
 fn wait_for_status(slot: &Mutex<Option<IOReturn>>, timeout: Duration) -> Option<IOReturn> {
@@ -1046,6 +1075,7 @@ struct PairingIvars {
     label: String,
     pairing: Mutex<Option<Retained<IOBluetoothDevicePair>>>,
     outcome: Mutex<Option<IOReturn>>,
+    asked_iphone: AtomicBool,
 }
 
 define_class!(
@@ -1064,6 +1094,7 @@ define_class!(
             sender: Option<&AnyObject>,
             numeric_value: BluetoothNumericValue,
         ) {
+            self.ivars().asked_iphone.store(true, Ordering::Release);
             tracing::warn!(
                 "Bluetooth pairing with {}: tap Pair on the iPhone if it shows the code {numeric_value:06}",
                 self.ivars().label
@@ -1076,6 +1107,7 @@ define_class!(
 
         #[unsafe(method(devicePairingUserPasskeyNotification:passkey:))]
         fn device_pairing_user_passkey_notification(&self, _sender: Option<&AnyObject>, passkey: BluetoothPasskey) {
+            self.ivars().asked_iphone.store(true, Ordering::Release);
             tracing::warn!(
                 "Bluetooth pairing with {}: type {passkey:06} on the iPhone",
                 self.ivars().label
@@ -1096,6 +1128,13 @@ define_class!(
         #[unsafe(method(startPairing:))]
         fn start_pairing(&self, device: &IOBluetoothDevice) {
             tracing::info!("pairing with {}", self.ivars().label);
+            let device_object: &NSObject = device;
+            if pair_over_classic(device_object) {
+                tracing::info!(
+                    "pairing {} over Bluetooth Classic instead of through its iCloud LE identity",
+                    self.ivars().label
+                );
+            }
             // SAFETY: IOBluetooth class method on the main thread.
             let Some(pairing) = (unsafe { IOBluetoothDevicePair::pairWithDevice(Some(device)) }) else {
                 *self.ivars().outcome.lock() = Some(K_IO_RETURN_NO_MEMORY);
@@ -1131,6 +1170,7 @@ impl PairingDelegate {
             label,
             pairing: Mutex::new(None),
             outcome: Mutex::new(None),
+            asked_iphone: AtomicBool::new(false),
         });
         // SAFETY: NSObject's init on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
@@ -1797,6 +1837,7 @@ mod tests {
         // SAFETY: NSObject's init on a freshly allocated instance.
         let sender: Retained<FakeDevicePair> = unsafe { msg_send![super(sender), init] };
         let sender_object: &NSObject = &sender;
+        assert!(!delegate.ivars().asked_iphone.load(Ordering::Acquire));
         // SAFETY: the selector takes an object and a UInt32, as sent.
         let _: () = unsafe {
             msg_send![
@@ -1806,6 +1847,58 @@ mod tests {
             ]
         };
         assert_eq!(*sender.ivars().lock(), Some(true));
+        assert!(delegate.ivars().asked_iphone.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_pairing_that_never_asked_the_iphone_says_it_never_started() {
+        let text = pairing_timeout("AA:BB:CC:DD:EE:FF", false, PAIRING_TIMEOUT).to_string();
+        assert!(text.contains("never started"), "{text}");
+        assert!(!text.contains("not confirmed"), "{text}");
+        let text = pairing_timeout("AA:BB:CC:DD:EE:FF", true, PAIRING_TIMEOUT).to_string();
+        assert_eq!(
+            text,
+            "pairing with AA:BB:CC:DD:EE:FF was not confirmed on the iPhone within 60 s"
+        );
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements and FakeCloudDevice does not implement Drop.
+        #[unsafe(super(NSObject))]
+        #[name = "CarsFakeCloudDevice"]
+        #[ivars = Mutex<Option<Retained<NSObject>>>]
+        struct FakeCloudDevice;
+
+        impl FakeCloudDevice {
+            #[unsafe(method_id(peripheral))]
+            fn peripheral(&self) -> Option<Retained<NSObject>> {
+                self.ivars().lock().clone()
+            }
+
+            #[unsafe(method(setPeripheral:))]
+            fn set_peripheral(&self, peripheral: Option<&NSObject>) {
+                *self.ivars().lock() = peripheral.map(|peripheral| peripheral.retain());
+            }
+        }
+    );
+
+    #[test]
+    fn an_iphone_listed_through_icloud_is_paired_without_its_le_identity() {
+        let device = FakeCloudDevice::alloc().set_ivars(Mutex::new(Some(NSObject::new())));
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        let device: Retained<FakeCloudDevice> = unsafe { msg_send![super(device), init] };
+        let object: &NSObject = &device;
+        assert!(pair_over_classic(object));
+        assert!(device.ivars().lock().is_none());
+        assert!(!pair_over_classic(object));
+        assert!(!pair_over_classic(&NSObject::new()));
+    }
+
+    #[test]
+    fn iobluetooth_devices_still_carry_the_le_identity_that_pairing_drops() {
+        let class = AnyClass::get(c"IOBluetoothDevice").expect("IOBluetoothDevice is loaded");
+        assert!(class.instance_method(sel!(peripheral)).is_some());
+        assert!(class.instance_method(sel!(setPeripheral:)).is_some());
     }
 
     #[test]
