@@ -28,8 +28,8 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 pub use fonts::SystemFonts;
 use input::{
-    ContentArea, InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator, content_area,
-    letterbox,
+    ContentArea, InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator, WindowDrag,
+    content_area, letterbox,
 };
 use media_keys::MediaKeys;
 use notice::NoticeFont;
@@ -365,6 +365,7 @@ struct App {
     pointers: PointerTracker,
     wheel: WheelAccumulator,
     scroll: ScrollDrag,
+    window_drag: WindowDrag,
     cursor: Option<PhysicalPosition<f64>>,
     upload_failed: bool,
     hud: Option<HudWindow>,
@@ -398,6 +399,7 @@ impl App {
             media_keys: None,
             pointers: PointerTracker::default(),
             wheel: WheelAccumulator::default(),
+            window_drag: WindowDrag::default(),
             cursor: None,
             upload_failed: false,
             hud: None,
@@ -556,9 +558,28 @@ impl App {
         Some((content_area(renderer.surface_size(), self.band_pixels()), picture))
     }
 
-    fn drag_window(&self) {
-        if let Some(window) = &self.window {
-            let _ = window.drag_window();
+    /// The pointer at `cursor` in the window, in screen pixels.
+    fn screen_pointer(&self, cursor: PhysicalPosition<f64>) -> Option<(f64, f64)> {
+        let origin = self.window.as_ref()?.inner_position().ok()?;
+        Some((f64::from(origin.x) + cursor.x, f64::from(origin.y) + cursor.y))
+    }
+
+    fn start_window_drag(&mut self, cursor: PhysicalPosition<f64>) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if let (Some(pointer), Ok(origin)) = (self.screen_pointer(cursor), window.outer_position()) {
+            self.window_drag
+                .start(pointer, (f64::from(origin.x), f64::from(origin.y)));
+        }
+    }
+
+    fn follow_window_drag(&self, cursor: PhysicalPosition<f64>) {
+        let Some(pointer) = self.screen_pointer(cursor) else {
+            return;
+        };
+        if let (Some(window), Some((x, y))) = (&self.window, self.window_drag.moved(pointer)) {
+            window.set_outer_position(PhysicalPosition::new(x, y));
         }
     }
 
@@ -775,13 +796,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 if !focused {
+                    self.window_drag.end();
                     self.lift_scroll();
                 }
                 self.emit(InputEvent::Focus(focused));
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
-                if self.pointers.is_held(PointerSource::Mouse) {
+                if self.window_drag.is_active() {
+                    self.follow_window_drag(position);
+                } else if self.pointers.is_held(PointerSource::Mouse) {
                     self.pointer(PointerSource::Mouse, TouchPhase::Moved, position);
                 }
             }
@@ -795,12 +819,13 @@ impl ApplicationHandler<UserEvent> for App {
                         .content_and_picture()
                         .is_some_and(|(area, _)| area.in_band((position.x, position.y)));
                     if in_band {
-                        self.drag_window();
+                        self.start_window_drag(position);
                     } else {
                         self.pointer(PointerSource::Mouse, TouchPhase::Started, position);
                     }
                 }
                 (ElementState::Pressed, None) => {}
+                (ElementState::Released, _) if self.window_drag.end() => {}
                 (ElementState::Released, position) => {
                     self.pointer(PointerSource::Mouse, TouchPhase::Ended, position.unwrap_or_default());
                 }
