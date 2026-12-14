@@ -12,6 +12,7 @@ pub mod renderer;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use cars_media::{ScreenKind, VideoFrame, VideoOutput};
 use crossbeam_channel::Sender;
@@ -24,9 +25,11 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 pub use fonts::SystemFonts;
-use input::{InputEvent, PointerSource, PointerTracker, WheelAccumulator};
+use input::{InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator};
 use media_keys::MediaKeys;
 use renderer::Renderer;
+
+use crate::input::key_controls::WheelAction;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowConfig {
@@ -35,6 +38,8 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub fullscreen: bool,
+    pub wheel: WheelAction,
+    pub wheel_invert: bool,
 }
 
 impl Default for WindowConfig {
@@ -44,6 +49,8 @@ impl Default for WindowConfig {
             width: 800,
             height: 480,
             fullscreen: false,
+            wheel: WheelAction::Scroll,
+            wheel_invert: false,
         }
     }
 }
@@ -179,6 +186,7 @@ struct App {
     media_keys: Option<MediaKeys>,
     pointers: PointerTracker,
     wheel: WheelAccumulator,
+    scroll: ScrollDrag,
     cursor: Option<PhysicalPosition<f64>>,
     upload_failed: bool,
     error: Option<anyhow::Error>,
@@ -193,6 +201,7 @@ impl App {
         accessory: bool,
     ) -> Self {
         Self {
+            scroll: ScrollDrag::new(config.wheel_invert),
             config,
             events,
             shared,
@@ -294,6 +303,9 @@ impl App {
         let Some((surface, picture)) = self.surface_and_picture() else {
             return;
         };
+        if phase == TouchPhase::Started {
+            self.lift_scroll();
+        }
         let at = (position.x, position.y);
         let contact = match phase {
             TouchPhase::Started => self.pointers.press(source, at, surface, picture),
@@ -301,6 +313,48 @@ impl App {
             TouchPhase::Ended | TouchPhase::Cancelled => self.pointers.release(source),
         };
         if let Some(contact) = contact {
+            self.emit(InputEvent::Pointer(contact));
+        }
+    }
+
+    fn lift_scroll(&mut self) {
+        if let Some(lift) = self.scroll.cancel() {
+            self.emit(InputEvent::Pointer(lift));
+        }
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta) {
+        match self.config.wheel {
+            WheelAction::Scroll => self.scroll(delta),
+            WheelAction::Knob => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => self.wheel.lines(f64::from(y)),
+                    MouseScrollDelta::PixelDelta(position) => self.wheel.pixels(position.y),
+                };
+                if let Some(steps) = steps {
+                    self.emit(InputEvent::Wheel { steps });
+                }
+            }
+            WheelAction::None => {}
+        }
+    }
+
+    /// The touch channel carries one contact, so a scroll never starts under a held click or touch.
+    fn scroll(&mut self, delta: MouseScrollDelta) {
+        let (Some(cursor), Some((surface, picture))) = (self.cursor, self.surface_and_picture()) else {
+            return;
+        };
+        if self.pointers.any_held() {
+            return;
+        }
+        let delta = match delta {
+            MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines(f64::from(x), f64::from(y)),
+            MouseScrollDelta::PixelDelta(position) => ScrollDelta::Pixels(position.x, position.y),
+        };
+        for contact in self
+            .scroll
+            .scroll(delta, (cursor.x, cursor.y), surface, picture, Instant::now())
+        {
             self.emit(InputEvent::Pointer(contact));
         }
     }
@@ -352,7 +406,12 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Focused(focused) => self.emit(InputEvent::Focus(focused)),
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.lift_scroll();
+                }
+                self.emit(InputEvent::Focus(focused));
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
                 if self.pointers.is_held(PointerSource::Mouse) {
@@ -375,15 +434,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Touch(touch) => {
                 self.pointer(PointerSource::Touch(touch.id), touch.phase, touch.location);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let steps = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => self.wheel.lines(f64::from(y)),
-                    MouseScrollDelta::PixelDelta(position) => self.wheel.pixels(position.y),
-                };
-                if let Some(steps) = steps {
-                    self.emit(InputEvent::Wheel { steps });
-                }
-            }
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -404,6 +455,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(lift) = self.scroll.expire(Instant::now()) {
+            self.emit(InputEvent::Pointer(lift));
+        }
+        event_loop.set_control_flow(match self.scroll.deadline() {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {

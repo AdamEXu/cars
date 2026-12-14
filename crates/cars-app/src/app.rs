@@ -120,6 +120,7 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
     let plan = TransportPlan::choose(&config, &session, usb.host.is_some())?;
 
     let picture = (config.screen.width, config.screen.height);
+    let controls = ControlsConfig::default();
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
     let (window, run_window) = window::run_window(
         WindowConfig {
@@ -127,6 +128,8 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
             width: config.screen.width,
             height: config.screen.height,
             fullscreen: false,
+            wheel: controls.wheel,
+            wheel_invert: controls.wheel_invert,
         },
         fonts,
         events_tx,
@@ -144,7 +147,7 @@ fn run(cli: &Cli, log_file: &LogFile, fonts: &SystemFonts) -> anyhow::Result<()>
         connection,
         night_mode: config.screen.night_mode,
         system_dark: Arc::new(system_dark),
-        controls: ControlsConfig::default(),
+        controls,
         picture,
         config_path,
         config_dir: config_dir.clone(),
@@ -1767,6 +1770,7 @@ mod tests {
     use crossbeam_channel::{Receiver, Sender};
 
     use super::*;
+    use crate::input::key_controls::WheelAction;
     use crate::stores::tests::TempDir;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -2494,7 +2498,13 @@ mod tests {
 
     #[test]
     fn input_reaches_the_live_link_in_order() {
-        let (core, connection, _window) = fake_core(NightMode::System, true);
+        let (core, connection, _window) = core_with(NightMode::System, true, |parts| CoreParts {
+            controls: ControlsConfig {
+                wheel: WheelAction::Knob,
+                ..ControlsConfig::default()
+            },
+            ..parts
+        });
         let key = |key: WinitKey, pressed: bool| InputEvent::Key {
             key,
             pressed,
