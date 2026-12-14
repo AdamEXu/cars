@@ -317,6 +317,8 @@ mod tests {
     fn config() -> SessionConfig {
         SessionConfig {
             device_name: "cars".to_owned(),
+            car_label: "cars".to_owned(),
+            car_icons: Vec::new(),
             screen: ScreenSpec {
                 width: 1280,
                 height: 720,

@@ -698,6 +698,8 @@ impl PhoneLink for TestLink {
 fn session_config() -> SessionConfig {
     SessionConfig {
         device_name: "Test Car".into(),
+        car_label: "Test Car".into(),
+        car_icons: Vec::new(),
         screen: ScreenSpec {
             width: 800,
             height: 480,

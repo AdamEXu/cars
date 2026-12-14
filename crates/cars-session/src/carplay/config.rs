@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from ChairPlay (io/github/numberonebot/chairplay/carplay/CarPlayConfig.kt, io/github/numberonebot/chairplay/carplay/CarPlayProtocol.kt).
 
-use cars_airplay::{AirPlayConfig, AirPlayIcon, AirPlayIdentity};
+use cars_airplay::{AirPlayConfig, AirPlayIdentity};
 use cars_crypto::sha256;
 
 use crate::SessionConfig;
@@ -16,16 +16,11 @@ impl CarPlayConfig {
     /// DiPlay's production value (CarPlayHostActivity.airPlayConfig).
     pub const SOURCE_VERSION: &'static str = "950.7.1";
 
-    /// DiPlay's production values with `config`'s; btMac is replaced by the radio's. The icon and the car label
-    /// are the defaults: no icon, the device name.
+    /// DiPlay's production values with `config`'s; btMac is replaced by the radio's. The CarPlay home screen shows
+    /// the car's label and icon where a car shows its maker's; no icon leaves the button out of /info, as a car
+    /// without one does.
     pub fn air_play(config: &SessionConfig) -> AirPlayConfig {
-        Self::air_play_branded(config, &config.device_name, Vec::new())
-    }
-
-    /// [Self::air_play] with the car's own label and icons, which the CarPlay home screen shows where a car shows
-    /// its maker's. No icon: upstream leaves the button out of /info, as a car without one does.
-    pub fn air_play_branded(config: &SessionConfig, oem_label: &str, icons: Vec<AirPlayIcon>) -> AirPlayConfig {
-        Self::build(config, cars_media::video::screens::supports_hevc(), oem_label, icons)
+        Self::build(config, cars_media::video::screens::supports_hevc())
     }
 
     /// [Self::air_play] for the next connection: what the iPhone learns of its screens, which it asks at each
@@ -50,7 +45,7 @@ impl CarPlayConfig {
             .join(":")
     }
 
-    fn build(config: &SessionConfig, hevc_supported: bool, oem_label: &str, icons: Vec<AirPlayIcon>) -> AirPlayConfig {
+    fn build(config: &SessionConfig, hevc_supported: bool) -> AirPlayConfig {
         let device_id = Self::device_id(&config.identity);
         AirPlayConfig {
             keyboard_input: false,
@@ -63,8 +58,8 @@ impl CarPlayConfig {
             video_in_car: false,
             main_buffered_audio: config.buffered_music,
             cluster: None,
-            oem_label: oem_label.to_owned(),
-            icons,
+            oem_label: config.car_label.clone(),
+            icons: config.car_icons.clone(),
             ..AirPlayConfig::new(
                 &config.device_name,
                 &device_id,
@@ -80,7 +75,7 @@ impl CarPlayConfig {
 mod tests {
     use std::sync::Arc;
 
-    use cars_airplay::PairingStore;
+    use cars_airplay::{AirPlayIcon, PairingStore};
 
     use super::*;
     use crate::phone::{Dock, Insets, ScreenSpec, TouchMode};
@@ -96,6 +91,8 @@ mod tests {
     fn session_config() -> SessionConfig {
         SessionConfig {
             device_name: "cars".to_owned(),
+            car_label: "cars".to_owned(),
+            car_icons: Vec::new(),
             screen: ScreenSpec {
                 width: 1280,
                 height: 720,
@@ -168,9 +165,9 @@ mod tests {
             hevc: true,
             ..session_config()
         };
-        assert!(CarPlayConfig::build(&asked, true, "cars", Vec::new()).hevc);
-        assert!(!CarPlayConfig::build(&asked, false, "cars", Vec::new()).hevc);
-        assert!(!CarPlayConfig::build(&session_config(), true, "cars", Vec::new()).hevc);
+        assert!(CarPlayConfig::build(&asked, true).hevc);
+        assert!(!CarPlayConfig::build(&asked, false).hevc);
+        assert!(!CarPlayConfig::build(&session_config(), true).hevc);
     }
 
     #[test]
@@ -189,14 +186,19 @@ mod tests {
     }
 
     #[test]
-    fn a_branded_config_carries_the_label_and_icons() {
+    fn the_car_button_carries_the_label_and_icons_of_the_settings() {
         let icon = AirPlayIcon {
             width_pixels: 120,
             height_pixels: 120,
             data: vec![1, 2, 3],
         };
+        let config = SessionConfig {
+            car_label: "Car".to_owned(),
+            car_icons: vec![icon.clone()],
+            ..session_config()
+        };
 
-        let air_play = CarPlayConfig::air_play_branded(&session_config(), "Car", vec![icon.clone()]);
+        let air_play = CarPlayConfig::air_play(&config);
 
         assert_eq!(air_play.oem_label, "Car");
         assert_eq!(air_play.icons, vec![icon]);

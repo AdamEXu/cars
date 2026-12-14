@@ -14,7 +14,7 @@ pub mod wireless;
 
 use std::sync::Arc;
 
-use cars_airplay::{AirPlayIdentity, PairingStore};
+use cars_airplay::{AirPlayIcon, AirPlayIdentity, PairingStore};
 use cars_iap2::Iap2WirelessSecurity;
 
 pub use network::hotspot::{WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager};
@@ -77,6 +77,10 @@ impl std::fmt::Debug for WifiConfig {
 #[derive(Clone)]
 pub struct SessionConfig {
     pub device_name: String,
+    /// The label of the button on the CarPlay home screen where a car shows its maker's (car.label).
+    pub car_label: String,
+    /// That button's icon (car.icon); empty leaves the button out (car.button off).
+    pub car_icons: Vec<AirPlayIcon>,
     pub screen: ScreenSpec,
     pub identity: AirPlayIdentity,
     pub pairings: Arc<PairingStore>,
