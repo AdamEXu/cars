@@ -108,7 +108,7 @@ pub fn air_play(config: &SessionConfig) -> AirPlayConfig {
 
 pub fn carplay(known_iphone: bool) -> WirelessCarPlay {
     WirelessCarPlay {
-        air_play: Arc::new(air_play),
+        air_play: Arc::new(|config| Ok(air_play(config))),
         keyframes: Arc::new(|_| {}),
         iphone_known: Arc::new(move || known_iphone),
     }

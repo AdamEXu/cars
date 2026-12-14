@@ -47,7 +47,7 @@ pub type NewLocation = Arc<dyn Fn() -> Option<Arc<dyn Iap2LocationProvider>> + S
 #[derive(Clone)]
 pub struct WirelessCarPlay {
     /// What the phone is told, from this bring-up's reading of the settings.
-    pub air_play: Arc<dyn Fn(&SessionConfig) -> AirPlayConfig + Send + Sync>,
+    pub air_play: Arc<dyn Fn(&SessionConfig) -> Result<AirPlayConfig, SessionError> + Send + Sync>,
     pub keyframes: Keyframes,
     /// Whether the phone paired with this receiver before: a saved AirPlay pairing.
     pub iphone_known: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -343,7 +343,7 @@ impl WirelessBootstrap {
             })
             .or(info.host_address)
             .ok_or_else(|| SessionError::Network("Wi-Fi adapter has no usable address".to_owned()))?;
-        let air_play = (self.carplay.air_play)(&now);
+        let air_play = (self.carplay.air_play)(&now)?;
         let links = self.links.clone();
         let media = reporting_feedback(
             parts.media(self.sink.clone(), air_play.microphone),
@@ -397,7 +397,7 @@ impl WirelessBootstrap {
         let bootstrap_resource = stack.hand_over(rfcomm_resource, move || CsmSession::close(closer.as_ref()))?;
         stack.set_bootstrap(bootstrap_resource);
         let wireless = Iap2WirelessIdentification::new(&radio, &info.ssid)?;
-        let identification = desktop_identification(&radio, &now.device_name, false);
+        let identification = desktop_identification(&radio, &now.device_name, false)?;
         let runtime_identification = identification.for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless);
         let endpoint = build_endpoint(&info, host.address(), advertised.port, &advertised, &now.identity);
         media.set_iap_tunnel_handler(Some(self.tunnel_handler(

@@ -20,6 +20,7 @@ use cars_mfi::ch341::encoder::Ch341I2cSpeed;
 use cars_mfi::ch341::transport::Ch341I2cTransport;
 use cars_mfi::scanner::{DEFAULT_CANDIDATE_ADDRESSES, MfiDeviceScanner};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticationClient, MfiAuthenticator};
+use cars_session::carplay::config::CarPlayConfig;
 use cars_session::data::feed::NoPhoneDataTap;
 use cars_session::phone::{Dock, Insets, TouchMode};
 use cars_session::wired::parts::{DirectUsbParts, SystemUsbmuxdParts};
@@ -95,6 +96,7 @@ fn run(cli: &Cli, log_file: &LogFile) -> anyhow::Result<()> {
     let mut config = Config::load_or_create(&config_path)?;
     config.transport = cli.transport_or(config.transport);
     tracing::info!("{}", config.summary());
+    tracing::info!("{}", CarPlayConfig::summary()?);
 
     let mfi = load_mfi(&config, &config_dir)?;
     let identity = stores::load_identity(&config_dir)?;
@@ -1513,7 +1515,6 @@ mod tests {
     use cars_iap2::{CsmSession, Iap2WirelessControlResult, WirelessControlArgs};
     use cars_media::VideoFrame;
     use cars_mfi::MfiError;
-    use cars_session::carplay::config::CarPlayConfig;
     use cars_session::{
         MediaKey, PhoneControl, SessionError, WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager,
     };
@@ -1760,9 +1761,11 @@ mod tests {
         let sink = media_sink(window.clone(), Arc::new(NullLines), None, volume.clone()).unwrap();
         let (advertised_tx, advertised) = crossbeam_channel::unbounded();
         let carplay = WirelessCarPlay {
-            air_play: Arc::new(|now: &SessionConfig| AirPlayConfig {
-                port: 0,
-                ..CarPlayConfig::air_play(now)
+            air_play: Arc::new(|now: &SessionConfig| {
+                Ok(AirPlayConfig {
+                    port: 0,
+                    ..CarPlayConfig::air_play(now)?
+                })
             }),
             keyframes: keyframes(&sink),
             iphone_known: Arc::new(|| false),

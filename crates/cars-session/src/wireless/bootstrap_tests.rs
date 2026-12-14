@@ -547,7 +547,7 @@ fn the_carplay_mapping_knows_a_paired_iphone_and_keeps_the_name_it_started_with(
         car_label: "Car".to_owned(),
         ..session_config(30_000)
     };
-    let air_play = (carplay.air_play)(&now);
+    let air_play = (carplay.air_play)(&now).unwrap();
     assert_eq!(air_play.device_name, started.device_name);
     assert_eq!(air_play.oem_label, "Car");
     assert_eq!(air_play.port, CarPlayConfig::PORT);

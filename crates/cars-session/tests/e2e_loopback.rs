@@ -486,7 +486,7 @@ impl HeadUnit {
             tunnels.handler(mfi.authenticator.clone(), runtime_identification()),
         ));
 
-        let air_play = CarPlayConfig::air_play(&session_config(&identity, &pairings));
+        let air_play = CarPlayConfig::air_play(&session_config(&identity, &pairings)).unwrap();
         let listener = AirPlayListener::new(
             stacks.receiver.clone(),
             vec![stacks.bind],
@@ -584,7 +584,9 @@ fn session_config(identity: &AirPlayIdentity, pairings: &Arc<PairingStore>) -> S
 
 fn runtime_identification() -> Iap2IdentificationConfig {
     let wireless = Iap2WirelessIdentification::new(RADIO, "cars-e2e").unwrap();
-    desktop_identification(RADIO, DEVICE_NAME, false).for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless)
+    desktop_identification(RADIO, DEVICE_NAME, false)
+        .unwrap()
+        .for_wireless_link(Iap2WirelessLinkRole::RuntimeTunnel, &wireless)
 }
 
 struct Sessions {
