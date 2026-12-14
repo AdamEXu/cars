@@ -15,8 +15,9 @@ use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send, sel};
 use objc2_foundation::NSString;
 use objc2_io_bluetooth::{
-    BluetoothDeviceAddress, BluetoothRFCOMMChannelID, IOBluetoothDevice, IOBluetoothHostController,
-    IOBluetoothRFCOMMChannel, IOBluetoothRFCOMMChannelDelegate, IOBluetoothSDPUUID,
+    BluetoothDeviceAddress, BluetoothNumericValue, BluetoothPasskey, BluetoothRFCOMMChannelID, IOBluetoothDevice,
+    IOBluetoothDevicePair, IOBluetoothDevicePairDelegate, IOBluetoothHostController, IOBluetoothRFCOMMChannel,
+    IOBluetoothRFCOMMChannelDelegate, IOBluetoothSDPUUID,
 };
 use parking_lot::{Condvar, Mutex};
 use uuid::Uuid;
@@ -27,9 +28,10 @@ type IOReturn = std::ffi::c_int;
 
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const SDP_TIMEOUT: Duration = Duration::from_secs(30);
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_POLL: Duration = Duration::from_millis(100);
 const DEFAULT_MTU: usize = 127;
 
@@ -600,7 +602,13 @@ fn connect(address: [u8; 6], service: Uuid, shared: Arc<LinkShared>) -> io::Resu
         true
     };
 
-    let result = open_channel(&device, &label, service, &delegate);
+    // SAFETY: plain getter on a live device.
+    let listed_through_icloud = unsafe { device.classOfDevice() } == 0;
+    let result = open_paired(
+        listed_through_icloud,
+        || open_channel(&device, &label, service, &delegate),
+        || pair(&device, &label),
+    );
     match result {
         Ok((channel, mtu)) => Ok(OpenLink {
             device,
@@ -667,6 +675,103 @@ fn open_service_channel<T>(
     }
 }
 
+/// The iPhone serves iAP2 only over an encrypted link, so a channel opened without a Bluetooth Classic link key
+/// makes bluetoothd start Secure Simple Pairing that nothing in this process answers, and IOBluetooth gives up on the
+/// channel with a general error. A device macOS only knows through iCloud (class of device 0) has no link key yet.
+fn open_paired<T>(
+    listed_through_icloud: bool,
+    mut open: impl FnMut() -> io::Result<T>,
+    mut pair: impl FnMut() -> io::Result<()>,
+) -> io::Result<T> {
+    let mut pairing = None;
+    if listed_through_icloud {
+        tracing::warn!("macOS knows this iPhone only through iCloud, which gives no Bluetooth link key; pairing it");
+        pairing = Some(pair());
+    }
+    let refused = match open() {
+        Ok(opened) => return Ok(opened),
+        Err(error) => error,
+    };
+    match pairing {
+        Some(Err(pair_error)) => Err(unpaired_error(&refused, pair_error)),
+        Some(Ok(())) => Err(refused),
+        None if status_of(&refused) == Some(K_IO_RETURN_ERROR) => {
+            tracing::warn!("{refused}; pairing in case the Mac has no link key for the iPhone");
+            match pair() {
+                Ok(()) => open(),
+                Err(pair_error) => Err(unpaired_error(&refused, pair_error)),
+            }
+        }
+        None => Err(refused),
+    }
+}
+
+fn unpaired_error(refused: &io::Error, pair_error: io::Error) -> io::Error {
+    io::Error::new(
+        pair_error.kind(),
+        format!(
+            "{refused}: the Mac has no Bluetooth pairing with the iPhone, and pairing failed: {pair_error}; \
+             tap Pair on the iPhone when it asks (keep it unlocked with Settings > Bluetooth open) and start again"
+        ),
+    )
+}
+
+fn pair(device: &IOBluetoothDevice, label: &str) -> io::Result<()> {
+    let delegate = PairingDelegate::new(label.to_string());
+    // Started on the main thread like the SDP query, whose answer IOBluetooth delivers on the main run loop.
+    // SAFETY: the delegate implements startPairing:, and performSelectorOnMainThread retains it and the device until
+    // it has run.
+    unsafe {
+        let _: () = msg_send![
+            &*delegate,
+            performSelectorOnMainThread: sel!(startPairing:),
+            withObject: device,
+            waitUntilDone: false
+        ];
+    }
+    let Some(status) = wait_for_status(&delegate.ivars().outcome, PAIRING_TIMEOUT) else {
+        // SAFETY: stopPairing: detaches the delegate before the pairing can report again, and
+        // performSelectorOnMainThread keeps the delegate alive until then.
+        unsafe {
+            let _: () = msg_send![
+                &*delegate,
+                performSelectorOnMainThread: sel!(stopPairing:),
+                withObject: Option::<&AnyObject>::None,
+                waitUntilDone: false
+            ];
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "pairing with {label} was not confirmed on the iPhone within {} s",
+                PAIRING_TIMEOUT.as_secs()
+            ),
+        ));
+    };
+    if status != K_IO_RETURN_SUCCESS {
+        return Err(status_error(
+            status,
+            &format!("pairing with {label}"),
+            io::ErrorKind::ConnectionRefused,
+        ));
+    }
+    tracing::info!("paired with {label}");
+    Ok(())
+}
+
+fn wait_for_status(slot: &Mutex<Option<IOReturn>>, timeout: Duration) -> Option<IOReturn> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = *slot.lock() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        run_loop_once(0.1);
+    }
+}
+
 fn service_channel(
     device: &IOBluetoothDevice,
     label: &str,
@@ -712,23 +817,16 @@ fn query_sdp(device: &IOBluetoothDevice, label: &str, delegate: &RfcommDelegate)
             waitUntilDone: false
         ];
     }
-    let deadline = Instant::now() + SDP_TIMEOUT;
-    let status = loop {
-        if let Some(status) = *delegate.ivars().sdp_status.lock() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            // IOBluetooth may still call sdpQueryComplete:status: after this, so the delegate must outlive it.
-            std::mem::forget(delegate.retain());
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "SDP query on {label} did not finish in {} s (its answer arrives on the main run loop)",
-                    SDP_TIMEOUT.as_secs()
-                ),
-            ));
-        }
-        run_loop_once(0.1);
+    let Some(status) = wait_for_status(&delegate.ivars().sdp_status, SDP_TIMEOUT) else {
+        // IOBluetooth may still call sdpQueryComplete:status: after this, so the delegate must outlive it.
+        std::mem::forget(delegate.retain());
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "SDP query on {label} did not finish in {} s (its answer arrives on the main run loop)",
+                SDP_TIMEOUT.as_secs()
+            ),
+        ));
     };
     if status != K_IO_RETURN_SUCCESS {
         return Err(status_error(
@@ -890,6 +988,113 @@ impl RfcommDelegate {
     }
 }
 
+struct PairingIvars {
+    label: String,
+    pairing: Mutex<Option<Retained<IOBluetoothDevicePair>>>,
+    outcome: Mutex<Option<IOReturn>>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and PairingDelegate does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "CarsPairingDelegate"]
+    #[ivars = PairingIvars]
+    struct PairingDelegate;
+
+    unsafe impl NSObjectProtocol for PairingDelegate {}
+
+    unsafe impl IOBluetoothDevicePairDelegate for PairingDelegate {
+        #[unsafe(method(devicePairingUserConfirmationRequest:numericValue:))]
+        fn device_pairing_user_confirmation_request(
+            &self,
+            sender: Option<&AnyObject>,
+            numeric_value: BluetoothNumericValue,
+        ) {
+            tracing::warn!(
+                "Bluetooth pairing with {}: tap Pair on the iPhone if it shows the code {numeric_value:06}",
+                self.ivars().label
+            );
+            if let Some(sender) = sender {
+                // SAFETY: the sender is the IOBluetoothDevicePair that asked, which answers replyUserConfirmation:.
+                let _: () = unsafe { msg_send![sender, replyUserConfirmation: true] };
+            }
+        }
+
+        #[unsafe(method(devicePairingUserPasskeyNotification:passkey:))]
+        fn device_pairing_user_passkey_notification(&self, _sender: Option<&AnyObject>, passkey: BluetoothPasskey) {
+            tracing::warn!(
+                "Bluetooth pairing with {}: type {passkey:06} on the iPhone",
+                self.ivars().label
+            );
+        }
+
+        #[unsafe(method(devicePairingFinished:error:))]
+        fn device_pairing_finished(&self, _sender: Option<&AnyObject>, error: IOReturn) {
+            if let Some(pairing) = self.detach() {
+                // The pairing is still on the stack that called this method, so its release waits for the pool.
+                let _ = Retained::autorelease_ptr(pairing);
+            }
+            *self.ivars().outcome.lock() = Some(error);
+        }
+    }
+
+    impl PairingDelegate {
+        #[unsafe(method(startPairing:))]
+        fn start_pairing(&self, device: &IOBluetoothDevice) {
+            tracing::info!("pairing with {}", self.ivars().label);
+            // SAFETY: IOBluetooth class method on the main thread.
+            let Some(pairing) = (unsafe { IOBluetoothDevicePair::pairWithDevice(Some(device)) }) else {
+                *self.ivars().outcome.lock() = Some(K_IO_RETURN_NO_MEMORY);
+                return;
+            };
+            // SAFETY: the delegate outlives the pairing: it keeps the pairing and detaches itself before releasing it.
+            let status = unsafe {
+                pairing.setDelegate(Some(self.as_any()));
+                pairing.start()
+            };
+            if status == K_IO_RETURN_SUCCESS {
+                *self.ivars().pairing.lock() = Some(pairing);
+            } else {
+                // SAFETY: as above.
+                unsafe { pairing.setDelegate(None) };
+                *self.ivars().outcome.lock() = Some(status);
+            }
+        }
+
+        #[unsafe(method(stopPairing:))]
+        fn stop_pairing(&self, _unused: Option<&AnyObject>) {
+            if let Some(pairing) = self.detach() {
+                // SAFETY: IOBluetooth call on the main thread, where the pairing was started.
+                unsafe { pairing.stop() };
+            }
+        }
+    }
+);
+
+impl PairingDelegate {
+    fn new(label: String) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(PairingIvars {
+            label,
+            pairing: Mutex::new(None),
+            outcome: Mutex::new(None),
+        });
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn as_any(&self) -> &AnyObject {
+        let object: &NSObject = self;
+        object
+    }
+
+    fn detach(&self) -> Option<Retained<IOBluetoothDevicePair>> {
+        let pairing = self.ivars().pairing.lock().take()?;
+        // SAFETY: called on the main thread, where the pairing reports.
+        unsafe { pairing.setDelegate(None) };
+        Some(pairing)
+    }
+}
+
 fn parse_address(text: &str) -> io::Result<[u8; 6]> {
     let invalid = || {
         io::Error::new(
@@ -943,6 +1148,7 @@ const HCI_REJECTED_LIMITED_RESOURCES: IOReturn = 0x0D;
 const HCI_REJECTED_SECURITY: IOReturn = 0x0E;
 const HCI_REJECTED_BAD_ADDRESS: IOReturn = 0x0F;
 const HCI_REMOTE_USER_TERMINATED: IOReturn = 0x13;
+const HCI_PAIRING_NOT_ALLOWED: IOReturn = 0x18;
 const HCI_LMP_RESPONSE_TIMEOUT: IOReturn = 0x22;
 
 fn status_name(status: IOReturn) -> Option<&'static str> {
@@ -969,6 +1175,7 @@ fn status_name(status: IOReturn) -> Option<&'static str> {
         HCI_REJECTED_SECURITY => "rejected by the device: security",
         HCI_REJECTED_BAD_ADDRESS => "rejected by the device: unacceptable address",
         HCI_REMOTE_USER_TERMINATED => "the device ended the connection",
+        HCI_PAIRING_NOT_ALLOWED => "the device does not allow pairing now",
         HCI_LMP_RESPONSE_TIMEOUT => "LMP response timeout",
         _ => return None,
     })
@@ -1004,7 +1211,31 @@ fn status_error(status: IOReturn, what: &str, fallback: io::ErrorKind) -> io::Er
     } else {
         ""
     };
-    io::Error::new(kind, format!("{what} failed: {}{hint}", describe_status(status)))
+    io::Error::new(
+        kind,
+        StatusError {
+            status,
+            message: format!("{what} failed: {}{hint}", describe_status(status)),
+        },
+    )
+}
+
+#[derive(Debug)]
+struct StatusError {
+    status: IOReturn,
+    message: String,
+}
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StatusError {}
+
+fn status_of(error: &io::Error) -> Option<IOReturn> {
+    error.get_ref()?.downcast_ref::<StatusError>().map(|error| error.status)
 }
 
 #[cfg(test)]
@@ -1280,6 +1511,198 @@ mod tests {
     fn the_delegate_answers_the_sdp_selectors() {
         let delegate = RfcommDelegate::new(Arc::new(LinkShared::new()));
         for selector in [sel!(startSdpQuery:), sel!(sdpQueryComplete:status:)] {
+            // SAFETY: respondsToSelector: on a live NSObject.
+            let responds: bool = unsafe { msg_send![&*delegate, respondsToSelector: selector] };
+            assert!(responds, "{selector:?}");
+        }
+    }
+
+    fn general_error(channel: u8) -> io::Error {
+        status_error(
+            K_IO_RETURN_ERROR,
+            &format!("RFCOMM channel {channel} on AA:BB:CC:DD:EE:FF"),
+            io::ErrorKind::ConnectionRefused,
+        )
+    }
+
+    #[test]
+    fn status_errors_keep_their_status() {
+        assert_eq!(status_of(&general_error(1)), Some(K_IO_RETURN_ERROR));
+        assert_eq!(
+            status_of(&status_error(HCI_PAGE_TIMEOUT, "x", io::ErrorKind::ConnectionRefused)),
+            Some(HCI_PAGE_TIMEOUT)
+        );
+        assert_eq!(status_of(&refused(1)), None);
+        assert_eq!(status_of(&io::Error::from(io::ErrorKind::Other)), None);
+    }
+
+    #[test]
+    fn a_channel_refused_for_a_missing_link_key_is_opened_again_after_pairing() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let result = open_paired(
+            false,
+            || {
+                steps.borrow_mut().push("open");
+                if steps.borrow().contains(&"pair") {
+                    Ok(1)
+                } else {
+                    Err(general_error(1))
+                }
+            },
+            || {
+                steps.borrow_mut().push("pair");
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(*steps.borrow(), ["open", "pair", "open"]);
+    }
+
+    #[test]
+    fn an_iphone_known_only_through_icloud_is_paired_before_its_channel_opens() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let result = open_paired(
+            true,
+            || {
+                steps.borrow_mut().push("open");
+                Ok(1)
+            },
+            || {
+                steps.borrow_mut().push("pair");
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(*steps.borrow(), ["pair", "open"]);
+    }
+
+    #[test]
+    fn a_paired_iphone_opens_its_channel_without_pairing() {
+        let result = open_paired(false, || Ok(1), || panic!("paired a device whose channel opened"));
+        assert_eq!(result.unwrap(), 1);
+    }
+
+    #[test]
+    fn errors_other_than_the_general_one_do_not_pair() {
+        let error = open_paired(
+            false,
+            || -> io::Result<u8> {
+                Err(status_error(
+                    HCI_PAGE_TIMEOUT,
+                    "RFCOMM channel 1",
+                    io::ErrorKind::ConnectionRefused,
+                ))
+            },
+            || panic!("paired after a page timeout"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_failed_pairing_says_to_confirm_it_on_the_iphone() {
+        let error = open_paired(
+            false,
+            || -> io::Result<u8> { Err(general_error(1)) },
+            || Err(io::Error::new(io::ErrorKind::TimedOut, "not confirmed")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let text = error.to_string();
+        assert!(
+            text.contains("RFCOMM channel 1 on AA:BB:CC:DD:EE:FF failed: general error"),
+            "{text}"
+        );
+        assert!(text.contains("not confirmed"), "{text}");
+        assert!(text.contains("tap Pair on the iPhone"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_pairing_still_tries_the_channel_and_pairs_only_once() {
+        let mut pairings = 0;
+        let mut pair = || {
+            pairings += 1;
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "rejected"))
+        };
+        let opened = open_paired(true, || Ok(1), &mut pair);
+        assert_eq!(opened.unwrap(), 1);
+        let error = open_paired(true, || -> io::Result<u8> { Err(general_error(1)) }, &mut pair).unwrap_err();
+        assert!(error.to_string().contains("rejected"), "{error}");
+        assert_eq!(pairings, 2);
+    }
+
+    #[test]
+    fn a_channel_refused_after_pairing_is_not_paired_again() {
+        let mut pairings = 0;
+        let error = open_paired(
+            true,
+            || -> io::Result<u8> { Err(general_error(1)) },
+            || {
+                pairings += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(status_of(&error), Some(K_IO_RETURN_ERROR));
+        assert_eq!(pairings, 1);
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements and FakeDevicePair does not implement Drop.
+        #[unsafe(super(NSObject))]
+        #[name = "CarsFakeDevicePair"]
+        #[ivars = Mutex<Option<bool>>]
+        struct FakeDevicePair;
+
+        impl FakeDevicePair {
+            #[unsafe(method(replyUserConfirmation:))]
+            fn reply_user_confirmation(&self, reply: bool) {
+                *self.ivars().lock() = Some(reply);
+            }
+        }
+    );
+
+    #[test]
+    fn the_pairing_delegate_confirms_the_numeric_comparison_on_the_mac() {
+        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
+        let sender = FakeDevicePair::alloc().set_ivars(Mutex::new(None));
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        let sender: Retained<FakeDevicePair> = unsafe { msg_send![super(sender), init] };
+        let sender_object: &NSObject = &sender;
+        // SAFETY: the selector takes an object and a UInt32, as sent.
+        let _: () = unsafe {
+            msg_send![
+                &*delegate,
+                devicePairingUserConfirmationRequest: sender_object,
+                numericValue: 123_456_u32
+            ]
+        };
+        assert_eq!(*sender.ivars().lock(), Some(true));
+    }
+
+    #[test]
+    fn the_pairing_delegate_reports_how_pairing_finished() {
+        let delegate = PairingDelegate::new("AA:BB:CC:DD:EE:FF".into());
+        assert_eq!(wait_for_status(&delegate.ivars().outcome, Duration::ZERO), None);
+        // SAFETY: the selector takes an object and an IOReturn, as sent.
+        let _: () = unsafe {
+            msg_send![
+                &*delegate,
+                devicePairingFinished: Option::<&AnyObject>::None,
+                error: HCI_AUTHENTICATION_FAILURE
+            ]
+        };
+        assert_eq!(
+            wait_for_status(&delegate.ivars().outcome, Duration::ZERO),
+            Some(HCI_AUTHENTICATION_FAILURE)
+        );
+        for selector in [
+            sel!(startPairing:),
+            sel!(stopPairing:),
+            sel!(devicePairingUserConfirmationRequest:numericValue:),
+            sel!(devicePairingUserPasskeyNotification:passkey:),
+            sel!(devicePairingFinished:error:),
+        ] {
             // SAFETY: respondsToSelector: on a live NSObject.
             let responds: bool = unsafe { msg_send![&*delegate, respondsToSelector: selector] };
             assert!(responds, "{selector:?}");
