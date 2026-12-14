@@ -335,6 +335,14 @@ impl Inner {
     // release, and the stream is not read again until they all have. A zero-acknowledgement peer has no
     // link-level window, so this leaves the transport's own buffering to pace it instead of overflowing
     // the queue when one read carries more frames than the consumer has drained.
+    //
+    // Limits of pacing by not reading:
+    // - In acknowledged (wireless) mode the peer's acknowledgements arrive on the same unread stream,
+    //   so while feeding is paused our sends stall and retransmission timers keep running; a consumer
+    //   stalled past the peer's retransmission limit fails the link with an unacknowledged packet.
+    // - If both ends pace on full received queues and each consumer waits on the other, neither reads
+    //   again; nothing here breaks that cycle. Transports that acknowledge on arrival instead buffer
+    //   below us until their own limit (the USBMUX connection resets at its receive cap).
     fn pump(&self, engine: &mut Iap2LinkEngine) -> Result<PumpExit, Iap2Error> {
         engine.start(self.initiate_negotiation, now_millis());
         let mut inbound = Vec::new();
