@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use cars_platform::PairedDevice;
+use cars_platform::bluetooth::select::is_phone;
 use cars_usb::UsbDeviceInfo;
 use clap::{Parser, Subcommand};
 
@@ -13,7 +14,6 @@ use crate::config::{self, ScreenConfig, Transport};
 use crate::logging::LogLevel;
 
 pub(crate) const APPLE_VENDOR_ID: u16 = 0x05ac;
-const MAJOR_CLASS_PHONE: u32 = 2;
 
 #[derive(Debug, Parser)]
 #[command(name = "cars", about = "A desktop CarPlay receiver", disable_version_flag = true)]
@@ -208,10 +208,6 @@ impl DeviceSources for SystemDevices {
 
 pub(crate) fn is_iphone(device: &UsbDeviceInfo) -> bool {
     device.vendor_id == APPLE_VENDOR_ID && device.product_id & 0xff00 == 0x1200
-}
-
-fn is_phone(device: &PairedDevice) -> bool {
-    (device.class_of_device >> 8) & 0x1f == MAJOR_CLASS_PHONE
 }
 
 pub(crate) fn list_devices(out: &mut dyn Write, sources: &dyn DeviceSources) -> io::Result<()> {
@@ -522,6 +518,34 @@ mod tests {
              phones paired over Bluetooth:\n  AA:BB:CC:DD:EE:FF  class=0x7A020C  iPhone  connected\n\
              audio outputs:\n  Speakers\n  Headphones\n\
              audio inputs:\n  none\n"
+        );
+    }
+
+    #[test]
+    fn devices_lists_an_iphone_paired_through_continuity_without_a_class() {
+        let sources = Fixed {
+            usb: Ok(Vec::new()),
+            paired: Ok(vec![
+                PairedDevice {
+                    name: "My iPhone".into(),
+                    address: "aa-bb-cc-dd-ee-01".into(),
+                    class_of_device: 0,
+                    connected: false,
+                },
+                PairedDevice {
+                    name: "Magic Keyboard".into(),
+                    address: "aa-bb-cc-dd-ee-03".into(),
+                    class_of_device: 0,
+                    connected: true,
+                },
+            ]),
+        };
+        assert!(
+            listing(&sources).contains(
+                "phones paired over Bluetooth:\n  aa-bb-cc-dd-ee-01  class=0x000000  My iPhone\naudio outputs:"
+            ),
+            "{}",
+            listing(&sources)
         );
     }
 
