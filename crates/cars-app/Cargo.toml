@@ -10,6 +10,11 @@ rust-version.workspace = true
 name = "cars"
 path = "src/main.rs"
 
+[features]
+# Embeds an Info.plist with NSIsTouchNative in the macOS binary, which turns off AppKit's mouse and scroll imitation
+# of touchscreen fingers in every window.
+touch-native = []
+
 [dependencies]
 ab_glyph.workspace = true
 anyhow.workspace = true

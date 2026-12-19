@@ -2,7 +2,7 @@
 // Derived from ChairPlay (io/github/numberonebot/chairplay/Main.kt, io/github/numberonebot/chairplay/SessionListener.kt, io/github/numberonebot/chairplay/ConnectionApplies.kt, io/github/numberonebot/chairplay/AppClose.kt, io/github/numberonebot/chairplay/AppControls.kt, io/github/numberonebot/chairplay/MainTitle.kt, io/github/numberonebot/chairplay/CarPlayTheme.kt).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1396,6 +1396,7 @@ pub(crate) struct AppCore {
     edit_file: Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>,
     active: RwLock<Option<Arc<dyn PhoneLink>>>,
     contacts: Mutex<TouchContacts>,
+    fingers_down: AtomicUsize,
     pending: TouchQueue,
     input: Mutex<InputState>,
     knobs: Mutex<KnobState>,
@@ -1433,6 +1434,7 @@ impl AppCore {
             edit_file: parts.edit_file,
             active: RwLock::new(None),
             contacts: Mutex::new(TouchContacts::default()),
+            fingers_down: AtomicUsize::new(0),
             pending: TouchQueue::new(),
             input: Mutex::new(InputState {
                 keys: KeyControls::new(true, parts.controls),
@@ -1645,8 +1647,19 @@ impl AppCore {
             let Some(frame) = contacts.apply(contact) else {
                 return;
             };
+            let down = frame.points.iter().filter(|point| point.down).count();
+            let before = self.fingers_down.swap(down, Ordering::Relaxed);
             if self.active().is_none() {
                 return;
+            }
+            if down > 1 && down != before {
+                let slots: Vec<i32> = frame
+                    .points
+                    .iter()
+                    .filter(|point| point.down)
+                    .map(|point| point.id)
+                    .collect();
+                tracing::info!("touchscreen: {down} fingers sent to the iPhone together, in slots {slots:?}");
             }
             self.pending.offer(frame);
         }

@@ -4,13 +4,16 @@
 #![allow(dead_code)]
 
 pub mod demo;
+mod direct_touch;
 mod fonts;
 pub mod input;
 pub mod media_keys;
 mod notice;
 pub mod renderer;
 
+use std::cell::RefCell;
 use std::mem;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -26,6 +29,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
+use direct_touch::{DirectTouch, TouchGate};
 pub use fonts::SystemFonts;
 use input::{
     ContentArea, InputEvent, PointerSource, PointerTracker, ScrollDelta, ScrollDrag, WheelAccumulator, WindowDrag,
@@ -73,6 +77,7 @@ enum UserEvent {
     Close,
     OpenHud(Arc<PhoneDataBus>),
     RefreshHud,
+    DirectTouch(DirectTouch),
 }
 
 struct Shared {
@@ -366,6 +371,11 @@ struct App {
     wheel: WheelAccumulator,
     scroll: ScrollDrag,
     window_drag: WindowDrag,
+    touch_gate: Rc<RefCell<TouchGate>>,
+    touch_drag: Option<u64>,
+    touch_seen: bool,
+    #[cfg(target_os = "macos")]
+    touch_recognizer: Option<objc2::rc::Retained<direct_touch::DirectTouchRecognizer>>,
     cursor: Option<PhysicalPosition<f64>>,
     upload_failed: bool,
     hud: Option<HudWindow>,
@@ -400,6 +410,11 @@ impl App {
             pointers: PointerTracker::default(),
             wheel: WheelAccumulator::default(),
             window_drag: WindowDrag::default(),
+            touch_gate: Rc::default(),
+            touch_drag: None,
+            touch_seen: false,
+            #[cfg(target_os = "macos")]
+            touch_recognizer: None,
             cursor: None,
             upload_failed: false,
             hud: None,
@@ -420,6 +435,8 @@ impl App {
         let window = Arc::new(event_loop.create_window(attributes)?);
         self.renderer = Some(Renderer::new(window.clone())?);
         window.request_redraw();
+        #[cfg(target_os = "macos")]
+        self.attach_touch(&window);
         self.window = Some(window);
         self.media_keys = Some(MediaKeys::claim(self.events.clone()));
         if !plain {
@@ -668,6 +685,63 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn attach_touch(&mut self, window: &Window) {
+        let shared = Arc::downgrade(&self.shared);
+        let gate = self.touch_gate.clone();
+        self.touch_recognizer = direct_touch::attach(window, move |touch| {
+            gate.borrow_mut().touch(touch.phase, Instant::now());
+            if let Some(shared) = shared.upgrade() {
+                shared.send(UserEvent::DirectTouch(touch));
+            }
+        });
+        if self.touch_recognizer.is_none() {
+            tracing::warn!("touchscreen: the window's view was not reached; fingers arrive only as AppKit's mouse");
+        }
+    }
+
+    /// A finger that lands on the band moves the window, as the mouse does there; any other finger touches the
+    /// picture in its own slot.
+    fn direct_touch(&mut self, touch: DirectTouch) {
+        if !mem::replace(&mut self.touch_seen, true) {
+            tracing::info!(
+                "touchscreen: first direct touch at ({:.0}, {:.0}); fingers now go to the iPhone each in its own slot",
+                touch.position.x,
+                touch.position.y
+            );
+        }
+        let dragging = self.touch_drag == Some(touch.id);
+        match touch.phase {
+            TouchPhase::Started => {
+                let in_band = self
+                    .content_and_picture()
+                    .is_some_and(|(area, _)| area.in_band((touch.position.x, touch.position.y)));
+                if in_band {
+                    if !self.window_drag.is_active() {
+                        self.touch_drag = Some(touch.id);
+                        self.start_window_drag(touch.position);
+                    }
+                    return;
+                }
+                if let Some(lift) = self.pointers.release(PointerSource::Mouse) {
+                    self.touch_gate.borrow_mut().swallow_held_mouse();
+                    self.emit(InputEvent::Pointer(lift));
+                }
+            }
+            TouchPhase::Moved if dragging => {
+                self.follow_window_drag(touch.position);
+                return;
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled if dragging => {
+                self.touch_drag = None;
+                self.window_drag.end();
+                return;
+            }
+            _ => {}
+        }
+        self.pointer(PointerSource::Touch(touch.id), touch.phase, touch.position);
+    }
+
     fn lift_scroll(&mut self) {
         if let Some(lift) = self.scroll.cancel() {
             self.emit(InputEvent::Pointer(lift));
@@ -753,6 +827,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.hud_bus = Some(bus);
                 self.open_hud(event_loop);
             }
+            UserEvent::DirectTouch(touch) => self.direct_touch(touch),
             UserEvent::RefreshHud => {
                 self.shared.hud_pending.store(false, Ordering::Release);
                 if let Some(hud) = self.hud.as_mut() {
@@ -809,6 +884,8 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => match (state, self.cursor) {
+                (ElementState::Pressed, _) if !self.touch_gate.borrow_mut().mouse_press(Instant::now()) => {}
+                (ElementState::Released, _) if !self.touch_gate.borrow_mut().mouse_release() => {}
                 (ElementState::Pressed, Some(position)) => {
                     let in_band = self
                         .content_and_picture()
@@ -828,7 +905,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Touch(touch) => {
                 self.pointer(PointerSource::Touch(touch.id), touch.phase, touch.location);
             }
-            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                if self.touch_gate.borrow_mut().scroll(phase, Instant::now()) {
+                    self.wheel(delta);
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -862,6 +943,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        {
+            self.touch_recognizer = None;
+        }
         self.hud = None;
         self.cluster = None;
         self.media_keys = None;
