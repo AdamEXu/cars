@@ -29,7 +29,10 @@ pub enum LinkStatus {
     Locked { retry_millis: u64 },
 }
 
-/// One finger on the picture: `x` and `y` in 0..1 of it, `down` while it touches.
+/// How many fingers the phone's touchscreen takes at once; a [`TouchPoint`]'s `id` is below it.
+pub const TOUCH_CONTACTS: usize = cars_airplay::hid::AirPlayHid::TOUCH_CONTACTS;
+
+/// One finger on the picture: `x` and `y` in 0..1 of it, `down` while it touches. `id` is the finger's contact slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TouchPoint {
     pub id: i32,

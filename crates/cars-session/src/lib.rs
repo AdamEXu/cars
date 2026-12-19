@@ -21,7 +21,7 @@ pub use cars_platform::PairingPrompt;
 pub use network::hotspot::{WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager};
 pub use phone::{
     CallKey, ClusterSpec, KnobInput, LinkStatus, MediaKey, PhoneConnection, PhoneControl, PhoneLink, ScreenSpec,
-    TouchPoint,
+    TOUCH_CONTACTS, TouchPoint,
 };
 pub use wired::bootstrap::WiredBootstrap;
 pub use wired::parts::WiredParts;

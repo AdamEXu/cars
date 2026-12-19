@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use winit::event::TouchPhase;
 use winit::keyboard::Key;
 
 const PIXELS_PER_WHEEL_STEP: f64 = 40.0;
@@ -201,6 +202,22 @@ impl PointerTracker {
             x,
             y,
         })
+    }
+
+    /// A cancelled touch lifts where it last was, as a release does.
+    pub fn touch(
+        &mut self,
+        source: PointerSource,
+        phase: TouchPhase,
+        position: (f64, f64),
+        surface: (u32, u32),
+        picture: (u32, u32),
+    ) -> Option<PointerContact> {
+        match phase {
+            TouchPhase::Started => self.press(source, position, surface, picture),
+            TouchPhase::Moved => self.moved(source, position, surface, picture),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.release(source),
+        }
     }
 
     pub fn release(&mut self, source: PointerSource) -> Option<PointerContact> {
@@ -692,6 +709,29 @@ mod tests {
         let up = tracker.release(a).unwrap();
         assert_eq!((up.source, up.x, up.y), (a, 0.0, 0.0));
         assert!(tracker.is_held(b));
+    }
+
+    #[test]
+    fn a_cancelled_touch_lifts_where_it_last_was() {
+        let mut tracker = PointerTracker::default();
+        let surface = (800, 480);
+        let picture = (800, 480);
+        let finger = PointerSource::Touch(7);
+        tracker
+            .touch(finger, TouchPhase::Started, (400.0, 240.0), surface, picture)
+            .unwrap();
+        tracker
+            .touch(finger, TouchPhase::Moved, (200.0, 120.0), surface, picture)
+            .unwrap();
+        let up = tracker
+            .touch(finger, TouchPhase::Cancelled, (0.0, 0.0), surface, picture)
+            .unwrap();
+        assert_eq!((up.phase, up.x, up.y), (PointerPhase::Up, 0.25, 0.25));
+        assert!(!tracker.is_held(finger));
+        assert_eq!(
+            tracker.touch(finger, TouchPhase::Cancelled, (0.0, 0.0), surface, picture),
+            None
+        );
     }
 
     #[test]
