@@ -29,7 +29,7 @@ use cars_session::wireless::bootstrap::{ReadConfig, WirelessCarPlay};
 use cars_session::wireless::parts::{DesktopParts, LastIphone};
 use cars_session::{
     ClusterSpec, KnobInput, LinkStatus, PairingPrompt, PhoneConnection, PhoneLink, ScreenSpec, SessionConfig,
-    SessionError, TouchPoint, WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
+    SessionError, WiredBootstrap, WiredParts, WirelessBootstrap, WirelessParts,
 };
 use cars_usb::UsbHost;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -38,6 +38,7 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 use crate::cli::{self, Cli, ClusterOverrides, Command, DeviceSources, ScreenOverrides};
 use crate::config::{AudioConfig, ClusterConfig, Config, NightMode, Transport};
 use crate::input::key_controls::{Control, ControlsConfig, Key, KeyAction, KeyControls, Knob, KnobOwners, Modifiers};
+use crate::input::touch_contacts::TouchContacts;
 use crate::input::touch_queue::TouchQueue;
 use crate::instance::{Acquired, InstanceLock};
 use crate::logging::{self, LogFile};
@@ -45,7 +46,7 @@ use crate::phone_data::PhoneData;
 use crate::screenshot;
 use crate::stores;
 use crate::wifi::{self, DetectedWifi};
-use crate::window::input::{InputEvent, PointerContact, PointerPhase};
+use crate::window::input::{InputEvent, PointerContact};
 use crate::window::{self, SystemFonts, WindowConfig, WindowOutput};
 
 const APP_NAME: &str = "cars";
@@ -1394,6 +1395,7 @@ pub(crate) struct AppCore {
     config_dir: PathBuf,
     edit_file: Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>,
     active: RwLock<Option<Arc<dyn PhoneLink>>>,
+    contacts: Mutex<TouchContacts>,
     pending: TouchQueue,
     input: Mutex<InputState>,
     knobs: Mutex<KnobState>,
@@ -1430,6 +1432,7 @@ impl AppCore {
             config_dir: parts.config_dir,
             edit_file: parts.edit_file,
             active: RwLock::new(None),
+            contacts: Mutex::new(TouchContacts::default()),
             pending: TouchQueue::new(),
             input: Mutex::new(InputState {
                 keys: KeyControls::new(true, parts.controls),
@@ -1532,6 +1535,8 @@ impl AppCore {
     }
 
     fn session_changed(&self) {
+        let mut contacts = self.contacts.lock();
+        contacts.clear();
         self.pending.clear();
     }
 
@@ -1632,26 +1637,28 @@ impl AppCore {
         });
     }
 
-    /// Only the send needs a session: the window keeps tracking the contact without one.
+    /// Only the send needs a session: the contacts are tracked without one. Offering under the contacts lock keeps
+    /// the frames in the order they were made.
     fn pointer(&self, contact: PointerContact) {
-        if self.active().is_none() {
-            return;
+        {
+            let mut contacts = self.contacts.lock();
+            let Some(frame) = contacts.apply(contact) else {
+                return;
+            };
+            if self.active().is_none() {
+                return;
+            }
+            self.pending.offer(frame);
         }
-        self.pending.offer(TouchPoint {
-            id: 0,
-            x: contact.x,
-            y: contact.y,
-            down: contact.phase != PointerPhase::Up,
-        });
         let this = self.this.clone();
         self.sender.execute(move || {
             let Some(core) = this.upgrade() else {
                 return;
             };
-            if let Some(point) = core.pending.poll()
+            if let Some(points) = core.pending.poll()
                 && let Some(link) = core.active()
             {
-                link.control().touch(&[point]);
+                link.control().touch(&points);
             }
         });
     }
@@ -1992,7 +1999,8 @@ mod tests {
     use cars_mfi::MfiError;
     use cars_session::data::feed::NoPhoneDataTap;
     use cars_session::{
-        MediaKey, PhoneControl, SessionError, WirelessHotspotBackend, WirelessHotspotInfo, WirelessHotspotManager,
+        MediaKey, PhoneControl, SessionError, TouchPoint, WirelessHotspotBackend, WirelessHotspotInfo,
+        WirelessHotspotManager,
     };
     use cars_testkit::fake_phone::FakePhone;
     use crossbeam_channel::{Receiver, Sender};
@@ -2000,6 +2008,7 @@ mod tests {
     use super::*;
     use crate::input::key_controls::WheelAction;
     use crate::stores::tests::TempDir;
+    use crate::window::input::{PointerPhase, PointerSource};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
     const PASSPHRASE: &str = "Zq7-core-passphrase";
@@ -2497,11 +2506,11 @@ mod tests {
         }
 
         fn touch(&self, points: &[TouchPoint]) {
-            for point in points {
-                self.sent
-                    .lock()
-                    .push(format!("touch {} {} {}", point.x, point.y, point.down));
-            }
+            let frame: Vec<String> = points
+                .iter()
+                .map(|point| format!("{}:{},{},{}", point.id, point.x, point.y, point.down))
+                .collect();
+            self.sent.lock().push(format!("touch {}", frame.join(" ")));
         }
     }
 
@@ -2850,13 +2859,13 @@ mod tests {
         let link = Arc::new(FakeLink::default());
         connection.link(Some(link.clone()));
         core.input(InputEvent::Pointer(PointerContact {
-            source: crate::window::input::PointerSource::Mouse,
+            source: PointerSource::Mouse,
             phase: PointerPhase::Down,
             x: 0.25,
             y: 0.5,
         }));
         core.input(InputEvent::Pointer(PointerContact {
-            source: crate::window::input::PointerSource::Mouse,
+            source: PointerSource::Mouse,
             phase: PointerPhase::Up,
             x: 0.25,
             y: 0.5,
@@ -2873,8 +2882,8 @@ mod tests {
         assert_eq!(
             sent,
             [
-                "touch 0.25 0.5 true".to_owned(),
-                "touch 0.25 0.5 false".to_owned(),
+                "touch 0:0.25,0.5,true".to_owned(),
+                "touch 0:0.25,0.5,false".to_owned(),
                 format!("knob {select:?} false"),
                 format!("knob {idle:?} false"),
                 "media PlayPause".to_owned(),
@@ -2883,6 +2892,37 @@ mod tests {
             ]
         );
         assert_eq!(*link.night.lock(), [true]);
+        assert!(core.close_within(CLOSE_BUDGET));
+    }
+
+    #[test]
+    fn each_finger_reaches_the_link_in_its_own_slot_with_every_other_finger() {
+        let (core, connection, _window) = fake_core(NightMode::Phone, false);
+        let link = Arc::new(FakeLink::default());
+        connection.link(Some(link.clone()));
+        let finger = |id: u64, phase: PointerPhase, x: f64| {
+            InputEvent::Pointer(PointerContact {
+                source: PointerSource::Touch(id),
+                phase,
+                x,
+                y: 0.5,
+            })
+        };
+        core.input(finger(40, PointerPhase::Down, 0.25));
+        core.input(finger(41, PointerPhase::Down, 0.75));
+        core.input(finger(42, PointerPhase::Down, 0.5));
+        core.input(finger(40, PointerPhase::Up, 0.25));
+        core.input(finger(41, PointerPhase::Up, 0.75));
+        assert!(core.sender.flush(TIMEOUT));
+        assert_eq!(
+            *link.control.sent.lock(),
+            [
+                "touch 0:0.25,0.5,true",
+                "touch 0:0.25,0.5,true 1:0.75,0.5,true",
+                "touch 0:0.25,0.5,false 1:0.75,0.5,true",
+                "touch 1:0.75,0.5,false",
+            ]
+        );
         assert!(core.close_within(CLOSE_BUDGET));
     }
 

@@ -663,12 +663,7 @@ impl App {
             self.lift_scroll();
         }
         let at = area.local((position.x, position.y));
-        let contact = match phase {
-            TouchPhase::Started => self.pointers.press(source, at, area.size, picture),
-            TouchPhase::Moved => self.pointers.moved(source, at, area.size, picture),
-            TouchPhase::Ended | TouchPhase::Cancelled => self.pointers.release(source),
-        };
-        if let Some(contact) = contact {
+        if let Some(contact) = self.pointers.touch(source, phase, at, area.size, picture) {
             self.emit(InputEvent::Pointer(contact));
         }
     }
@@ -695,7 +690,7 @@ impl App {
         }
     }
 
-    /// The touch channel carries one contact, so a scroll never starts under a held click or touch.
+    /// The scroll's drag needs slot 0, which a held click or touch may own, so a scroll never starts under one.
     fn scroll(&mut self, delta: MouseScrollDelta) {
         let (Some(cursor), Some((area, picture))) = (self.cursor, self.content_and_picture()) else {
             return;

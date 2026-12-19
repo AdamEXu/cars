@@ -31,7 +31,7 @@ impl AirPlayHid {
     pub const MEDIA_HID_UID: i32 = 0x2a2a2a2c;
     pub const TELEPHONY_HID_UID: i32 = 0x2a2a2a2d;
 
-    pub(crate) const TOUCH_CONTACTS: usize = 2;
+    pub const TOUCH_CONTACTS: usize = 2;
     const BYTES_PER_FINGER: usize = 6;
 
     pub fn touch_hid_device(x_max: i32, y_max: i32, display_uuid: &str) -> Dict {
@@ -245,6 +245,63 @@ mod tests {
             fields.iter().map(|field| field.usages[0]).collect::<Vec<_>>(),
             vec![0x30, 0x31, 0x30, 0x31]
         );
+    }
+
+    #[test]
+    fn a_report_carries_every_contact_where_the_descriptor_puts_it() {
+        let device = AirPlayHid::touch_hid_device(1920, 1080, "test-display");
+        let fields = input_fields(device["hidDescriptor"].as_data().unwrap());
+        let report = AirPlayHid::touch_report(&[
+            AirPlayContact {
+                id: 1,
+                x: 1500.0,
+                y: 900.0,
+                down: true,
+            },
+            AirPlayContact {
+                id: 0,
+                x: 300.0,
+                y: 400.0,
+                down: false,
+            },
+        ]);
+        let bits: i32 = fields.iter().map(|field| field.size * field.count).sum();
+        assert_eq!(report.len() * 8, bits as usize);
+        let mut offset = 0;
+        let mut values = Vec::new();
+        for field in &fields {
+            for _ in 0..field.count {
+                if field.flags & 0x01 == 0 {
+                    values.push((field.page, field.usages[0], read_bits(&report, offset, field.size)));
+                }
+                offset += field.size;
+            }
+        }
+        assert_eq!(
+            values,
+            vec![
+                (0x0d, 0x38, 0),
+                (0x0d, 0x33, 0),
+                (0x01, 0x30, 300),
+                (0x01, 0x31, 400),
+                (0x0d, 0x38, 1),
+                (0x0d, 0x33, 1),
+                (0x01, 0x30, 1500),
+                (0x01, 0x31, 900),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_slot_without_a_contact_reports_its_index_and_no_touch() {
+        assert_eq!(AirPlayHid::touch_report(&[]), vec![0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+    }
+
+    fn read_bits(report: &[u8], offset: i32, size: i32) -> i32 {
+        (0..size).fold(0, |value, bit| {
+            let at = (offset + bit) as usize;
+            value | (i32::from((report[at / 8] >> (at % 8)) & 1) << bit)
+        })
     }
 
     #[test]
